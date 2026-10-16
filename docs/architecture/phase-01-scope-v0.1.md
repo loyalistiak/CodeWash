@@ -1,37 +1,36 @@
-# CodeWash — Phase 01 — Product Scope & Success Criteria v0.1
+# CodeWash — Product Scope and Acceptance Criteria
 
 **Document ID:** CW-P01-SCOPE-001
-**Status:** CANDIDATE — review required; not frozen
-**Authoring date:** 2026-10-16, Asia/Dhaka
-**Project:** CodeWash
-**Implementation evidence:** None claimed by this document
+**Phase:** 01
+**Version:** 0.1
+**Status:** Draft — scope approval pending
+**Updated:** 2026-10-16
+**Implementation status:** Planned
 
 ## 01 — Product purpose
 
 CodeWash is a standalone, local-LLM-enabled code washing and validation system inspired by T8 Provenance Flow. A user supplies a repository, a compatible local model endpoint, and an explicit wash policy. CodeWash identifies supported markers, proposes and applies permitted changes in a separate workspace, runs the configured checks, and produces reviewable output with transformation evidence.
 
-বাংলায়: নিজের code ও local LLM যুক্ত করে supported watermark/marker পরিষ্কার করা, প্রয়োজনমতো সীমিত refactoring করা, ফল যাচাই করা এবং কী বদলেছে তার প্রমাণ রাখা—এটাই CodeWash-এর কাজ।
-
 The main success measure is an authorized, validated, traceable change. The number of deleted markers or changed lines is not a quality metric.
 
-## 02 — User requirements and proposed release decisions
+## 02 — Product requirements and release scope
 
-**User-established direction**
+**Product requirements**
 - CodeWash is inspired by T8 Provenance Flow and operates as a standalone product; no mandatory T8 or LoyalSwarm runtime dependency.
 - Explicit code watermark/marker removal is a first-class capability.
 - The user brings the local LLM; CodeWash orchestrates the full supported workflow.
 - Cleanup, refactoring, validation, review, and provenance are part of the product.
-- Rust is the working implementation-language choice from project setup.
+- The implementation language is Rust.
 - Development proceeds phase by phase; architectural acceptance and tested readiness remain separate.
 
-**Recommended v0.1 boundary — awaiting user acceptance**
+**Proposed v0.1 scope decisions**
 - **P1-D01: CLI-first.** Deliver one complete local workflow before a full graphical dashboard. Keep future UI integration possible.
 - **P1-D02: Rust repository as the first fully validated input.** The engine is Rust, and Rust projects are the initial reference target. Other languages are inventoried and explicitly reported as unsupported for transformation until their adapters are tested. Multi-language support remains a product goal.
 - **P1-D03: Explicit markers and documented metadata first.** Unknown or statistical watermark schemes remain a separately evaluated extension, with no universal removal claim.
 - **P1-D04: A tested local serving adapter first.** Ollama is the recommended initial adapter, with user-selected local models. Require at least two independently tested model configurations before claiming model interchangeability. Exact models, hardware envelope, operating systems, and sandbox backend are selected in later contracts and feasibility checks.
 - **P1-D05: User-directed automation.** The user can authorize a bounded wash policy once for the run. CodeWash executes eligible steps automatically; unexpected actions stop for review. Export remains an explicit user action in v0.1.
 
-These decisions are recommendations, not frozen requirements. Starting this draft does not record acceptance.
+Decisions P1-D01 through P1-D05 are proposed and require approval before the scope baseline is established.
 
 ## 03 — What watermark removal means
 
@@ -88,7 +87,7 @@ Detailed schemas, command names, file paths, run states, and storage technology 
 - Validation applies to the exact output hash. Any subsequent source change invalidates that acceptance and requires another run.
 - Passing a defined test suite is evidence for that tested scope, not proof of total semantic equivalence or universal security.
 - A missing model permits an inspection-only result if supported; it does not count as a completed AI-assisted wash.
-- A successful run states ACCEPTED_UNDER_POLICY with coverage and evidence, not WATERMARK_FREE or HUMAN_WRITTEN.
+- Accepted runs are labeled ACCEPTED_UNDER_POLICY and include tested coverage and unresolved limitations.
 
 **Deferred from v0.1**
 - Universal hidden-watermark detection/removal; arbitrary-language transformation.
@@ -101,7 +100,7 @@ Deferral is a release boundary, not deletion of the longer-term product goal.
 
 ## 06 — Measurable release acceptance criteria
 
-Every item below is a future acceptance requirement. None has been executed or passed by writing this document.
+The following criteria define the release evaluation requirements. Validation results will be recorded during implementation and testing.
 
 **CW-P1-AC01 — Source integrity.** Hash every imported source file before and after successful, failed, and cancelled runs. Zero original-file changes in the supported test matrix.
 
@@ -113,7 +112,7 @@ Every item below is a future acceptance requirement. None has been executed or p
 
 **CW-P1-AC05 — Local model compatibility.** Run the full supported workflow with two tested local model configurations through the initial adapter. Both must satisfy output-schema, patch-validation, and task fixtures; outputs need not be byte-identical. Record exact model versions or digests where available. Reject malformed and out-of-scope responses.
 
-**CW-P1-AC06 — Validation honesty.** Baseline and changed-output checks are recorded separately. Required build/tests/checks must pass for acceptance. A failing baseline, missing checker, timeout, or absent required tests yields BLOCKED or INCOMPLETE, not PASS. No-test projects can receive inspection and a clearly unvalidated proposal only.
+**CW-P1-AC06 — Validation outcomes.** Baseline and changed-output checks are recorded separately. Required build/tests/checks must pass for acceptance. A failing baseline, missing checker, timeout, or absent required tests yields BLOCKED or INCOMPLETE, not PASS. No-test projects can receive inspection and a clearly unvalidated proposal only.
 
 **CW-P1-AC07 — Execution boundary.** Negative fixtures for prompt-based permission escalation, path traversal, escaping symlinks, prohibited network access, and credential access do not cross the configured boundary. Missing sandbox prerequisites prevent execution.
 
@@ -128,19 +127,19 @@ The fixture manifest, expected results, and coverage labels must be fixed before
 ## 07 — Phase 01 completion gate
 
 Phase 01 can be accepted when:
-- Product purpose and user requirements are agreed.
+- Product purpose and functional requirements are approved.
 - P1-D01 through P1-D05 are accepted or explicitly amended.
 - The initial marker categories, first supported input, user workflow, and release exclusions are agreed.
 - Acceptance criteria CW-P1-AC01 through AC10 are agreed as future release obligations.
-- The decision record identifies the user's acceptance, exact version, unresolved matters, and any amendment.
+- The scope approval record identifies the reviewer, document version, unresolved decisions, and amendments.
 
-**Current state:** draft prepared for review; acceptance pending; no runtime capability implemented or tested by this work.
+**Status:** Scope approval pending. Runtime implementation and validation are planned.
 
 Later phases own exact interfaces, schemas, validators, sandbox selection, model support matrix, file tree, implementation, and measured readiness. A feasibility finding may reopen a scoped decision through a versioned amendment.
 
-## 08 — Planning alignment and sources
+## 08 — Development roadmap
 
-**Working sequence from the current conversation**
+The project is organized into the following phases:
 1. Product Scope & Success Criteria
 2. System Architecture
 3. Artifact & Provenance Model
@@ -152,18 +151,11 @@ Later phases own exact interfaces, schemas, validators, sandbox selection, model
 9. Validation & Hardening
 10. Packaging & First Release
 
-The project page previously held an eight-step draft outline. Its first step has the same purpose as this Phase 01. The ten-step working sequence above is recorded for review; no earlier scope is treated as frozen.
-
-**Source hierarchy**
-- User's supplied T8 Provenance Flow blueprint and CodeWash clarifications in this conversation: product intent.
-- Current CodeWash project page: prior planning state, not implementation evidence.
-- GitHub repository and README: setup evidence, not engine readiness.
-- External technical sources: background only, not user commitments.
-
-**Technical references**
+## 09 — References
 - [Is The Watermarking Of LLM-Generated Code Robust?](https://arxiv.org/abs/2403.17983): study of specific watermark methods and code transformations; motivates scheme-specific evaluation.
 - [Ollama structured outputs](https://docs.ollama.com/capabilities/structured-outputs): JSON-schema-constrained responses can support a structured patch interface. Schema validity does not prove patch correctness.
 - [CodeWash repository](https://github.com/loyalistiak/CodeWash).
 
-**Change log**
-- v0.1: initial Phase 01 candidate; no acceptance recorded.
+## Revision history
+
+- v0.1: Initial product scope and release acceptance criteria. Draft pending review.
