@@ -1,0 +1,21 @@
+[package]
+name = "codewash"
+version = "0.1.0-dev"
+edition = "2024"
+publish = false
+autobins = false
+default-run = "codewash"
+description = "Local code cleanup, refactoring, validation, and provenance tracking"
+repository = "https://github.com/loyalistiak/CodeWash"
+readme = "README.md"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "codewash"
+path = "src/main.rs"
+
+[[bin]]
+name = "codewash-model-bridge"
+path = "src/bin/codewash-model-bridge.rs"

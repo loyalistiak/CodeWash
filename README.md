@@ -4,6 +4,10 @@
 
 # CodeWash
 
-**Status:** Architecture and specification. Implementation is pending.
+**Status:** Project structure created. Runtime implementation is pending.
 
-CodeWash connects to your local LLM to remove unwanted code watermarks, generated-by markers, metadata, and telemetry where permitted. It cleans, refactors, and validates code while preserving required attribution and tracking every transformation.
+CodeWash is being developed as a local-LLM-powered engine for policy-driven code watermark and generated-by marker removal, metadata cleanup, refactoring, validation, and provenance tracking. It preserves required attribution and records each transformation.
+
+The initial scope targets Rust projects. Telemetry is reported for review; automatic telemetry removal is outside the initial scope.
+
+The repository currently contains a Rust module scaffold. Both executable entry points report that processing is unavailable and return a nonzero status. Cleanup, inference, validation, and export are not implemented yet.
