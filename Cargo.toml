@@ -2,6 +2,8 @@
 name = "codewash"
 version = "0.1.0-dev"
 edition = "2024"
+# Keep the supported compiler floor aligned with rust-toolchain.toml.
+rust-version = "1.99.1"
 publish = false
 autobins = false
 default-run = "codewash"

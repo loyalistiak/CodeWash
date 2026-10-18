@@ -2,9 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-pub(crate) mod bootstrap;
 pub(crate) mod analysis;
 pub(crate) mod app;
+pub(crate) mod bootstrap;
 pub mod bridge;
 pub mod cli;
 pub(crate) mod domain;

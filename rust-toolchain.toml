@@ -1,0 +1,5 @@
+# Pin the compiler, formatter, and linter used to build and check CodeWash.
+[toolchain]
+channel = "1.99.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
