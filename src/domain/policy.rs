@@ -196,6 +196,33 @@ impl ProfilePin {
     }
 }
 impl Scope {
+    /// Intersection of exact captured scopes; an empty EXACT_PATHS permits none.
+    pub fn intersection(&self, other: &Self) -> Self {
+        let paths = match (self.kind, other.kind) {
+            (ScopeKind::AllCaptured, ScopeKind::AllCaptured) => {
+                return Self {
+                    kind: ScopeKind::AllCaptured,
+                    paths: vec![],
+                };
+            }
+            (ScopeKind::AllCaptured, _) => other.paths.clone(),
+            (_, ScopeKind::AllCaptured) => self.paths.clone(),
+            _ => self
+                .paths
+                .iter()
+                .filter(|p| other.paths.contains(p))
+                .cloned()
+                .collect(),
+        };
+        Self {
+            kind: ScopeKind::ExactPaths,
+            paths: paths
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+        }
+    }
     pub fn validate(&self) -> Result<(), IdentityError> {
         unique(self.paths.iter())?;
         if self.kind == ScopeKind::AllCaptured && !self.paths.is_empty() {
@@ -215,6 +242,46 @@ impl RuleMatch {
     }
 }
 impl Rule {
+    pub fn is_permissive(&self) -> bool {
+        matches!(self.action, Action::Remove | Action::Transform)
+    }
+
+    /// Only like-named, compatible allow rules may survive inheritance.
+    /// Empty refactor detector lists mean any; named finding lists never do.
+    pub fn intersect_allow(&self, other: &Self) -> Result<Option<Self>, IdentityError> {
+        self.validate()?;
+        other.validate()?;
+        if !self.is_permissive()
+            || !other.is_permissive()
+            || self.rule_id != other.rule_id
+            || self.action != other.action
+            || self.matcher.category != other.matcher.category
+            || self.reason_code != other.reason_code
+        {
+            return Err(invalid("incompatible inherited allow-rule identity"));
+        }
+        let scope = self.matcher.scope.intersection(&other.matcher.scope);
+        if scope.kind == ScopeKind::ExactPaths && scope.paths.is_empty() {
+            return Ok(None);
+        }
+        let a = &self.matcher.detector_rule_ids;
+        let b = &other.matcher.detector_rule_ids;
+        let detectors: BTreeSet<_> = if a.is_empty() {
+            b.iter().cloned().collect()
+        } else if b.is_empty() {
+            a.iter().cloned().collect()
+        } else {
+            a.iter().filter(|id| b.contains(id)).cloned().collect()
+        };
+        if !a.is_empty() && !b.is_empty() && detectors.is_empty() {
+            return Ok(None);
+        }
+        let mut rule = self.clone();
+        rule.matcher.scope = scope;
+        rule.matcher.detector_rule_ids = detectors.into_iter().collect();
+        rule.validate()?;
+        Ok(Some(rule))
+    }
     pub fn validate(&self) -> Result<(), IdentityError> {
         identifier(&self.rule_id)?;
         self.matcher.validate()?;
@@ -281,6 +348,25 @@ impl ModelPolicy {
     }
 }
 impl ExecutionLimits {
+    /// Incompatible CPU windows cannot be flattened without weakening burst limits.
+    pub fn intersection(&self, other: &Self) -> Result<Self, IdentityError> {
+        self.validate()?;
+        other.validate()?;
+        if self.cpu_period_us != other.cpu_period_us {
+            return Err(invalid("inherited CPU periods must match"));
+        }
+        let mut result = self.clone();
+        macro_rules! minima { ($($f:ident),+) => { $(result.$f = self.$f.min(other.$f);)+ }; }
+        minima!(
+            memory_bytes,
+            swap_bytes,
+            cpu_quota_us,
+            max_processes,
+            scratch_bytes,
+            stop_grace_ms
+        );
+        Ok(result)
+    }
     pub fn validate(&self) -> Result<(), IdentityError> {
         if [
             self.memory_bytes,
@@ -307,6 +393,24 @@ impl ExecutionPolicy {
     }
 }
 impl BudgetCaps {
+    pub fn intersection(&self, other: &Self) -> Self {
+        let mut result = self.clone();
+        macro_rules! minima { ($($f:ident),+) => { $(result.$f = self.$f.min(other.$f);)+ }; }
+        minima!(
+            max_files,
+            max_input_bytes,
+            max_context_tokens,
+            max_model_calls,
+            max_repair_attempts,
+            max_tool_output_bytes,
+            max_tool_runtime_ms,
+            max_run_runtime_ms,
+            max_changed_files,
+            max_replacement_bytes,
+            max_model_response_bytes
+        );
+        result
+    }
     pub fn validate(&self) -> Result<(), IdentityError> {
         Ok(())
     }
