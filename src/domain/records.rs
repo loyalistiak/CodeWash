@@ -1,6 +1,6 @@
-//! Immutable capture and finding records bound to artifact and evidence identities.
+//! Immutable capture, finding, and policy records bound to evidence identities.
 //!
-//! Envelopes hash validated CAPTURE and FINDING payloads. Observations and
+//! Envelopes hash validated CAPTURE, FINDING, and POLICY payloads. Observations and
 //! confidence do not establish authorship or grant transformation authority.
 //! Graph closure, authority, persistence, and live capture belong to adapters.
 
@@ -22,6 +22,7 @@ use super::{
         Digest, HashDomain, IdentityDocument, IdentityError, RecordId, RecordRef, RelativePath,
         RunId, Timestamp, UInt, WireVersion, canonical_json, decode_json, document_digest,
     },
+    policy::{CONFIGURATION_SCHEMA, PolicyConfiguration},
 };
 
 macro_rules! string_tags {
@@ -776,6 +777,66 @@ impl<'de> Deserialize<'de> for FindingPayload {
     }
 }
 
+/// An immutable selected policy declaration, not a compiled or authorized policy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PolicyPayload {
+    policy_id: String,
+    policy_version: String,
+    configuration_schema: String,
+    configuration: PolicyConfiguration,
+}
+
+impl PolicyPayload {
+    pub fn new(
+        policy_id: String,
+        policy_version: String,
+        configuration: PolicyConfiguration,
+    ) -> Result<Self, IdentityError> {
+        let payload = Self {
+            policy_id,
+            policy_version,
+            configuration_schema: CONFIGURATION_SCHEMA.to_owned(),
+            configuration,
+        };
+        payload.validate()?;
+        Ok(payload)
+    }
+    pub fn policy_id(&self) -> &str {
+        &self.policy_id
+    }
+    pub fn policy_version(&self) -> &str {
+        &self.policy_version
+    }
+    pub fn configuration_schema(&self) -> &str {
+        &self.configuration_schema
+    }
+    pub fn configuration(&self) -> &PolicyConfiguration {
+        &self.configuration
+    }
+}
+
+impl<'de> Deserialize<'de> for PolicyPayload {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            policy_id: String,
+            policy_version: String,
+            configuration_schema: String,
+            configuration: PolicyConfiguration,
+        }
+        let f: Fields = deserialize_object(deserializer)?;
+        let payload = Self {
+            policy_id: f.policy_id,
+            policy_version: f.policy_version,
+            configuration_schema: f.configuration_schema,
+            configuration: f.configuration,
+        };
+        payload.validate().map_err(de::Error::custom)?;
+        Ok(payload)
+    }
+}
+
 mod sealed {
     pub trait Sealed {}
 }
@@ -849,8 +910,29 @@ impl RecordPayload for FindingPayload {
     }
 }
 
+impl sealed::Sealed for PolicyPayload {}
+impl RecordPayload for PolicyPayload {
+    const RECORD_TYPE: RecordType = RecordType::Policy;
+    fn validate(&self) -> Result<(), IdentityError> {
+        if self.policy_id.trim().is_empty() || self.policy_version.trim().is_empty() {
+            return Err(IdentityError::InvalidDocument(
+                "policy identity must not be blank",
+            ));
+        }
+        if self.configuration_schema != CONFIGURATION_SCHEMA {
+            return Err(IdentityError::InvalidDocument(
+                "unsupported policy configuration schema",
+            ));
+        }
+        self.configuration.validate()
+    }
+    fn references(&self) -> impl Iterator<Item = &RecordRef> {
+        self.configuration.inherited_policy_refs.iter()
+    }
+}
+
 /// A closed envelope whose tag is fixed by its payload type. CAPTURE remains the
-/// default; use FindingPayload for FINDING. Other payloads are not implemented.
+/// default; use FindingPayload or PolicyPayload for those implemented contracts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RecordEnvelope<P = CapturePayload> {
     schema_version: WireVersion,
@@ -1092,6 +1174,205 @@ mod tests {
         RecordType::Recovery,
         RecordType::Retention,
     ];
+
+    fn policy_payload() -> PolicyPayload {
+        PolicyPayload::new(
+            "selected-policy".into(),
+            "1".into(),
+            super::super::policy::tests::configuration(),
+        )
+        .unwrap()
+    }
+    fn policy_record() -> RecordEnvelope<PolicyPayload> {
+        RecordEnvelope::new(id(4), run(), timestamp(), None, policy_payload()).unwrap()
+    }
+    fn reject_policy(v: &Value) {
+        let bytes = serde_json::to_vec(v).unwrap();
+        assert!(RecordEnvelope::<PolicyPayload>::from_json(&bytes).is_err());
+        assert!(document_digest::<RecordEnvelope<PolicyPayload>>(&bytes).is_err());
+    }
+
+    #[test]
+    fn policy_record_round_trip_binds_exact_configuration_and_identity() {
+        let r = policy_record();
+        let stored = StoredRecord::new(r.clone()).unwrap();
+        let decoded =
+            StoredRecord::<PolicyPayload>::from_json(&serde_json::to_vec(&stored).unwrap())
+                .unwrap();
+        assert_eq!(decoded, stored);
+        assert_eq!(r.record_type(), RecordType::Policy);
+        assert_eq!(r.payload().policy_id(), "selected-policy");
+        assert_eq!(r.payload().policy_version(), "1");
+        assert_eq!(r.payload().configuration_schema(), CONFIGURATION_SCHEMA);
+        assert_eq!(
+            json!(r.payload().configuration()),
+            super::super::policy::tests::fixture()
+        );
+    }
+    #[test]
+    fn policy_record_hash_matches_independent_python_sha256_vector() {
+        assert_eq!(
+            policy_record().digest().unwrap().to_string(),
+            "sha256:1332af58d41c739b20bd75e6924d1c343592643bee0a93af5c00f19a9d2570c4"
+        );
+        assert_eq!(
+            document_digest::<RecordEnvelope<PolicyPayload>>(
+                &serde_json::to_vec_pretty(&policy_record()).unwrap()
+            )
+            .unwrap(),
+            policy_record().digest().unwrap()
+        );
+    }
+    #[test]
+    fn policy_payload_is_closed_required_and_rejects_unsupported_configuration_schema() {
+        let v = json!(policy_record());
+        for key in [
+            "policy_id",
+            "policy_version",
+            "configuration_schema",
+            "configuration",
+        ] {
+            let mut bad = v.clone();
+            bad["payload"].as_object_mut().unwrap().remove(key);
+            reject_policy(&bad);
+        }
+        for (path, bad) in [
+            (
+                "/payload/configuration_schema",
+                json!("codewash.policy/0.2.0"),
+            ),
+            ("/payload/policy_id", json!(" ")),
+            ("/payload/policy_version", json!(null)),
+            ("/payload/configuration", json!({})),
+            ("/payload", json!([])),
+        ] {
+            let mut changed = v.clone();
+            *changed.pointer_mut(path).unwrap() = bad;
+            reject_policy(&changed);
+        }
+        let mut bad = v;
+        bad["payload"]["extra"] = json!(true);
+        reject_policy(&bad);
+        let text = serde_json::to_string(&policy_record()).unwrap();
+        let duplicate = text.replace(
+            "\"policy_id\":\"selected-policy\"",
+            "\"policy_id\":\"selected-policy\",\"policy_id\":\"selected-policy\"",
+        );
+        assert_ne!(duplicate, text);
+        assert!(RecordEnvelope::<PolicyPayload>::from_json(duplicate.as_bytes()).is_err());
+    }
+    #[test]
+    fn policy_record_cannot_be_decoded_or_hashed_as_other_payload_types() {
+        let bytes = serde_json::to_vec(&policy_record()).unwrap();
+        assert!(RecordEnvelope::<CapturePayload>::from_json(&bytes).is_err());
+        assert!(RecordEnvelope::<FindingPayload>::from_json(&bytes).is_err());
+        let mut v = json!(policy_record());
+        v["record_type"] = json!("FINDING");
+        reject_policy(&v);
+        v["record_type"] = json!("CAPTURE");
+        reject_policy(&v);
+    }
+    #[test]
+    fn policy_record_hash_binds_restrictions_caps_profiles_rules_and_policy_names() {
+        let r = policy_record();
+        let original = json!(r);
+        for (path, value) in [
+            ("/payload/policy_id", json!("other")),
+            ("/payload/policy_version", json!("2")),
+            ("/payload/configuration/budget_caps/max_files", json!("1")),
+            (
+                "/payload/configuration/validation/optional_failure",
+                json!("HUMAN_REVIEW"),
+            ),
+            (
+                "/payload/configuration/execution/profile/digest",
+                json!(Digest::of_bytes(b"other")),
+            ),
+            (
+                "/payload/configuration/rules/0/reason_code",
+                json!("PROFILE_OTHER"),
+            ),
+            ("/payload/configuration/protected_paths", json!(["a.rs"])),
+        ] {
+            let mut changed = original.clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            assert_ne!(
+                document_digest::<RecordEnvelope<PolicyPayload>>(
+                    &serde_json::to_vec(&changed).unwrap()
+                )
+                .unwrap(),
+                r.digest().unwrap()
+            );
+        }
+    }
+    #[test]
+    fn policy_record_and_stored_hash_reject_invalid_or_tampered_configuration() {
+        let mut config = super::super::policy::tests::configuration();
+        config.execution.limits.memory_bytes = UInt::new(0);
+        assert!(PolicyPayload::new("id".into(), "1".into(), config).is_err());
+        let mut p = policy_payload();
+        p.configuration.automation.automatic_rule_ids = vec!["missing".into()];
+        assert!(RecordEnvelope::new(id(4), run(), timestamp(), None, p).is_err());
+        let mut v = json!(StoredRecord::new(policy_record()).unwrap());
+        v["record"]["payload"]["configuration"]["budget_caps"]["max_files"] = json!("1");
+        assert!(
+            StoredRecord::<PolicyPayload>::from_json(&serde_json::to_vec(&v).unwrap()).is_err()
+        );
+    }
+    #[test]
+    fn inherited_policy_refs_participate_in_immutable_envelope_bindings() {
+        let mut p = policy_payload();
+        p.configuration.inherited_policy_refs = vec![reference(8)];
+        let r =
+            RecordEnvelope::new(id(4), run(), timestamp(), Some(reference(9)), p.clone()).unwrap();
+        assert_eq!(
+            r.references().copied().collect::<Vec<_>>(),
+            vec![reference(9), reference(8)]
+        );
+        p.configuration.inherited_policy_refs = vec![reference(4)];
+        assert!(RecordEnvelope::new(id(4), run(), timestamp(), None, p.clone()).is_err());
+        p.configuration.inherited_policy_refs = vec![reference(9)];
+        let conflicting = RecordRef {
+            record_hash: Digest::of_bytes(b"conflict"),
+            ..reference(9)
+        };
+        assert!(RecordEnvelope::new(id(4), run(), timestamp(), Some(conflicting), p).is_err());
+    }
+    #[test]
+    fn policy_corrections_and_direct_reference_checks_preserve_history() {
+        let first = StoredRecord::new(policy_record()).unwrap();
+        let correction = RecordEnvelope::new(
+            id(5),
+            run(),
+            timestamp(),
+            Some(first.reference()),
+            policy_payload(),
+        )
+        .unwrap();
+        correction.verify_supersedes(Some(&first)).unwrap();
+        assert!(correction.verify_supersedes(None).is_err());
+        first.verify_reference(&first.reference(), run()).unwrap();
+        assert!(
+            first
+                .verify_reference(&first.reference(), RunId::from_random_bytes([9; 16]))
+                .is_err()
+        );
+        assert!(
+            first
+                .verify_reference(
+                    &RecordRef {
+                        record_hash: Digest::of_bytes(b"bad"),
+                        ..first.reference()
+                    },
+                    run()
+                )
+                .is_err()
+        );
+        assert_eq!(
+            first.record().digest().unwrap(),
+            policy_record().digest().unwrap()
+        );
+    }
 
     fn run() -> RunId {
         RunId::from_random_bytes([1; 16])
