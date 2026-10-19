@@ -1,7 +1,7 @@
-//! Immutable provenance records and capture evidence bound to artifact identities.
+//! Immutable capture and finding records bound to artifact and evidence identities.
 //!
-//! Envelopes hash validated, typed payloads; CAPTURE is the first supported
-//! payload. Origin claims remain observations until their evidence is resolved.
+//! Envelopes hash validated CAPTURE and FINDING payloads. Observations and
+//! confidence do not establish authorship or grant transformation authority.
 //! Graph closure, authority, persistence, and live capture belong to adapters.
 
 #![expect(
@@ -17,10 +17,10 @@ use serde::{
 };
 
 use super::{
-    artifact::{ArtifactManifest, CaptureInventory},
+    artifact::{ArtifactManifest, CaptureInventory, Entry},
     identity::{
-        Digest, HashDomain, IdentityDocument, IdentityError, RecordId, RecordRef, RunId, Timestamp,
-        WireVersion, canonical_json, decode_json, document_digest,
+        Digest, HashDomain, IdentityDocument, IdentityError, RecordId, RecordRef, RelativePath,
+        RunId, Timestamp, UInt, WireVersion, canonical_json, decode_json, document_digest,
     },
 };
 
@@ -64,6 +64,17 @@ string_tags! { SourceKindBasis { Declared => "DECLARED", Observed => "OBSERVED",
 string_tags! { ClaimBasis { Declared => "DECLARED", Observed => "OBSERVED", Verified => "VERIFIED" } }
 string_tags! { WorktreeState { Clean => "CLEAN", Dirty => "DIRTY", Unknown => "UNKNOWN" } }
 string_tags! { SourceStability { Stable => "STABLE", Changed => "CHANGED", Unknown => "UNKNOWN" } }
+string_tags! { IdentityStatus { Observed => "OBSERVED", Declared => "DECLARED", Unknown => "UNKNOWN" } }
+string_tags! {
+    FindingCategory {
+        ExplicitMarker => "EXPLICIT_MARKER", Metadata => "METADATA",
+        ProtectedNotice => "PROTECTED_NOTICE", SecretCandidate => "SECRET_CANDIDATE",
+        Telemetry => "TELEMETRY", Dependency => "DEPENDENCY",
+        Unsupported => "UNSUPPORTED", Unknown => "UNKNOWN",
+    }
+}
+string_tags! { Confidence { Low => "LOW", Medium => "MEDIUM", High => "HIGH", Unscored => "UNSCORED" } }
+string_tags! { EvidenceKind { Location => "LOCATION", Record => "RECORD", Rule => "RULE" } }
 
 fn deserialize_object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -333,6 +344,438 @@ impl<'de> Deserialize<'de> for CapturePayload {
     }
 }
 
+/// Recorded detector/tool identity; missing details stay explicitly unknown.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ComponentIdentity {
+    name: String,
+    version: Option<String>,
+    binary_digest: Option<Digest>,
+    identity_status: IdentityStatus,
+}
+
+impl ComponentIdentity {
+    pub fn new(
+        name: String,
+        version: Option<String>,
+        binary_digest: Option<Digest>,
+        identity_status: IdentityStatus,
+    ) -> Self {
+        Self {
+            name,
+            version,
+            binary_digest,
+            identity_status,
+        }
+    }
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn version(&self) -> Option<&str> {
+        self.version.as_deref()
+    }
+    pub const fn binary_digest(&self) -> Option<Digest> {
+        self.binary_digest
+    }
+    pub const fn identity_status(&self) -> IdentityStatus {
+        self.identity_status
+    }
+}
+
+impl<'de> Deserialize<'de> for ComponentIdentity {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            name: String,
+            #[serde(deserialize_with = "required_nullable")]
+            version: Option<String>,
+            #[serde(deserialize_with = "required_nullable")]
+            binary_digest: Option<Digest>,
+            identity_status: IdentityStatus,
+        }
+        let f = deserialize_object::<D, Fields>(deserializer)?;
+        Ok(Self::new(
+            f.name,
+            f.version,
+            f.binary_digest,
+            f.identity_status,
+        ))
+    }
+}
+
+/// Half-open byte offsets. Empty ranges, including a position at EOF, are valid;
+/// offsets describe bytes rather than UTF-8 characters or source line numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ByteRange {
+    start: UInt,
+    end_exclusive: UInt,
+}
+
+impl ByteRange {
+    pub fn new(start: UInt, end_exclusive: UInt) -> Result<Self, IdentityError> {
+        if start > end_exclusive {
+            return Err(IdentityError::InvalidDocument(
+                "byte range start exceeds its end",
+            ));
+        }
+        Ok(Self {
+            start,
+            end_exclusive,
+        })
+    }
+    pub const fn start(self) -> UInt {
+        self.start
+    }
+    pub const fn end_exclusive(self) -> UInt {
+        self.end_exclusive
+    }
+    pub fn verify_size(self, size_bytes: UInt) -> Result<(), IdentityError> {
+        if self.end_exclusive > size_bytes {
+            return Err(IdentityError::InvalidDocument(
+                "byte range exceeds the captured file size",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for ByteRange {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            start: UInt,
+            end_exclusive: UInt,
+        }
+        let f = deserialize_object::<D, Fields>(deserializer)?;
+        Self::new(f.start, f.end_exclusive).map_err(de::Error::custom)
+    }
+}
+
+/// Artifact-wide (all null), path-scoped, or blob-scoped location. Byte ranges
+/// require an exact blob hash; a path alone can also identify a directory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Location {
+    path: Option<RelativePath>,
+    file_blob_hash: Option<Digest>,
+    byte_range: Option<ByteRange>,
+}
+
+impl Location {
+    pub fn new(
+        path: Option<RelativePath>,
+        file_blob_hash: Option<Digest>,
+        byte_range: Option<ByteRange>,
+    ) -> Result<Self, IdentityError> {
+        let location = Self {
+            path,
+            file_blob_hash,
+            byte_range,
+        };
+        location.validate()?;
+        Ok(location)
+    }
+    fn validate(&self) -> Result<(), IdentityError> {
+        if self.byte_range.is_some() && self.file_blob_hash.is_none() {
+            return Err(IdentityError::InvalidDocument(
+                "byte ranges require an exact file blob hash",
+            ));
+        }
+        Ok(())
+    }
+    pub fn path(&self) -> Option<&RelativePath> {
+        self.path.as_ref()
+    }
+    pub const fn file_blob_hash(&self) -> Option<Digest> {
+        self.file_blob_hash
+    }
+    pub const fn byte_range(&self) -> Option<ByteRange> {
+        self.byte_range
+    }
+
+    /// Check membership, file identity, and declared bounds in a supplied
+    /// manifest. This does not prove that its blobs are available or intact.
+    pub fn verify_manifest(&self, manifest: &ArtifactManifest) -> Result<(), IdentityError> {
+        let size = if let Some(path) = &self.path {
+            match manifest.entry(path).ok_or(IdentityError::InvalidDocument(
+                "location path is absent from the artifact",
+            ))? {
+                Entry::Directory { .. } => {
+                    if self.file_blob_hash.is_some() {
+                        return Err(IdentityError::InvalidDocument(
+                            "a directory has no file blob or byte range",
+                        ));
+                    }
+                    return Ok(());
+                }
+                Entry::File {
+                    blob_hash,
+                    size_bytes,
+                    ..
+                } => {
+                    if self.file_blob_hash.is_some_and(|hash| hash != *blob_hash) {
+                        return Err(IdentityError::InvalidDocument(
+                            "location blob hash does not match its artifact path",
+                        ));
+                    }
+                    *size_bytes
+                }
+            }
+        } else if let Some(hash) = self.file_blob_hash {
+            let mut sizes = manifest.entries().iter().filter_map(|entry| match entry {
+                Entry::File {
+                    blob_hash,
+                    size_bytes,
+                    ..
+                } if *blob_hash == hash => Some(*size_bytes),
+                _ => None,
+            });
+            let size = sizes.next().ok_or(IdentityError::InvalidDocument(
+                "location blob is absent from the artifact",
+            ))?;
+            if sizes.any(|other| other != size) {
+                return Err(IdentityError::InvalidDocument(
+                    "artifact paths disagree on the size of the located blob",
+                ));
+            }
+            size
+        } else {
+            return Ok(());
+        };
+        if let Some(range) = self.byte_range {
+            range.verify_size(size)?;
+        }
+        Ok(())
+    }
+
+    /// Verify supplied exact bytes for a blob-bound location, including bounds.
+    /// Manifest membership and declared blob sizes are separate checks.
+    pub fn verify_blob(&self, bytes: Option<&[u8]>) -> Result<(), IdentityError> {
+        let hash = self.file_blob_hash.ok_or(IdentityError::InvalidDocument(
+            "location has no file blob binding",
+        ))?;
+        let bytes = bytes.ok_or(IdentityError::MissingBlob)?;
+        if Digest::of_bytes(bytes) != hash {
+            return Err(IdentityError::DigestMismatch);
+        }
+        if let Some(range) = self.byte_range {
+            range.verify_size(UInt::new(bytes.len() as u64))?;
+        }
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for Location {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            #[serde(deserialize_with = "required_nullable")]
+            path: Option<RelativePath>,
+            #[serde(deserialize_with = "required_nullable")]
+            file_blob_hash: Option<Digest>,
+            #[serde(deserialize_with = "required_nullable")]
+            byte_range: Option<ByteRange>,
+        }
+        let f = deserialize_object::<D, Fields>(deserializer)?;
+        Self::new(f.path, f.file_blob_hash, f.byte_range).map_err(de::Error::custom)
+    }
+}
+
+/// Exactly one selected locator is present. Record and rule resolution require
+/// their respective evidence store and rule registry; a locator grants no rights.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct EvidenceLocator {
+    kind: EvidenceKind,
+    location: Option<Location>,
+    record_ref: Option<RecordRef>,
+    rule_id: Option<String>,
+}
+
+impl EvidenceLocator {
+    pub fn for_location(location: Location) -> Self {
+        Self {
+            kind: EvidenceKind::Location,
+            location: Some(location),
+            record_ref: None,
+            rule_id: None,
+        }
+    }
+    pub fn for_record(record_ref: RecordRef) -> Self {
+        Self {
+            kind: EvidenceKind::Record,
+            location: None,
+            record_ref: Some(record_ref),
+            rule_id: None,
+        }
+    }
+    pub fn for_rule(rule_id: String) -> Self {
+        Self {
+            kind: EvidenceKind::Rule,
+            location: None,
+            record_ref: None,
+            rule_id: Some(rule_id),
+        }
+    }
+    fn validate(&self) -> Result<(), IdentityError> {
+        match (self.kind, &self.location, &self.record_ref, &self.rule_id) {
+            (EvidenceKind::Location, Some(location), None, None) => location.validate(),
+            (EvidenceKind::Record, None, Some(_), None)
+            | (EvidenceKind::Rule, None, None, Some(_)) => Ok(()),
+            _ => Err(IdentityError::InvalidDocument(
+                "exactly the selected evidence locator must be non-null",
+            )),
+        }
+    }
+    pub const fn kind(&self) -> EvidenceKind {
+        self.kind
+    }
+    pub fn location(&self) -> Option<&Location> {
+        self.location.as_ref()
+    }
+    pub const fn record_ref(&self) -> Option<RecordRef> {
+        self.record_ref
+    }
+    pub fn rule_id(&self) -> Option<&str> {
+        self.rule_id.as_deref()
+    }
+}
+
+impl<'de> Deserialize<'de> for EvidenceLocator {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            kind: EvidenceKind,
+            #[serde(deserialize_with = "required_nullable")]
+            location: Option<Location>,
+            #[serde(deserialize_with = "required_nullable")]
+            record_ref: Option<RecordRef>,
+            #[serde(deserialize_with = "required_nullable")]
+            rule_id: Option<String>,
+        }
+        let f = deserialize_object::<D, Fields>(deserializer)?;
+        let locator = Self {
+            kind: f.kind,
+            location: f.location,
+            record_ref: f.record_ref,
+            rule_id: f.rule_id,
+        };
+        locator.validate().map_err(de::Error::custom)?;
+        Ok(locator)
+    }
+}
+
+/// Explicit construction input; no finding field is inferred from confidence.
+pub struct FindingData {
+    pub artifact_hash: Digest,
+    pub category: FindingCategory,
+    pub location: Location,
+    pub detector: ComponentIdentity,
+    pub rule_id: Option<String>,
+    pub confidence: Confidence,
+    pub evidence: Vec<EvidenceLocator>,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct FindingPayload {
+    artifact_hash: Digest,
+    category: FindingCategory,
+    location: Location,
+    detector: ComponentIdentity,
+    rule_id: Option<String>,
+    confidence: Confidence,
+    evidence: Vec<EvidenceLocator>,
+    summary: String,
+}
+
+impl FindingPayload {
+    pub fn new(data: FindingData) -> Result<Self, IdentityError> {
+        let finding = Self {
+            artifact_hash: data.artifact_hash,
+            category: data.category,
+            location: data.location,
+            detector: data.detector,
+            rule_id: data.rule_id,
+            confidence: data.confidence,
+            evidence: data.evidence,
+            summary: data.summary,
+        };
+        finding.validate()?;
+        Ok(finding)
+    }
+    pub const fn artifact_hash(&self) -> Digest {
+        self.artifact_hash
+    }
+    pub const fn category(&self) -> FindingCategory {
+        self.category
+    }
+    pub fn location(&self) -> &Location {
+        &self.location
+    }
+    pub fn detector(&self) -> &ComponentIdentity {
+        &self.detector
+    }
+    pub fn rule_id(&self) -> Option<&str> {
+        self.rule_id.as_deref()
+    }
+    pub const fn confidence(&self) -> Confidence {
+        self.confidence
+    }
+    pub fn evidence(&self) -> &[EvidenceLocator] {
+        &self.evidence
+    }
+    pub fn summary(&self) -> &str {
+        &self.summary
+    }
+
+    /// Check the named artifact and every location, including supporting evidence.
+    /// Record/rule locators and detector truth still need independent resolution.
+    pub fn verify_locations(&self, manifest: &ArtifactManifest) -> Result<(), IdentityError> {
+        if manifest.digest()? != self.artifact_hash {
+            return Err(IdentityError::InvalidDocument(
+                "finding artifact hash does not match the manifest",
+            ));
+        }
+        self.location.verify_manifest(manifest)?;
+        for location in self.evidence.iter().filter_map(EvidenceLocator::location) {
+            location.verify_manifest(manifest)?;
+        }
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for FindingPayload {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            artifact_hash: Digest,
+            category: FindingCategory,
+            location: Location,
+            detector: ComponentIdentity,
+            #[serde(deserialize_with = "required_nullable")]
+            rule_id: Option<String>,
+            confidence: Confidence,
+            evidence: Vec<EvidenceLocator>,
+            summary: String,
+        }
+        let f = deserialize_object::<D, Fields>(deserializer)?;
+        Self::new(FindingData {
+            artifact_hash: f.artifact_hash,
+            category: f.category,
+            location: f.location,
+            detector: f.detector,
+            rule_id: f.rule_id,
+            confidence: f.confidence,
+            evidence: f.evidence,
+            summary: f.summary,
+        })
+        .map_err(de::Error::custom)
+    }
+}
+
 mod sealed {
     pub trait Sealed {}
 }
@@ -375,8 +818,39 @@ impl RecordPayload for CapturePayload {
     }
 }
 
-/// A closed envelope whose tag is fixed by its payload type. The default payload
-/// is CAPTURE; other known tags remain unsupported until their contracts exist.
+impl sealed::Sealed for FindingPayload {}
+
+impl RecordPayload for FindingPayload {
+    const RECORD_TYPE: RecordType = RecordType::Finding;
+
+    fn validate(&self) -> Result<(), IdentityError> {
+        self.location.validate()?;
+        for locator in &self.evidence {
+            locator.validate()?;
+        }
+        let mut bindings = BTreeMap::new();
+        for reference in self.references() {
+            if bindings
+                .insert(reference.record_id, reference.record_hash)
+                .is_some_and(|prior| prior != reference.record_hash)
+            {
+                return Err(IdentityError::InvalidDocument(
+                    "finding evidence conflicts on an immutable record binding",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn references(&self) -> impl Iterator<Item = &RecordRef> {
+        self.evidence
+            .iter()
+            .filter_map(|locator| locator.record_ref.as_ref())
+    }
+}
+
+/// A closed envelope whose tag is fixed by its payload type. CAPTURE remains the
+/// default; use FindingPayload for FINDING. Other payloads are not implemented.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RecordEnvelope<P = CapturePayload> {
     schema_version: WireVersion,
@@ -1254,5 +1728,583 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    fn finding_manifest() -> ArtifactManifest {
+        ArtifactManifest::new(vec![Entry::from_bytes(
+            "sample.rs".parse().unwrap(),
+            b"abc",
+            false,
+        )])
+        .unwrap()
+    }
+    fn range(start: u64, end: u64) -> ByteRange {
+        ByteRange::new(UInt::new(start), UInt::new(end)).unwrap()
+    }
+    fn location() -> Location {
+        Location::new(
+            Some("sample.rs".parse().unwrap()),
+            Some(Digest::of_bytes(b"abc")),
+            Some(range(0, 3)),
+        )
+        .unwrap()
+    }
+    fn finding() -> FindingPayload {
+        FindingPayload::new(FindingData {
+            artifact_hash: finding_manifest().digest().unwrap(),
+            category: FindingCategory::ExplicitMarker,
+            location: location(),
+            detector: ComponentIdentity::new(
+                "marker-detector".into(),
+                None,
+                None,
+                IdentityStatus::Unknown,
+            ),
+            rule_id: None,
+            confidence: Confidence::Unscored,
+            evidence: vec![],
+            summary: "Observed marker.".into(),
+        })
+        .unwrap()
+    }
+    fn finding_record() -> RecordEnvelope<FindingPayload> {
+        RecordEnvelope::new(id(3), run(), timestamp(), None, finding()).unwrap()
+    }
+    fn reject_finding(value: &Value) {
+        let bytes = serde_json::to_vec(value).unwrap();
+        assert!(decode_json::<FindingPayload>(&bytes).is_err(), "{value}");
+        let mut envelope = json!(finding_record());
+        envelope["payload"] = value.clone();
+        assert!(
+            document_digest::<RecordEnvelope<FindingPayload>>(
+                &serde_json::to_vec(&envelope).unwrap()
+            )
+            .is_err()
+        );
+    }
+    fn reject_shape<T: DeserializeOwned>(value: &Value) {
+        assert!(
+            decode_json::<T>(&serde_json::to_vec(value).unwrap()).is_err(),
+            "{value}"
+        );
+    }
+
+    #[test]
+    fn finding_tags_are_exact_closed_strings() {
+        assert_tags(&[
+            IdentityStatus::Observed,
+            IdentityStatus::Declared,
+            IdentityStatus::Unknown,
+        ]);
+        assert_tags(&[
+            FindingCategory::ExplicitMarker,
+            FindingCategory::Metadata,
+            FindingCategory::ProtectedNotice,
+            FindingCategory::SecretCandidate,
+            FindingCategory::Telemetry,
+            FindingCategory::Dependency,
+            FindingCategory::Unsupported,
+            FindingCategory::Unknown,
+        ]);
+        assert_tags(&[
+            Confidence::Low,
+            Confidence::Medium,
+            Confidence::High,
+            Confidence::Unscored,
+        ]);
+        assert_tags(&[
+            EvidenceKind::Location,
+            EvidenceKind::Record,
+            EvidenceKind::Rule,
+        ]);
+    }
+
+    #[test]
+    fn finding_round_trip_preserves_exact_payload_and_envelope() {
+        let record = finding_record();
+        let value = json!(&record);
+        assert_eq!(value["record_type"], "FINDING");
+        assert_eq!(value["payload"].as_object().unwrap().len(), 8);
+        assert_eq!(
+            RecordEnvelope::<FindingPayload>::from_json(&serde_json::to_vec(&record).unwrap())
+                .unwrap(),
+            record
+        );
+        let stored = StoredRecord::new(record).unwrap();
+        assert_eq!(
+            StoredRecord::<FindingPayload>::from_json(&serde_json::to_vec(&stored).unwrap())
+                .unwrap(),
+            stored
+        );
+        stored
+            .record()
+            .payload()
+            .verify_locations(&finding_manifest())
+            .unwrap();
+    }
+
+    #[test]
+    fn finding_payload_cannot_be_decoded_or_hashed_as_capture() {
+        let bytes = serde_json::to_vec(&finding_record()).unwrap();
+        assert!(RecordEnvelope::<CapturePayload>::from_json(&bytes).is_err());
+        assert!(
+            RecordEnvelope::<FindingPayload>::from_json(&serde_json::to_vec(&record()).unwrap())
+                .is_err()
+        );
+        for kind in RECORD_TYPES {
+            if kind == RecordType::Finding {
+                continue;
+            }
+            let mut value = json!(finding_record());
+            value["record_type"] = json!(kind);
+            assert!(
+                document_digest::<RecordEnvelope<FindingPayload>>(
+                    &serde_json::to_vec(&value).unwrap()
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn every_finding_field_is_required_and_unknown_fields_are_rejected() {
+        let original = json!(finding());
+        for field in original.as_object().unwrap().keys() {
+            let mut value = original.clone();
+            value.as_object_mut().unwrap().remove(field);
+            reject_finding(&value);
+        }
+        let mut value = original;
+        value["action"] = json!("REMOVE");
+        reject_finding(&value);
+        for bad in [json!([]), json!(null), json!("finding")] {
+            reject_finding(&bad);
+        }
+    }
+
+    #[test]
+    fn component_identity_fields_are_required_closed_and_string_typed() {
+        let original = json!(finding().detector());
+        for field in original.as_object().unwrap().keys() {
+            let mut value = original.clone();
+            value.as_object_mut().unwrap().remove(field);
+            reject_shape::<ComponentIdentity>(&value);
+        }
+        for (field, bad) in [
+            ("extra", json!(true)),
+            ("name", json!(null)),
+            ("version", json!(1)),
+            ("binary_digest", json!("bad")),
+            ("identity_status", json!("VERIFIED")),
+        ] {
+            let mut value = original.clone();
+            value[field] = bad;
+            reject_shape::<ComponentIdentity>(&value);
+        }
+        reject_shape::<ComponentIdentity>(&json!(["detector", null, null, "UNKNOWN"]));
+    }
+
+    #[test]
+    fn partial_component_identity_remains_explicit_and_does_not_infer_observations() {
+        for status in [
+            IdentityStatus::Observed,
+            IdentityStatus::Declared,
+            IdentityStatus::Unknown,
+        ] {
+            let c = ComponentIdentity::new("detector".into(), None, None, status);
+            assert_eq!(
+                decode_json::<ComponentIdentity>(&serde_json::to_vec(&c).unwrap()).unwrap(),
+                c
+            );
+        }
+        let mut before = finding_record();
+        let hash = before.digest().unwrap();
+        before.payload.detector.version = Some(String::new());
+        assert_ne!(hash, before.digest().unwrap());
+        assert_eq!(
+            before.payload.detector.identity_status(),
+            IdentityStatus::Unknown
+        );
+    }
+
+    #[test]
+    fn locations_require_all_nullable_fields_and_closed_object_shape() {
+        let original = json!(Location::new(None, None, None).unwrap());
+        for field in original.as_object().unwrap().keys() {
+            let mut value = original.clone();
+            value.as_object_mut().unwrap().remove(field);
+            reject_shape::<Location>(&value);
+        }
+        for (field, bad) in [
+            ("path", json!("../outside")),
+            ("file_blob_hash", json!("bad")),
+            ("byte_range", json!(["0", "1"])),
+            ("extra", json!(null)),
+        ] {
+            let mut value = original.clone();
+            value[field] = bad;
+            reject_shape::<Location>(&value);
+        }
+        reject_shape::<Location>(&json!([null, null, null]));
+    }
+
+    #[test]
+    fn byte_ranges_reject_bad_order_numeric_spelling_and_array_objects() {
+        assert!(ByteRange::new(UInt::new(4), UInt::new(3)).is_err());
+        for bad in [
+            json!({"start":"4","end_exclusive":"3"}),
+            json!({"start":0,"end_exclusive":"3"}),
+            json!({"start":"00","end_exclusive":"3"}),
+            json!({"start":"0","end_exclusive":"18446744073709551616"}),
+            json!({"start":"0"}),
+            json!({"end_exclusive":"3"}),
+            json!(["0", "3"]),
+            json!({"start":"0","end_exclusive":"3","length":"3"}),
+        ] {
+            reject_shape::<ByteRange>(&bad);
+        }
+    }
+
+    #[test]
+    fn byte_range_bounds_include_empty_eof_and_do_not_overflow() {
+        for (start, end, size, valid) in [
+            (0, 0, 0, true),
+            (0, 3, 3, true),
+            (3, 3, 3, true),
+            (3, 4, 3, false),
+            (u64::MAX, u64::MAX, u64::MAX, true),
+            (u64::MAX, u64::MAX, u64::MAX - 1, false),
+        ] {
+            assert_eq!(
+                range(start, end).verify_size(UInt::new(size)).is_ok(),
+                valid
+            );
+        }
+        assert!(
+            Location::new(Some("sample.rs".parse().unwrap()), None, Some(range(0, 1))).is_err()
+        );
+        assert!(Location::new(None, None, Some(range(0, 0))).is_err());
+    }
+
+    #[test]
+    fn evidence_locator_requires_exactly_the_selected_non_null_field() {
+        for kind in [
+            EvidenceKind::Location,
+            EvidenceKind::Record,
+            EvidenceKind::Rule,
+        ] {
+            for mask in 0..8 {
+                let value = json!({"kind":kind,
+                    "location":if mask & 1 != 0 { json!(location()) } else { Value::Null },
+                    "record_ref":if mask & 2 != 0 { json!(reference(8)) } else { Value::Null },
+                    "rule_id":if mask & 4 != 0 { json!("marker-rule") } else { Value::Null }});
+                let valid = matches!(
+                    (kind, mask),
+                    (EvidenceKind::Location, 1)
+                        | (EvidenceKind::Record, 2)
+                        | (EvidenceKind::Rule, 4)
+                );
+                assert_eq!(
+                    decode_json::<EvidenceLocator>(&serde_json::to_vec(&value).unwrap()).is_ok(),
+                    valid,
+                    "{value}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn evidence_locator_nullable_fields_are_required_and_constructor_shapes_round_trip() {
+        for locator in [
+            EvidenceLocator::for_location(location()),
+            EvidenceLocator::for_record(reference(8)),
+            EvidenceLocator::for_rule("marker-rule".into()),
+        ] {
+            let original = json!(&locator);
+            assert_eq!(
+                decode_json::<EvidenceLocator>(&serde_json::to_vec(&locator).unwrap()).unwrap(),
+                locator
+            );
+            for field in original.as_object().unwrap().keys() {
+                let mut value = original.clone();
+                value.as_object_mut().unwrap().remove(field);
+                reject_shape::<EvidenceLocator>(&value);
+            }
+            let mut value = original;
+            value["extra"] = json!(true);
+            reject_shape::<EvidenceLocator>(&value);
+        }
+        reject_shape::<EvidenceLocator>(&json!(["RULE", null, null, "rule"]));
+    }
+
+    #[test]
+    fn duplicate_finding_fields_are_rejected_at_every_nested_level() {
+        let mut f = finding();
+        f.evidence = vec![EvidenceLocator::for_record(reference(8))];
+        let text = serde_json::to_string(&f).unwrap();
+        for (from, to) in [
+            (
+                "\"summary\":\"Observed marker.\"",
+                "\"summary\":\"Observed marker.\",\"summary\":\"Observed marker.\"",
+            ),
+            ("\"version\":null", "\"version\":null,\"version\":null"),
+            (
+                "\"path\":\"sample.rs\"",
+                "\"path\":\"sample.rs\",\"path\":\"sample.rs\"",
+            ),
+            ("\"start\":\"0\"", "\"start\":\"0\",\"start\":\"0\""),
+            (
+                "\"kind\":\"RECORD\"",
+                "\"kind\":\"RECORD\",\"kind\":\"RECORD\"",
+            ),
+            ("\"rule_id\":null", "\"rule_id\":null,\"rule_id\":null"),
+        ] {
+            let changed = text.replace(from, to);
+            assert_ne!(text, changed);
+            assert!(decode_json::<FindingPayload>(changed.as_bytes()).is_err());
+            assert!(serde_json::from_str::<FindingPayload>(&changed).is_err());
+        }
+    }
+
+    #[test]
+    fn locations_support_artifact_path_and_blob_scopes() {
+        let manifest = finding_manifest();
+        Location::new(None, None, None)
+            .unwrap()
+            .verify_manifest(&manifest)
+            .unwrap();
+        Location::new(Some("sample.rs".parse().unwrap()), None, None)
+            .unwrap()
+            .verify_manifest(&manifest)
+            .unwrap();
+        Location::new(None, Some(Digest::of_bytes(b"abc")), Some(range(0, 3)))
+            .unwrap()
+            .verify_manifest(&manifest)
+            .unwrap();
+        location().verify_manifest(&manifest).unwrap();
+        let directories = ArtifactManifest::new(vec![Entry::Directory {
+            path: "src".parse().unwrap(),
+        }])
+        .unwrap();
+        Location::new(Some("src".parse().unwrap()), None, None)
+            .unwrap()
+            .verify_manifest(&directories)
+            .unwrap();
+    }
+
+    #[test]
+    fn location_manifest_checks_reject_absence_wrong_hash_directory_bytes_and_overrun() {
+        let manifest = finding_manifest();
+        for bad in [
+            Location::new(Some("missing.rs".parse().unwrap()), None, None).unwrap(),
+            Location::new(
+                Some("sample.rs".parse().unwrap()),
+                Some(Digest::of_bytes(b"different")),
+                None,
+            )
+            .unwrap(),
+            Location::new(None, Some(Digest::of_bytes(b"different")), None).unwrap(),
+            Location::new(
+                Some("sample.rs".parse().unwrap()),
+                Some(Digest::of_bytes(b"abc")),
+                Some(range(0, 4)),
+            )
+            .unwrap(),
+        ] {
+            assert!(bad.verify_manifest(&manifest).is_err());
+        }
+        let directories = ArtifactManifest::new(vec![Entry::Directory {
+            path: "src".parse().unwrap(),
+        }])
+        .unwrap();
+        assert!(
+            Location::new(
+                Some("src".parse().unwrap()),
+                Some(Digest::of_bytes(b"")),
+                None
+            )
+            .unwrap()
+            .verify_manifest(&directories)
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn blob_scoped_location_handles_shared_bytes_but_rejects_conflicting_sizes() {
+        let manifest = ArtifactManifest::new(vec![
+            Entry::from_bytes("a".parse().unwrap(), b"abc", false),
+            Entry::from_bytes("b".parse().unwrap(), b"abc", false),
+        ])
+        .unwrap();
+        let location =
+            Location::new(None, Some(Digest::of_bytes(b"abc")), Some(range(0, 3))).unwrap();
+        location.verify_manifest(&manifest).unwrap();
+        let conflicting = ArtifactManifest::new(vec![
+            Entry::from_bytes("a".parse().unwrap(), b"abc", false),
+            Entry::File {
+                path: "b".parse().unwrap(),
+                blob_hash: Digest::of_bytes(b"abc"),
+                size_bytes: UInt::new(4),
+                executable: false,
+            },
+        ])
+        .unwrap();
+        assert!(location.verify_manifest(&conflicting).is_err());
+    }
+
+    #[test]
+    fn exact_blob_verification_distinguishes_missing_tampered_and_empty_bytes() {
+        location().verify_blob(Some(b"abc")).unwrap();
+        assert!(matches!(
+            location().verify_blob(None),
+            Err(IdentityError::MissingBlob)
+        ));
+        assert!(matches!(
+            location().verify_blob(Some(b"abd")),
+            Err(IdentityError::DigestMismatch)
+        ));
+        let empty = Location::new(None, Some(Digest::of_bytes(b"")), Some(range(0, 0))).unwrap();
+        empty.verify_blob(Some(b"")).unwrap();
+        assert!(empty.verify_blob(None).is_err());
+        let overrun =
+            Location::new(None, Some(Digest::of_bytes(b"abc")), Some(range(0, 4))).unwrap();
+        assert!(overrun.verify_blob(Some(b"abc")).is_err());
+        assert!(
+            Location::new(None, None, None)
+                .unwrap()
+                .verify_blob(Some(b"abc"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn byte_locations_do_not_require_utf8_character_boundaries_or_text_files() {
+        for bytes in ["é".as_bytes(), &[0xff, 0x00, 0xfe][..]] {
+            let location =
+                Location::new(None, Some(Digest::of_bytes(bytes)), Some(range(1, 2))).unwrap();
+            location.verify_blob(Some(bytes)).unwrap();
+        }
+    }
+
+    #[test]
+    fn finding_verification_checks_artifact_and_secondary_evidence_locations() {
+        let manifest = finding_manifest();
+        let mut f = finding();
+        f.verify_locations(&manifest).unwrap();
+        let other = ArtifactManifest::new(vec![Entry::from_bytes(
+            "sample.rs".parse().unwrap(),
+            b"abd",
+            false,
+        )])
+        .unwrap();
+        assert!(f.verify_locations(&other).is_err());
+        f.evidence.push(EvidenceLocator::for_location(
+            Location::new(None, Some(Digest::of_bytes(b"abc")), Some(range(0, 4))).unwrap(),
+        ));
+        assert!(f.verify_locations(&manifest).is_err());
+        f.evidence = vec![EvidenceLocator::for_location(location())];
+        f.verify_locations(&manifest).unwrap();
+    }
+
+    #[test]
+    fn finding_hash_matches_independent_sha256_vector() {
+        // Python hashlib over the ASCII fixture and record-domain prefix.
+        assert_eq!(
+            finding_record().digest().unwrap().to_string(),
+            "sha256:58b8aebd415b960c377bb09212deb460aa81269a37c9ae07b37b9668d01cd544"
+        );
+        let pretty = serde_json::to_vec_pretty(&json!(finding_record())).unwrap();
+        assert_eq!(
+            document_digest::<RecordEnvelope<FindingPayload>>(&pretty).unwrap(),
+            finding_record().digest().unwrap()
+        );
+    }
+
+    #[test]
+    fn finding_hash_binds_detector_confidence_rule_location_and_summary() {
+        let original = json!(finding_record());
+        let hash = finding_record().digest().unwrap();
+        for (path, replacement) in [
+            ("/payload/detector/version", json!("1.0")),
+            ("/payload/confidence", json!("HIGH")),
+            ("/payload/rule_id", json!("marker-v1")),
+            ("/payload/summary", json!("Changed summary")),
+            ("/payload/location/byte_range/end_exclusive", json!("2")),
+        ] {
+            let mut value = original.clone();
+            *value.pointer_mut(path).unwrap() = replacement;
+            assert_ne!(
+                document_digest::<RecordEnvelope<FindingPayload>>(
+                    &serde_json::to_vec(&value).unwrap()
+                )
+                .unwrap(),
+                hash
+            );
+        }
+        let mut stored = json!(StoredRecord::new(finding_record()).unwrap());
+        stored["record"]["payload"]["confidence"] = json!("HIGH");
+        assert!(
+            StoredRecord::<FindingPayload>::from_json(&serde_json::to_vec(&stored).unwrap())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn evidence_order_and_unknown_observations_are_preserved() {
+        let mut f = finding();
+        f.category = FindingCategory::Unknown;
+        f.evidence = vec![
+            EvidenceLocator::for_rule("rule-b".into()),
+            EvidenceLocator::for_record(reference(8)),
+            EvidenceLocator::for_location(location()),
+        ];
+        let first = RecordEnvelope::new(id(3), run(), timestamp(), None, f.clone()).unwrap();
+        let decoded =
+            RecordEnvelope::<FindingPayload>::from_json(&serde_json::to_vec(&first).unwrap())
+                .unwrap();
+        assert_eq!(decoded.payload().evidence(), f.evidence());
+        assert_eq!(decoded.payload().confidence(), Confidence::Unscored);
+        f.evidence.reverse();
+        assert_ne!(
+            first.digest().unwrap(),
+            RecordEnvelope::new(id(3), run(), timestamp(), None, f)
+                .unwrap()
+                .digest()
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn finding_record_references_participate_in_envelope_integrity_checks() {
+        let mut f = finding();
+        f.evidence = vec![EvidenceLocator::for_record(reference(8))];
+        let record =
+            RecordEnvelope::new(id(3), run(), timestamp(), Some(reference(9)), f.clone()).unwrap();
+        assert_eq!(
+            record.references().copied().collect::<Vec<_>>(),
+            vec![reference(9), reference(8)]
+        );
+        f.evidence.push(EvidenceLocator::for_record(RecordRef {
+            record_hash: Digest::of_bytes(b"conflict"),
+            ..reference(8)
+        }));
+        assert!(f.validate().is_err());
+        f.evidence = vec![EvidenceLocator::for_record(reference(3))];
+        assert!(RecordEnvelope::new(id(3), run(), timestamp(), None, f).is_err());
+    }
+
+    #[test]
+    fn finding_corrections_and_stored_references_reuse_common_contract() {
+        let previous = StoredRecord::new(finding_record()).unwrap();
+        previous
+            .verify_reference(&previous.reference(), run())
+            .unwrap();
+        let mut f = finding();
+        f.summary = "Corrected observation".into();
+        let correction =
+            RecordEnvelope::new(id(4), run(), timestamp(), Some(previous.reference()), f).unwrap();
+        correction.verify_supersedes(Some(&previous)).unwrap();
+        assert_ne!(correction.digest().unwrap(), previous.record_hash());
+        assert_eq!(previous.record().payload().summary(), "Observed marker.");
     }
 }
