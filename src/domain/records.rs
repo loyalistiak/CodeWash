@@ -1,7 +1,7 @@
-//! Immutable capture, finding, and policy records bound to evidence identities.
+//! Immutable capture, finding, policy, and decision records bound to evidence.
 //!
-//! Envelopes hash validated CAPTURE, FINDING, and POLICY payloads. Observations and
-//! confidence do not establish authorship or grant transformation authority.
+//! Envelopes hash validated CAPTURE, FINDING, POLICY, and DECISION payloads.
+//! Observations and confidence do not establish authorship or grant authority.
 //! Graph closure, authority, persistence, and live capture belong to adapters.
 
 #![expect(
@@ -18,11 +18,13 @@ use serde::{
 
 use super::{
     artifact::{ArtifactManifest, CaptureInventory, Entry},
+    error::ReasonCode,
     identity::{
-        Digest, HashDomain, IdentityDocument, IdentityError, RecordId, RecordRef, RelativePath,
-        RunId, Timestamp, UInt, WireVersion, canonical_json, decode_json, document_digest,
+        Digest, HashDomain, IdentityDocument, IdentityError, ProposalId, RecordId, RecordRef,
+        RelativePath, RunId, Timestamp, UInt, WireVersion, canonical_json, decode_json,
+        document_digest,
     },
-    policy::{CONFIGURATION_SCHEMA, PolicyConfiguration},
+    policy::{Action, CONFIGURATION_SCHEMA, PolicyConfiguration},
 };
 
 macro_rules! string_tags {
@@ -837,6 +839,169 @@ impl<'de> Deserialize<'de> for PolicyPayload {
     }
 }
 
+/// Construction input; set-valued arrays are sorted before validation.
+pub struct DecisionData {
+    pub artifact_hash: Digest,
+    pub plan_ref: Option<RecordRef>,
+    pub proposal_ids: Vec<ProposalId>,
+    pub finding_refs: Vec<RecordRef>,
+    pub policy_ref: RecordRef,
+    pub action: Action,
+    pub matched_rule_ids: Vec<String>,
+    pub reason_codes: Vec<ReasonCode>,
+    pub explanation: String,
+}
+
+/// A policy disposition and its evidence. REMOVE does not authorize file deletion.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DecisionPayload {
+    artifact_hash: Digest,
+    plan_ref: Option<RecordRef>,
+    proposal_ids: Vec<ProposalId>,
+    finding_refs: Vec<RecordRef>,
+    policy_ref: RecordRef,
+    action: Action,
+    matched_rule_ids: Vec<String>,
+    reason_codes: Vec<ReasonCode>,
+    explanation: String,
+}
+impl DecisionPayload {
+    pub fn new(mut data: DecisionData) -> Result<Self, IdentityError> {
+        data.proposal_ids.sort();
+        data.finding_refs.sort_by_key(|r| r.record_id);
+        data.matched_rule_ids.sort();
+        data.reason_codes.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        let payload = Self {
+            artifact_hash: data.artifact_hash,
+            plan_ref: data.plan_ref,
+            proposal_ids: data.proposal_ids,
+            finding_refs: data.finding_refs,
+            policy_ref: data.policy_ref,
+            action: data.action,
+            matched_rule_ids: data.matched_rule_ids,
+            reason_codes: data.reason_codes,
+            explanation: data.explanation,
+        };
+        payload.validate()?;
+        Ok(payload)
+    }
+    pub fn artifact_hash(&self) -> Digest {
+        self.artifact_hash
+    }
+    pub fn plan_ref(&self) -> Option<RecordRef> {
+        self.plan_ref
+    }
+    pub fn proposal_ids(&self) -> &[ProposalId] {
+        &self.proposal_ids
+    }
+    pub fn finding_refs(&self) -> &[RecordRef] {
+        &self.finding_refs
+    }
+    pub fn policy_ref(&self) -> RecordRef {
+        self.policy_ref
+    }
+    pub fn action(&self) -> Action {
+        self.action
+    }
+    pub fn matched_rule_ids(&self) -> &[String] {
+        &self.matched_rule_ids
+    }
+    pub fn reason_codes(&self) -> &[ReasonCode] {
+        &self.reason_codes
+    }
+    pub fn explanation(&self) -> &str {
+        &self.explanation
+    }
+    pub fn verify_policy(
+        &self,
+        policy: &StoredRecord<PolicyPayload>,
+        run_id: RunId,
+    ) -> Result<(), IdentityError> {
+        policy.verify_reference(&self.policy_ref, run_id)?;
+        if self.matched_rule_ids.iter().any(|id| {
+            !policy
+                .record()
+                .payload()
+                .configuration()
+                .rules
+                .iter()
+                .any(|r| &r.rule_id == id)
+        }) {
+            return Err(IdentityError::InvalidDocument(
+                "decision rule is absent from its policy",
+            ));
+        }
+        Ok(())
+    }
+    /// Exact supplied finding set only; plan/proposal graph resolution is separate.
+    pub fn verify_findings(
+        &self,
+        findings: &[StoredRecord<FindingPayload>],
+        run_id: RunId,
+    ) -> Result<(), IdentityError> {
+        if findings.len() != self.finding_refs.len() {
+            return Err(IdentityError::InvalidDocument(
+                "decision finding evidence is incomplete",
+            ));
+        }
+        let supplied: BTreeMap<_, _> = findings
+            .iter()
+            .map(|f| (f.reference().record_id, f))
+            .collect();
+        if supplied.len() != findings.len() {
+            return Err(IdentityError::InvalidDocument(
+                "duplicate supplied finding record",
+            ));
+        }
+        for reference in &self.finding_refs {
+            let record =
+                supplied
+                    .get(&reference.record_id)
+                    .ok_or(IdentityError::InvalidDocument(
+                        "decision finding is missing",
+                    ))?;
+            record.verify_reference(reference, run_id)?;
+            if record.record().payload().artifact_hash() != self.artifact_hash {
+                return Err(IdentityError::DigestMismatch);
+            }
+        }
+        Ok(())
+    }
+}
+impl<'de> Deserialize<'de> for DecisionPayload {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            artifact_hash: Digest,
+            #[serde(deserialize_with = "required_nullable")]
+            plan_ref: Option<RecordRef>,
+            proposal_ids: Vec<ProposalId>,
+            finding_refs: Vec<RecordRef>,
+            policy_ref: RecordRef,
+            action: Action,
+            matched_rule_ids: Vec<String>,
+            reason_codes: Vec<ReasonCode>,
+            explanation: String,
+        }
+        let f: Fields = deserialize_object(d)?;
+        // Wire decoding verifies order; it must not silently repair evidence.
+        let value = Self {
+            artifact_hash: f.artifact_hash,
+            plan_ref: f.plan_ref,
+            proposal_ids: f.proposal_ids,
+            finding_refs: f.finding_refs,
+            policy_ref: f.policy_ref,
+            action: f.action,
+            matched_rule_ids: f.matched_rule_ids,
+            reason_codes: f.reason_codes,
+            explanation: f.explanation,
+        };
+        value.validate().map_err(de::Error::custom)?;
+        Ok(value)
+    }
+}
+
 mod sealed {
     pub trait Sealed {}
 }
@@ -931,8 +1096,58 @@ impl RecordPayload for PolicyPayload {
     }
 }
 
+impl sealed::Sealed for DecisionPayload {}
+impl RecordPayload for DecisionPayload {
+    const RECORD_TYPE: RecordType = RecordType::Decision;
+    fn validate(&self) -> Result<(), IdentityError> {
+        if !self.proposal_ids.is_empty() && self.plan_ref.is_none() {
+            return Err(IdentityError::InvalidDocument(
+                "proposal decisions require an exact plan reference",
+            ));
+        }
+        if self.proposal_ids.windows(2).any(|w| w[0] >= w[1])
+            || self
+                .finding_refs
+                .windows(2)
+                .any(|w| w[0].record_id >= w[1].record_id)
+            || self.matched_rule_ids.windows(2).any(|w| w[0] >= w[1])
+            || self
+                .reason_codes
+                .windows(2)
+                .any(|w| w[0].as_str() >= w[1].as_str())
+        {
+            return Err(IdentityError::InvalidDocument(
+                "decision sets must be unique and sorted",
+            ));
+        }
+        if self.matched_rule_ids.iter().any(|id| id.trim().is_empty()) {
+            return Err(IdentityError::InvalidDocument(
+                "decision rule IDs must not be blank",
+            ));
+        }
+        let mut bindings = BTreeMap::new();
+        for reference in self.references() {
+            if bindings
+                .insert(reference.record_id, reference.record_hash)
+                .is_some_and(|prior| prior != reference.record_hash)
+            {
+                return Err(IdentityError::InvalidDocument(
+                    "decision references conflict on an immutable binding",
+                ));
+            }
+        }
+        Ok(())
+    }
+    fn references(&self) -> impl Iterator<Item = &RecordRef> {
+        self.plan_ref
+            .iter()
+            .chain(self.finding_refs.iter())
+            .chain(std::iter::once(&self.policy_ref))
+    }
+}
+
 /// A closed envelope whose tag is fixed by its payload type. CAPTURE remains the
-/// default; use FindingPayload or PolicyPayload for those implemented contracts.
+/// default; other implemented payloads select their own exact tags.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RecordEnvelope<P = CapturePayload> {
     schema_version: WireVersion,
@@ -1174,6 +1389,262 @@ mod tests {
         RecordType::Recovery,
         RecordType::Retention,
     ];
+
+    fn decision_data() -> DecisionData {
+        DecisionData {
+            artifact_hash: Digest::of_bytes(b"artifact"),
+            plan_ref: None,
+            proposal_ids: vec![],
+            finding_refs: vec![],
+            policy_ref: reference(9),
+            action: Action::Preserve,
+            matched_rule_ids: vec![],
+            reason_codes: vec![BuiltinReason::ScopeDenied.into()],
+            explanation: "Unmatched finding retained.".into(),
+        }
+    }
+    fn decision_record() -> RecordEnvelope<DecisionPayload> {
+        RecordEnvelope::new(
+            id(6),
+            run(),
+            timestamp(),
+            None,
+            DecisionPayload::new(decision_data()).unwrap(),
+        )
+        .unwrap()
+    }
+    fn reject_decision(v: &Value) {
+        let bytes = serde_json::to_vec(v).unwrap();
+        assert!(RecordEnvelope::<DecisionPayload>::from_json(&bytes).is_err());
+        assert!(document_digest::<RecordEnvelope<DecisionPayload>>(&bytes).is_err());
+    }
+
+    #[test]
+    fn decision_round_trip_keeps_required_null_and_external_hash() {
+        let r = decision_record();
+        let stored = StoredRecord::new(r.clone()).unwrap();
+        assert_eq!(
+            StoredRecord::<DecisionPayload>::from_json(&serde_json::to_vec(&stored).unwrap())
+                .unwrap(),
+            stored
+        );
+        assert_eq!(r.payload().plan_ref(), None);
+        assert!(r.payload().proposal_ids().is_empty());
+        assert_eq!(r.record_type(), RecordType::Decision);
+    }
+    #[test]
+    fn decision_record_hash_matches_independent_python_vector() {
+        assert_eq!(
+            decision_record().digest().unwrap().to_string(),
+            "sha256:586687e3815215908ac938a22765d3588178374dec4027f4cf5e950036ca01a7"
+        );
+        assert_eq!(
+            document_digest::<RecordEnvelope<DecisionPayload>>(
+                &serde_json::to_vec_pretty(&decision_record()).unwrap()
+            )
+            .unwrap(),
+            decision_record().digest().unwrap()
+        );
+    }
+    #[test]
+    fn every_decision_field_is_required_closed_and_object_only() {
+        let original = json!(decision_record());
+        for key in original["payload"].as_object().unwrap().keys() {
+            let mut v = original.clone();
+            v["payload"].as_object_mut().unwrap().remove(key);
+            reject_decision(&v);
+        }
+        let mut v = original.clone();
+        v["payload"]["unknown"] = json!(true);
+        reject_decision(&v);
+        for bad in [json!([]), json!([null]), json!(null), json!("decision")] {
+            let mut v = original.clone();
+            v["payload"] = bad;
+            reject_decision(&v);
+        }
+        let mut v = original;
+        v["payload"]["policy_ref"] = json!([id(9), reference(9).record_hash]);
+        reject_decision(&v);
+    }
+    #[test]
+    fn duplicate_decision_properties_and_nested_reference_keys_reject() {
+        let mut d = decision_data();
+        d.plan_ref = Some(reference(7));
+        d.finding_refs = vec![reference(8)];
+        let r = RecordEnvelope::new(
+            id(6),
+            run(),
+            timestamp(),
+            None,
+            DecisionPayload::new(d).unwrap(),
+        )
+        .unwrap();
+        let text = serde_json::to_string(&json!(r)).unwrap();
+        for (key, value) in [
+            ("action", json!("PRESERVE")),
+            ("plan_ref", json!(reference(7))),
+            ("policy_ref", json!(reference(9))),
+            ("record_hash", json!(reference(8).record_hash)),
+        ] {
+            let needle = format!("{}:{}", json!(key), value);
+            let changed = text.replacen(&needle, &format!("{needle},{needle}"), 1);
+            assert_ne!(changed, text);
+            assert!(RecordEnvelope::<DecisionPayload>::from_json(changed.as_bytes()).is_err());
+        }
+    }
+    #[test]
+    fn decision_constructor_sorts_sets_and_wire_rejects_unsorted_or_duplicate_values() {
+        let mut d = decision_data();
+        d.plan_ref = Some(reference(7));
+        d.proposal_ids = vec![
+            ProposalId::from_random_bytes([9; 16]),
+            ProposalId::from_random_bytes([8; 16]),
+        ];
+        d.finding_refs = vec![reference(5), reference(4)];
+        d.matched_rule_ids = vec!["z".into(), "a".into()];
+        d.reason_codes = vec![
+            BuiltinReason::ScopeDenied.into(),
+            BuiltinReason::ProtectedContent.into(),
+        ];
+        let r = RecordEnvelope::new(
+            id(6),
+            run(),
+            timestamp(),
+            None,
+            DecisionPayload::new(d).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r.payload().matched_rule_ids(), &["a", "z"]);
+        for key in [
+            "proposal_ids",
+            "finding_refs",
+            "matched_rule_ids",
+            "reason_codes",
+        ] {
+            let mut v = json!(r);
+            v["payload"][key].as_array_mut().unwrap().reverse();
+            reject_decision(&v);
+            let mut v = json!(r);
+            let a = v["payload"][key].as_array_mut().unwrap();
+            a.push(a[0].clone());
+            reject_decision(&v);
+        }
+    }
+    #[test]
+    fn proposal_decisions_require_a_plan_and_conflicting_reference_bindings_reject() {
+        let mut d = decision_data();
+        d.proposal_ids = vec![ProposalId::from_random_bytes([8; 16])];
+        assert!(DecisionPayload::new(d).is_err());
+        let mut d = decision_data();
+        d.plan_ref = Some(RecordRef {
+            record_hash: Digest::of_bytes(b"other"),
+            ..reference(9)
+        });
+        assert!(DecisionPayload::new(d).is_err());
+        let mut d = decision_data();
+        d.finding_refs = vec![reference(6)];
+        let payload = DecisionPayload::new(d).unwrap();
+        assert!(RecordEnvelope::new(id(6), run(), timestamp(), None, payload).is_err());
+    }
+    #[test]
+    fn decision_tags_reason_codes_and_ids_keep_typed_wire_contracts() {
+        for (key, bad) in [
+            ("action", json!({"REMOVE":null})),
+            ("action", json!("ALLOW")),
+            ("reason_codes", json!(["arbitrary reason"])),
+            ("matched_rule_ids", json!([""])),
+            ("proposal_ids", json!(["invalid"])),
+        ] {
+            let mut v = json!(decision_record());
+            v["payload"][key] = bad;
+            reject_decision(&v);
+        }
+        let bytes = serde_json::to_vec(&decision_record()).unwrap();
+        assert!(RecordEnvelope::<CapturePayload>::from_json(&bytes).is_err());
+        assert!(RecordEnvelope::<PolicyPayload>::from_json(&bytes).is_err());
+        assert!(RecordEnvelope::<FindingPayload>::from_json(&bytes).is_err());
+    }
+    #[test]
+    fn decision_digest_binds_action_reasons_explanation_policy_and_artifact() {
+        let r = decision_record();
+        for (path, value) in [
+            ("/payload/action", json!("BLOCK")),
+            ("/payload/explanation", json!("Changed")),
+            ("/payload/reason_codes", json!(["CW_REVIEW_REQUIRED"])),
+            ("/payload/matched_rule_ids", json!(["named"])),
+            ("/payload/artifact_hash", json!(Digest::of_bytes(b"other"))),
+            ("/payload/policy_ref", json!(reference(8))),
+        ] {
+            let mut v = json!(r);
+            *v.pointer_mut(path).unwrap() = value;
+            assert_ne!(
+                document_digest::<RecordEnvelope<DecisionPayload>>(
+                    &serde_json::to_vec(&v).unwrap()
+                )
+                .unwrap(),
+                r.digest().unwrap()
+            );
+        }
+        let mut v = json!(StoredRecord::new(r).unwrap());
+        v["record"]["payload"]["action"] = json!("BLOCK");
+        assert!(
+            StoredRecord::<DecisionPayload>::from_json(&serde_json::to_vec(&v).unwrap()).is_err()
+        );
+    }
+    #[test]
+    fn decision_direct_policy_and_finding_verification_checks_all_bindings() {
+        let policy = StoredRecord::new(policy_record()).unwrap();
+        let finding = StoredRecord::new(finding_record()).unwrap();
+        let mut d = decision_data();
+        d.artifact_hash = finding.record().payload().artifact_hash();
+        d.policy_ref = policy.reference();
+        d.finding_refs = vec![finding.reference()];
+        d.matched_rule_ids = vec!["remove-marker".into()];
+        let payload = DecisionPayload::new(d).unwrap();
+        payload.verify_policy(&policy, run()).unwrap();
+        payload
+            .verify_findings(std::slice::from_ref(&finding), run())
+            .unwrap();
+        assert!(payload.verify_findings(&[], run()).is_err());
+        assert!(
+            payload
+                .verify_findings(&[finding.clone(), finding.clone()], run())
+                .is_err()
+        );
+        assert!(
+            payload
+                .verify_findings(
+                    std::slice::from_ref(&finding),
+                    RunId::from_random_bytes([9; 16])
+                )
+                .is_err()
+        );
+        let mut bad = payload.clone();
+        bad.artifact_hash = Digest::of_bytes(b"other");
+        assert!(
+            bad.verify_findings(std::slice::from_ref(&finding), run())
+                .is_err()
+        );
+        bad = payload.clone();
+        bad.matched_rule_ids = vec!["missing".into()];
+        assert!(bad.verify_policy(&policy, run()).is_err());
+    }
+    #[test]
+    fn decision_corrections_keep_history_and_same_type_run_checks() {
+        let previous = StoredRecord::new(decision_record()).unwrap();
+        let next = RecordEnvelope::new(
+            id(7),
+            run(),
+            timestamp(),
+            Some(previous.reference()),
+            DecisionPayload::new(decision_data()).unwrap(),
+        )
+        .unwrap();
+        next.verify_supersedes(Some(&previous)).unwrap();
+        assert!(next.verify_supersedes(None).is_err());
+        assert_eq!(previous.record_hash(), decision_record().digest().unwrap());
+        assert_eq!(next.references().count(), 2);
+    }
 
     fn policy_payload() -> PolicyPayload {
         PolicyPayload::new(
