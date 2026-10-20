@@ -1,0 +1,17 @@
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    gcc binutils libc6-dev coreutils ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY toolchain/ /opt/cw/
+COPY cargo-deny /opt/cw/bin/cargo-deny
+COPY codewash-probe /opt/cw/bin/codewash-probe
+RUN for tool in ar as cc ld cp env sleep; do \
+      cp -L "$(command -v "$tool")" "/opt/cw/bin/$tool"; \
+    done \
+    && chown root:root /opt/cw/bin/codewash-probe \
+    && chmod 4755 /opt/cw/bin/codewash-probe \
+    && mkdir -p /cw/source /cw/deps /cw/config /cw/scratch
+ENV PATH=/opt/cw/bin:/usr/bin:/bin
+USER 1000:1000
+WORKDIR /cw/source

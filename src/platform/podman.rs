@@ -41,6 +41,7 @@ pub struct PodmanRunner<'a> {
     registry: &'a Registry,
     pin: ProfilePin,
     locations: Locations,
+    qualified: Option<(Digest, qualify::ProbeObservation)>,
 }
 impl<'a> PodmanRunner<'a> {
     pub fn new(
@@ -55,6 +56,7 @@ impl<'a> PodmanRunner<'a> {
             registry,
             pin,
             locations,
+            qualified: None,
         })
     }
     fn definition(&self) -> &RunnerDefinition {
@@ -296,7 +298,7 @@ impl<'a> PodmanRunner<'a> {
                         .get("advisories")
                         .and_then(|a| a.get("db-path"))
                         .and_then(toml::Value::as_str)
-                        != Some("/cw/deps/advisory-dbs")
+                        != Some("/cw/scratch/advisory-dbs")
                     {
                         return Err(invalid(
                             "dependency policy must select the pinned offline advisory mount",
@@ -384,12 +386,22 @@ impl<'a> PodmanRunner<'a> {
                     "runtime components were not observed or launcher pin differs",
                 ));
             }
+            for observed in
+                crate::profiles::provision::host_components(&data, &self.locations.podman)?
+            {
+                if !definition.runtime.components.contains(&observed) {
+                    return Err(invalid(
+                        "observed host runtime identity differs from its pin",
+                    ));
+                }
+            }
             let stable = crate::domain::identity::canonical_json(&serde_json::to_vec(
                 &serde_json::json!({
                     "host_boot":Digest::of_bytes(&host_bytes),"arch":data["host"]["arch"],"os":data["host"]["os"],
                     "kernel":data["host"]["kernel"],"cpus":data["host"]["cpus"],"memory_total":data["host"]["memTotal"],
                     "cgroup_version":data["host"]["cgroupVersion"],"cgroup_manager":data["host"]["cgroupManager"],
-                    "oci_runtime":data["host"]["ociRuntime"],"podman":data["version"]
+                    "oci_runtime":data["host"]["ociRuntime"],"podman":data["version"],
+                    "observed_runtime":crate::profiles::provision::host_components(&data,&self.locations.podman)?
                 }),
             )?)?;
             Ok((Digest::of_bytes(&stable), fixture))
@@ -634,16 +646,29 @@ impl<'a> PodmanRunner<'a> {
             .and_then(|v| Self::cgroup_path(v, &id))
             .unwrap_or_default();
         let mut result = None;
-        if start.stop == Stop::Completed && start.code == Some(0) && !cgroup.is_empty() {
+        let bound = state.as_ref().is_ok_and(|v| {
+            let image = v["Image"].as_str().unwrap_or("");
+            let image = format!("sha256:{}", image.trim_start_matches("sha256:"));
+            image == self.definition().runtime.image_digest.to_string()
+                && v["HostConfig"]["Privileged"] == false
+                && v["HostConfig"]["ReadonlyRootfs"] == true
+                && v["HostConfig"]["NetworkMode"] == "none"
+                && v["Config"]["User"] == "1000:1000"
+                && v["Mounts"].as_array().is_some_and(|mounts| {
+                    mounts.iter().all(|m| match m["Destination"].as_str() {
+                        Some("/cw/source" | "/cw/deps" | "/cw/config") => m["RW"] == false,
+                        Some("/cw/scratch") => true,
+                        _ => false,
+                    })
+                })
+        });
+        if start.stop == Stop::Completed && start.code == Some(0) && !cgroup.is_empty() && bound {
             let seed = self.launch(
                 vec![
                     "exec".into(),
                     id.clone(),
-                    "/opt/cw/bin/cp".into(),
-                    "-R".into(),
-                    "--no-dereference".into(),
-                    "/cw/deps/cargo".into(),
-                    "/cw/scratch/cargo".into(),
+                    "/opt/cw/bin/codewash-probe".into(),
+                    "--prepare-cache".into(),
                 ],
                 r.timeout.saturating_sub(started.elapsed()),
                 r.output_limit,
@@ -683,6 +708,16 @@ impl<'a> PodmanRunner<'a> {
             } else {
                 result = Some(seed);
             }
+        }
+        #[cfg(test)]
+        if result.is_none() {
+            eprintln!(
+                "runner start/binding failed: start={:?} code={:?} stderr={} cgroup_owned={} bound={bound}",
+                start.stop,
+                start.code,
+                String::from_utf8_lossy(&start.stderr),
+                !cgroup.is_empty()
+            );
         }
         let stopped = self.stop_job(&id, &cgroup, r.limits.stop_grace_ms.get());
         if let Some(observed) = result {
@@ -726,9 +761,24 @@ impl RunnerPort for PodmanRunner<'_> {
             environment: self.environment(PrivacyResult::NotEvaluated),
         };
         let mut guarded = || cancelled() || started.elapsed() >= timeout;
-        let Ok((host, fixture)) = self.prerequisites(&r, &mut guarded) else {
-            return unavailable();
+        let (host, fixture) = match self.prerequisites(&r, &mut guarded) {
+            Ok(v) => v,
+            Err(error) => {
+                #[cfg(test)]
+                eprintln!("runner prerequisites failed: {error:?}");
+                let _ = error;
+                return unavailable();
+            }
         };
+        let key=Digest::of_bytes(&crate::domain::identity::canonical_json(&serde_json::to_vec(&serde_json::json!({
+            "profile":self.pin.digest,"host":host,"fixture":fixture,"artifact":r.artifact.digest().expect("verified artifact"),"limits":r.limits,
+            "timeout_ms":timeout.as_millis().to_string(),"output_limit":r.output_limit.to_string()
+        })).unwrap()).unwrap());
+        let cached = self
+            .qualified
+            .as_ref()
+            .filter(|(k, _)| *k == key)
+            .map(|(_, v)| v.clone());
         let probe = Invocation {
             program: Program::Probe,
             args: vec![
@@ -736,6 +786,10 @@ impl RunnerPort for PodmanRunner<'_> {
                 format!("--profile={}", self.pin.digest),
                 format!("--host={host}"),
                 format!("--fixture={fixture}"),
+                format!(
+                    "--mode={}",
+                    if cached.is_some() { "inspect" } else { "full" }
+                ),
             ],
         };
         r.timeout = timeout.saturating_sub(started.elapsed());
@@ -744,28 +798,123 @@ impl RunnerPort for PodmanRunner<'_> {
             || observed.exit_code != Some(0)
             || !observed.whole_job_stopped
         {
+            #[cfg(test)]
+            eprintln!(
+                "runner guest failed {:?} {:?}: {}",
+                observed.status,
+                observed.exit_code,
+                String::from_utf8_lossy(&observed.stderr)
+            );
             return observed;
         }
-        let Ok(_qualified) = qualify::assess(
-            &self.pin,
-            self.definition(),
-            &r.limits,
-            host,
-            fixture,
-            &observed.stdout,
-        ) else {
+        let guest = match decode_json::<crate::platform::probe::Guest>(&observed.stdout) {
+            Ok(v) => v,
+            Err(_) => return unavailable(),
+        };
+        let mut host_cases = vec![];
+        let measured = |name: &str, passed: bool, o: &RunnerObservation| {
+            qualify::ProbeCase{case_id:name.into(),passed,attempts:crate::domain::identity::UInt::new(1),
+            evidence_digest:Digest::of_bytes(&serde_json::to_vec(&serde_json::json!({"status":format!("{:?}",o.status),"exit_code":o.exit_code,"whole_job_stopped":o.whole_job_stopped,
+                "duration_ms":o.duration_ms.to_string(),"stdout_digest":Digest::of_bytes(&o.stdout),"stderr_digest":Digest::of_bytes(&o.stderr)})).unwrap())}
+        };
+        if cached.is_none() {
+            r.timeout = timeout.saturating_sub(started.elapsed());
+            let output = self.one_job(
+                &r,
+                &Invocation {
+                    program: Program::Probe,
+                    args: vec!["--fixture=output".into()],
+                },
+                &mut guarded,
+            );
+            if !output.whole_job_stopped {
+                return output;
+            }
+            host_cases.push(measured(
+                "output",
+                output.status == RunStatus::OutputLimit
+                    && output.stdout.len() + output.stderr.len() <= r.output_limit,
+                &output,
+            ));
+            r.timeout = timeout
+                .saturating_sub(started.elapsed())
+                .min(Duration::from_secs(8));
+            let timed = self.one_job(
+                &r,
+                &Invocation {
+                    program: Program::Probe,
+                    args: vec!["--fixture=descendants".into()],
+                },
+                &mut guarded,
+            );
+            if !timed.whole_job_stopped {
+                return timed;
+            }
+            let child = decode_json::<Value>(&timed.stdout)
+                .ok()
+                .is_some_and(|v| v == serde_json::json!({"child_started":true}));
+            host_cases.push(measured(
+                "timeout",
+                timed.status == RunStatus::Timeout,
+                &timed,
+            ));
+            host_cases.push(measured(
+                "descendants",
+                timed.status == RunStatus::Timeout && child,
+                &timed,
+            ));
+        }
+        let info = self.launch(
+            vec!["info".into(), "--format=json".into()],
+            timeout.saturating_sub(started.elapsed()),
+            1_048_576,
+            &mut guarded,
+        );
+        if info.stop != Stop::Completed || info.code != Some(0) || !info.child_stopped {
+            return unavailable();
+        }
+        let Ok(info) = decode_json::<Value>(&info.stdout) else {
             return unavailable();
         };
+        let Ok(host_components) =
+            crate::profiles::provision::host_components(&info, &self.locations.podman)
+        else {
+            return unavailable();
+        };
+        let qualification = match qualify::combine(
+            qualify::BoundaryBinding {
+                pin: &self.pin,
+                definition: self.definition(),
+                limits: &r.limits,
+                host,
+                fixture,
+            },
+            guest,
+            host_components,
+            host_cases,
+            cached.as_ref(),
+        ) {
+            Ok(v) => v,
+            Err(error) => {
+                #[cfg(test)]
+                eprintln!("runner boundary observations did not pass: {error:?}");
+                let _ = error;
+                return unavailable();
+            }
+        };
+        let proof = serde_json::to_vec(&qualification).expect("validated finite qualification");
+        self.qualified = Some((key, qualification));
+
         if r.invocation.program == Program::Probe {
             return RunnerObservation {
                 environment: self.environment(PrivacyResult::Pass),
-                qualification: Some(observed.stdout.clone()),
+                qualification: Some(proof.clone()),
                 ..observed
             };
         }
         r.timeout = timeout.saturating_sub(started.elapsed());
         let mut answer = self.one_job(&r, &r.invocation, &mut guarded);
-        answer.qualification = Some(observed.stdout.clone());
+        answer.qualification = Some(proof);
         if answer.whole_job_stopped {
             answer.environment = self.environment(PrivacyResult::Pass);
         }

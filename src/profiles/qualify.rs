@@ -85,6 +85,164 @@ pub const CASES: [&str; 15] = [
     "timeout",
     "descendants",
 ];
+pub struct BoundaryBinding<'a> {
+    pub pin: &'a ProfilePin,
+    pub definition: &'a RunnerDefinition,
+    pub limits: &'a ExecutionLimits,
+    pub host: Digest,
+    pub fixture: Digest,
+}
+/// Combine fresh guest measurements with host-owned termination observations.
+/// A cached stress result is accepted only for the same measured boundary.
+pub fn combine(
+    binding: BoundaryBinding<'_>,
+    guest: crate::platform::probe::Guest,
+    mut host_components: Vec<crate::domain::records::ComponentIdentity>,
+    host_cases: Vec<ProbeCase>,
+    previous: Option<&ProbeObservation>,
+) -> Result<ProbeObservation, IdentityError> {
+    let BoundaryBinding {
+        pin,
+        definition,
+        limits,
+        host,
+        fixture,
+    } = binding;
+    use crate::platform::probe;
+    if guest.schema_version != "0.1.0"
+        || guest.profile_digest != pin.digest.to_string()
+        || guest.host_fingerprint != host.to_string()
+        || guest.fixture_revision != fixture.to_string()
+    {
+        return Err(invalid("guest response binding changed"));
+    }
+    let namespaces = probe::namespaces().map_err(|_| invalid("host namespaces unavailable"))?;
+    let private = guest.namespaces.len() == namespaces.len()
+        && namespaces.iter().all(|n| {
+            guest.namespaces.iter().filter(|g| g.name == n.name).count() == 1
+                && guest
+                    .namespaces
+                    .iter()
+                    .any(|g| g.name == n.name && g.digest != n.digest)
+        });
+    let mut cases = guest
+        .cases
+        .into_iter()
+        .map(|c| {
+            Ok(ProbeCase {
+                case_id: c.case_id,
+                passed: c.passed,
+                attempts: UInt::new(c.attempts),
+                evidence_digest: c.evidence_digest.parse()?,
+            })
+        })
+        .collect::<Result<Vec<_>, IdentityError>>()?;
+    let expected = if previous.is_some() {
+        probe::LOCAL_CASES.to_vec()
+    } else {
+        probe::LOCAL_CASES
+            .into_iter()
+            .chain(probe::RESOURCE_CASES)
+            .collect()
+    };
+    if cases.len() != expected.len()
+        || expected
+            .iter()
+            .any(|id| cases.iter().filter(|c| c.case_id == *id).count() != 1)
+    {
+        return Err(invalid("guest case inventory changed"));
+    }
+    if let Some(old) = previous {
+        assess(
+            pin,
+            definition,
+            limits,
+            host,
+            fixture,
+            &serde_json::to_vec(old)?,
+        )?;
+        cases.extend(
+            old.cases
+                .iter()
+                .filter(|c| {
+                    probe::RESOURCE_CASES.contains(&c.case_id.as_str())
+                        || ["output", "timeout", "descendants"].contains(&c.case_id.as_str())
+                })
+                .cloned(),
+        );
+        if !host_cases.is_empty() {
+            return Err(invalid(
+                "cached qualification has unexpected replacement cases",
+            ));
+        }
+    } else {
+        cases.extend(host_cases);
+    }
+    for c in guest.components {
+        host_components.push(crate::domain::records::ComponentIdentity::new(
+            c.name,
+            Some(c.version),
+            Some(c.binary_digest.parse()?),
+            IdentityStatus::Observed,
+        ));
+    }
+    if host_components.len() != definition.runtime.components.len()
+        || definition.runtime.components.iter().any(|c| {
+            host_components
+                .iter()
+                .filter(|v| v.name() == c.name())
+                .count()
+                != 1
+        })
+    {
+        return Err(invalid("observed component inventory changed"));
+    }
+    let host_components = definition
+        .runtime
+        .components
+        .iter()
+        .map(|c| {
+            host_components
+                .iter()
+                .find(|v| v.name() == c.name())
+                .unwrap()
+                .clone()
+        })
+        .collect();
+    cases.sort_by(|a, b| a.case_id.cmp(&b.case_id));
+    let result = ProbeObservation {
+        schema_version: WireVersion::V0_1_0,
+        fixture_revision: fixture,
+        profile_digest: pin.digest,
+        image_digest: definition.runtime.image_digest,
+        host_fingerprint: host,
+        components: host_components,
+        uid: UInt::new(guest.uid),
+        seccomp_mode: UInt::new(guest.seccomp_mode),
+        no_new_privileges: guest.no_new_privileges,
+        cap_effective: guest.cap_effective,
+        private_namespaces: private,
+        source_readonly: guest.source_readonly,
+        credentials_absent: guest.credentials_absent,
+        network_interfaces: guest.network_interfaces,
+        memory_max: UInt::new(guest.memory_max),
+        memory_swap_max: UInt::new(guest.memory_swap_max),
+        cpu_quota_us: UInt::new(guest.cpu_quota_us),
+        cpu_period_us: UInt::new(guest.cpu_period_us),
+        pids_max: UInt::new(guest.pids_max),
+        scratch_max_bytes: UInt::new(guest.scratch_max_bytes),
+        cases,
+    };
+    assess(
+        pin,
+        definition,
+        limits,
+        host,
+        fixture,
+        &serde_json::to_vec(&result)?,
+    )?;
+    Ok(result)
+}
 pub fn fixture_revision(
     registry: &crate::profiles::registry::Registry,
     definition: &RunnerDefinition,
@@ -191,6 +349,96 @@ mod tests {
         domain::profiles::Definition,
         validation::plan::tests::{Fixture, probe},
     };
+    #[test]
+    fn assembled_probe_requires_fresh_namespaces_bindings_and_complete_cached_cases() {
+        use crate::platform::probe as guest;
+        let f = Fixture::new();
+        let r = f.runner_request("core-capability");
+        let Definition::Runner(d) = &r.profile.definition else {
+            panic!()
+        };
+        let pin = &f
+            .policy
+            .record()
+            .payload()
+            .configuration()
+            .execution
+            .profile;
+        let good = probe(&r);
+        let binding = || BoundaryBinding {
+            pin,
+            definition: d,
+            limits: &r.limits,
+            host: good.host_fingerprint,
+            fixture: good.fixture_revision,
+        };
+        let raw = guest::Guest {
+            schema_version: "0.1.0".into(),
+            profile_digest: pin.digest.to_string(),
+            host_fingerprint: good.host_fingerprint.to_string(),
+            fixture_revision: good.fixture_revision.to_string(),
+            components: good
+                .components
+                .iter()
+                .map(|c| guest::Component {
+                    name: c.name().into(),
+                    version: c.version().unwrap().into(),
+                    binary_digest: c.binary_digest().unwrap().to_string(),
+                })
+                .collect(),
+            namespaces: guest::namespaces()
+                .unwrap()
+                .into_iter()
+                .map(|mut n| {
+                    n.digest = guest::hash(n.name.as_bytes());
+                    n
+                })
+                .collect(),
+            uid: good.uid.get(),
+            seccomp_mode: good.seccomp_mode.get(),
+            no_new_privileges: good.no_new_privileges,
+            cap_effective: good.cap_effective.clone(),
+            source_readonly: true,
+            credentials_absent: true,
+            network_interfaces: good.network_interfaces.clone(),
+            memory_max: good.memory_max.get(),
+            memory_swap_max: good.memory_swap_max.get(),
+            cpu_quota_us: good.cpu_quota_us.get(),
+            cpu_period_us: good.cpu_period_us.get(),
+            pids_max: good.pids_max.get(),
+            scratch_max_bytes: good.scratch_max_bytes.get(),
+            cases: good
+                .cases
+                .iter()
+                .filter(|c| guest::LOCAL_CASES.contains(&c.case_id.as_str()))
+                .map(|c| guest::Case {
+                    case_id: c.case_id.clone(),
+                    passed: true,
+                    attempts: 1,
+                    evidence_digest: c.evidence_digest.to_string(),
+                })
+                .collect(),
+        };
+        combine(binding(), raw.clone(), vec![], vec![], Some(&good)).unwrap();
+        assert!(combine(binding(), raw.clone(), vec![], vec![], None).is_err());
+        let mut bad = raw.clone();
+        bad.namespaces = guest::namespaces().unwrap();
+        assert!(combine(binding(), bad, vec![], vec![], Some(&good)).is_err());
+        let mut bad = raw.clone();
+        bad.profile_digest = Digest::of_bytes(b"stale-profile").to_string();
+        assert!(combine(binding(), bad, vec![], vec![], Some(&good)).is_err());
+        let mut bad = raw.clone();
+        bad.cases.pop();
+        assert!(combine(binding(), bad, vec![], vec![], Some(&good)).is_err());
+        let mut stale = good.clone();
+        stale
+            .cases
+            .iter_mut()
+            .find(|c| c.case_id == "timeout")
+            .unwrap()
+            .passed = false;
+        assert!(combine(binding(), raw, vec![], vec![], Some(&stale)).is_err());
+    }
     #[test]
     fn scripted_probe_cannot_qualify_with_missing_failed_or_duplicate_boundary_cases() {
         let f = Fixture::new();

@@ -11,7 +11,7 @@ host() {
   test "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs
 
   sudo apt-get update
-  sudo apt-get install -y --no-install-recommends podman uidmap dbus-user-session slirp4netns fuse-overlayfs
+  sudo apt-get install -y --no-install-recommends podman uidmap dbus-user-session slirp4netns fuse-overlayfs libxxhash0
   if ! id cwrunner >/dev/null 2>&1; then
     sudo useradd --create-home --shell /bin/bash cwrunner
   fi
@@ -59,7 +59,117 @@ PY
   fi
 }
 
+as_runner() {
+  (cd /var/tmp; sudo -u cwrunner env -i \
+    HOME="$CW_RUNNER_ROOT/runtime-home" PATH=/usr/bin:/bin \
+    XDG_RUNTIME_DIR="/run/user/$CW_RUNNER_UID" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$CW_RUNNER_UID/bus" "$@")
+}
+
+assets() {
+  test -n "$CW_RUNNER_ROOT"
+  local context sysroot base image fetched advisory source_rev
+  context="$CW_RUNNER_ROOT/image-context"
+  sysroot=$(rustc --print sysroot)
+  sudo install -d -m 0700 "$context" "$CW_RUNNER_ROOT/project" "$CW_RUNNER_ROOT/cargo-cache" \
+    "$CW_RUNNER_ROOT/dependencies/cargo" "$CW_RUNNER_ROOT/dependencies/advisory-dbs" \
+    "$CW_RUNNER_ROOT/config" "$CW_RUNNER_ROOT/evidence"
+  sudo cp -a "$sysroot" "$context/toolchain"
+  sudo cp packaging/runner/Containerfile "$context/Containerfile"
+  sudo cp target/release/codewash-runner-probe "$context/codewash-probe"
+  local archive
+  archive=$(mktemp)
+  curl --fail --location --retry 3 --max-time 120 \
+    https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz -o "$archive"
+  printf '9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f  %s\n' "$archive" | sha256sum --check
+  local unpack
+  unpack=$(mktemp -d)
+  tar -xzf "$archive" -C "$unpack"
+  sudo install -m 0755 "$unpack/cargo-deny-0.20.2-x86_64-unknown-linux-musl/cargo-deny" "$context/cargo-deny"
+  rm -rf "$unpack" "$archive"
+  sudo cp Cargo.toml Cargo.lock rust-toolchain.toml "$CW_RUNNER_ROOT/project/"
+  sudo cp -a src "$CW_RUNNER_ROOT/project/"
+  sudo cp -a "${CARGO_HOME:-$HOME/.cargo}/registry" "$CW_RUNNER_ROOT/cargo-cache/"
+  sudo cp /usr/share/containers/seccomp.json "$CW_RUNNER_ROOT/config/seccomp.json"
+  sudo chown -R cwrunner:cwrunner "$CW_RUNNER_ROOT"
+  as_runner /usr/bin/podman --remote=false pull docker.io/library/ubuntu:24.04
+  base=$(as_runner /usr/bin/podman --remote=false image inspect docker.io/library/ubuntu:24.04 --format '{{index .RepoDigests 0}}')
+  test -n "$base"
+  as_runner /usr/bin/podman --remote=false build --pull=never --build-arg "BASE_IMAGE=$base" \
+    --tag localhost/codewash-ci:setup "$context"
+  image=$(as_runner /usr/bin/podman --remote=false image inspect localhost/codewash-ci:setup --format '{{.Id}}')
+  as_runner /usr/bin/podman --remote=false run --rm --pull=never --network=none --read-only \
+    --cap-drop=ALL --security-opt=no-new-privileges --user=1000:1000 \
+    --entrypoint=/opt/cw/bin/codewash-probe "$image" --inventory > runner-evidence/inventory.json
+  advisory=$(python3 - <<'PY'
+import ctypes
+url=b'https://github.com/rustsec/advisory-db'
+lib=ctypes.CDLL('libxxhash.so.0')
+lib.XXH64.argtypes=[ctypes.c_void_p,ctypes.c_size_t,ctypes.c_ulonglong]
+lib.XXH64.restype=ctypes.c_ulonglong
+print('advisory-db-'+format(lib.XXH64(url,len(url),0xca80de71),'016x'))
+PY
+)
+  as_runner /usr/bin/git clone --depth=1 https://github.com/RustSec/advisory-db \
+    "$CW_RUNNER_ROOT/dependencies/advisory-dbs/$advisory"
+  source_rev=$(as_runner /usr/bin/git -C "$CW_RUNNER_ROOT/dependencies/advisory-dbs/$advisory" rev-parse HEAD)
+  fetched=$(date +%s%3N)
+  # Retain origin and fetch time before removing setup-only Git metadata.
+  sudo rm -rf "$CW_RUNNER_ROOT/dependencies/advisory-dbs/$advisory/.git"
+  printf '%s\n' "$fetched" | sudo tee "$CW_RUNNER_ROOT/dependencies/advisory-dbs/$advisory/codewash-fetch-time" >/dev/null
+  printf "[advisories]\ndb-path = '/cw/scratch/advisory-dbs'\n[licenses]\nallow = ['MIT', 'Apache-2.0']\n" \
+    | sudo tee "$CW_RUNNER_ROOT/config/deny.toml" >/dev/null
+  CW_IMAGE="$image" CW_BASE="$base" CW_FETCHED="$fetched" CW_ADVISORY_REV="$source_rev" sudo -E python3 - <<'PY'
+import datetime,hashlib,json,os,pathlib
+root=pathlib.Path(os.environ['CW_RUNNER_ROOT'])
+digest=lambda b:'sha256:'+hashlib.sha256(b).hexdigest()
+fixture=digest(pathlib.Path('src/platform/probe.rs').read_bytes())
+inventory=json.loads(pathlib.Path('runner-evidence/inventory.json').read_text())
+image=os.environ['CW_IMAGE']
+if not image.startswith('sha256:'): image='sha256:'+image
+bundle={'schema_version':'0.1.0','image_digest':image,
+ 'launcher_digest':digest(pathlib.Path('/usr/bin/podman').read_bytes()),
+ 'components':inventory,'fixture_revision':fixture,
+ 'advisory_fetched_at':datetime.datetime.fromtimestamp(int(os.environ['CW_FETCHED'])/1000,datetime.timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z')}
+(root/'bundle.json').write_text(json.dumps(bundle,sort_keys=True,separators=(',',':'))+'\n')
+(root/'config/probe-fixture.json').write_text(json.dumps({'schema_version':'0.1.0','revision':fixture})+'\n')
+pathlib.Path('runner-evidence/setup.json').write_text(json.dumps({'scope':'explicit-setup','workflow_qualified':False,
+ 'base_image':os.environ['CW_BASE'],'bundle':bundle,
+ 'advisory_origin':'https://github.com/RustSec/advisory-db','advisory_commit':os.environ['CW_ADVISORY_REV']},sort_keys=True,separators=(',',':'))+'\n')
+PY
+  sudo chown -R cwrunner:cwrunner "$CW_RUNNER_ROOT"
+  for snapshot in dependencies config; do
+    sudo find "$CW_RUNNER_ROOT/$snapshot" -type d -exec chmod 0500 {} +
+    sudo find "$CW_RUNNER_ROOT/$snapshot" -type f -exec chmod 0400 {} +
+  done
+  sudo chmod 0400 "$CW_RUNNER_ROOT/bundle.json"
+}
+
+qualify() {
+  local status=0
+  (cd /var/tmp; sudo -u cwrunner env -i \
+    HOME="$CW_RUNNER_ROOT/runtime-home" \
+    PATH="$CW_RUNNER_ROOT/image-context/toolchain/bin:/usr/bin:/bin" \
+    CARGO_HOME="$CW_RUNNER_ROOT/cargo-cache" \
+    XDG_RUNTIME_DIR="/run/user/$CW_RUNNER_UID" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$CW_RUNNER_UID/bus" \
+    CW_RUNNER_ROOT="$CW_RUNNER_ROOT" CW_EVIDENCE_DIR="$CW_RUNNER_ROOT/evidence" \
+    timeout --kill-after=15s 15m "$CW_RUNNER_ROOT/image-context/toolchain/bin/cargo" \
+      test --manifest-path "$CW_RUNNER_ROOT/project/Cargo.toml" --lib --locked --offline \
+      app::setup::tests::ci_ -- --ignored --nocapture --test-threads=1) || status=$?
+  sudo cp -a "$CW_RUNNER_ROOT/evidence/." runner-evidence/
+  sudo chown -R "$(id -u):$(id -g)" runner-evidence
+  python3 - <<'PY'
+import json,pathlib
+for p in sorted(pathlib.Path('runner-evidence').glob('*.json')):
+ print(p.name+': '+json.dumps(json.loads(p.read_text()),sort_keys=True,separators=(',',':')))
+PY
+  return "$status"
+}
+
 case "${1:-}" in
   host) host ;;
-  *) printf 'Usage: provision.sh host\n' >&2; exit 2 ;;
+  assets) assets ;;
+  qualify) qualify ;;
+  *) printf 'Usage: provision.sh {host|assets|qualify}\n' >&2; exit 2 ;;
 esac

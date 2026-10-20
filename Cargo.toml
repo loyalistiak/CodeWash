@@ -22,6 +22,10 @@ path = "src/main.rs"
 name = "codewash-model-bridge"
 path = "src/bin/codewash-model-bridge.rs"
 
+[[bin]]
+name = "codewash-runner-probe"
+path = "src/bin/codewash-runner-probe.rs"
+
 [dependencies]
 # Its Unicode 17 tables require the compatible unicode-ident revision in Cargo.lock.
 ra-ap-rustc_lexer = "=0.177.0"

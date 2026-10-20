@@ -42,7 +42,7 @@ jobs:
         run: cargo test --locked --offline
 
   runner:
-    name: Rootless runner prerequisites
+    name: Measured rootless runner and wash
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -51,7 +51,17 @@ jobs:
           persist-credentials: false
       - name: Explicitly provision the isolated CI account
         run: bash packaging/runner/provision.sh host
-      - name: Retain measured host readiness
+      - name: Provision the pinned development toolchain
+        run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+      - name: Fetch declared dependencies during setup
+        run: cargo fetch --locked
+      - name: Build the trusted guest probe
+        run: cargo build --release --bin codewash-runner-probe --locked --offline
+      - name: Explicitly provision the pinned image and offline assets
+        run: bash packaging/runner/provision.sh assets
+      - name: Measure the boundary and execute real wash validation
+        run: bash packaging/runner/provision.sh qualify
+      - name: Retain measured runner evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
