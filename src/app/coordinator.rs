@@ -1,37 +1,54 @@
-//! Limited source inspection: authorized capture, analysis, and durable evidence.
+//! Source inspection and guarded deterministic WASH orchestration.
 //!
-//! This entry point only accepts an explicit local INSPECT request. It neither
-//! dispatches models/project commands nor constructs or applies cleanup plans.
-//! The live driver supplies session/time observations; profile qualification,
-//! wash execution and the CLI remain separate consumers.
+//! Capture immutable source, persist a proposed plan, then require current
+//! CHANGE authority before private staging. The backend stops at VALIDATING;
+//! measured qualification, check execution, models, review/export and CLI wiring
+//! remain separate consumers. Gate observations come from trusted adapters.
 #![cfg_attr(
     not(test),
     expect(dead_code, reason = "Foreground inspection commands are pending.")
 )]
-use super::authorization::TimeObservation;
+use super::{
+    authorization::{
+        AppliedRevision, MutationCoordinator, MutationError, MutationMetadata, TimeObservation,
+    },
+    budget::RunBudget,
+};
 use crate::{
     analysis::{self, Analysis, AnalysisLimits, DetectorPack},
     domain::{
+        error::BuiltinReason,
         event::{EventData, EventType},
-        identity::{IdentityError, RecordId, Timestamp},
-        lifecycle::{RunMode, Stage, Transition},
+        identity::{Digest, IdentityError, OperationId, RecordId, RecordRef, Timestamp, UInt},
+        lifecycle::{Outcome, RunMode, Stage, Transition},
+        policy::Action,
         records::{
-            Actor, ActorBasis, ActorKind, CapturePayload, FindingPayload, PolicyPayload,
-            RecordEnvelope, RunPayload, StoredRecord,
+            Actor, ActorBasis, ActorKind, AuthorityAction, AuthorizationPayload, CapturePayload,
+            ComponentIdentity, FindingPayload, GrantKind, PolicyPayload, RecordEnvelope,
+            RevocationPayload, RunPayload, StoredRecord,
         },
     },
     evidence::{
         journal::{self, EvidenceBatch, History, RecordObject},
         sqlite::SqliteJournal,
     },
-    policy::compile::CompiledPolicy,
-    workspace::capture::{self, CaptureLimits, CapturedSource},
+    policy::{
+        compile::CompiledPolicy,
+        evaluate::Gate,
+        grants::{self, AuthorityView},
+    },
+    ports::store::MutationJournal,
+    wash::plan::{self, BuiltCleanupPlan, CleanupRequest},
+    workspace::{
+        capture::{self, CaptureLimits, CapturedSource},
+        staging::StagingRoot,
+    },
 };
-use std::{collections::BTreeMap, path::Path};
+use std::{cell::RefCell, collections::BTreeMap, path::Path};
 fn invalid(s: &'static str) -> IdentityError {
     IdentityError::InvalidDocument(s)
 }
-pub struct InspectionRequest<'a> {
+pub struct SourceRequest<'a> {
     pub source: &'a Path,
     pub evidence_root: &'a Path,
     pub run: &'a StoredRecord<RunPayload>,
@@ -97,21 +114,36 @@ fn add_event(
     Ok(())
 }
 pub fn inspect(
-    r: InspectionRequest<'_>,
+    r: SourceRequest<'_>,
     mut clock: impl FnMut() -> TimeObservation,
+) -> Result<Inspection, IdentityError> {
+    let budget = RefCell::new(RunBudget::new(r.run, r.policy)?);
+    let mut result = capture_run(&r, RunMode::Inspect, None, &budget, &mut clock, &mut || {
+        false
+    })?;
+    result.journal.finish_inspection(budget.borrow().at())?;
+    Ok(result)
+}
+fn capture_run(
+    r: &SourceRequest<'_>,
+    mode: RunMode,
+    run_grant: Option<&StoredRecord<AuthorizationPayload>>,
+    budget: &RefCell<RunBudget>,
+    clock: &mut impl FnMut() -> TimeObservation,
+    cancelled: &mut impl FnMut() -> bool,
 ) -> Result<Inspection, IdentityError> {
     r.run.verify()?;
     let request = r.run.record().payload();
     let run_id = r.run.record().run_id();
     r.policy.verify_reference(&request.policy_ref, run_id)?;
-    if request.mode != RunMode::Inspect
+    if request.mode != mode
         || request.requested_by != *r.session
         || r.session.kind != ActorKind::Human
         || r.session.identity_basis != ActorBasis::LocalSession
         || r.policy.record().payload().configuration() != r.compiled.configuration()
     {
         return Err(invalid(
-            "inspection requires the owning explicit local INSPECT request and exact effective policy",
+            "capture requires the owning explicit local request and exact effective policy",
         ));
     }
     let cfg = r.policy.record().payload().configuration();
@@ -131,24 +163,14 @@ pub fn inspect(
     if source.starts_with(&evidence) || evidence.starts_with(&source) {
         return Err(invalid("inspection source and evidence must be disjoint"));
     }
-    let wall = std::cell::Cell::new(r.run.record().recorded_at());
-    let elapsed = std::cell::Cell::new(0u64);
-    let origin = wall.get().unix_millis();
-    let duration = request.limits.deadline_at.unix_millis() - origin;
-    if duration <= 0 || duration > i128::from(cfg.budget_caps.max_run_runtime_ms.get()) {
-        return Err(invalid("inspection deadline exceeds effective policy"));
-    }
     let mut guard = || {
-        let observed = clock();
-        if observed.wall < wall.get()
-            || observed.elapsed_ms.get() < elapsed.get()
-            || observed.wall >= request.limits.deadline_at
-            || i128::from(observed.elapsed_ms.get()) >= duration
-        {
-            return Err(invalid("inspection clock rollback or deadline reached"));
+        budget
+            .borrow_mut()
+            .observe(clock(), cancelled())
+            .map_err(|stop| stop.error())?;
+        if let Some(grant) = run_grant {
+            check_run_grant(r, grant, budget.borrow().at())?;
         }
-        wall.set(observed.wall);
-        elapsed.set(observed.elapsed_ms.get());
         Ok(())
     };
     guard()?;
@@ -166,7 +188,7 @@ pub fn inspect(
     };
     let mut h = History {
         run_id,
-        mode: RunMode::Inspect,
+        mode,
         records: BTreeMap::new(),
         manifests: BTreeMap::new(),
         intents: BTreeMap::new(),
@@ -179,6 +201,9 @@ pub fn inspect(
         .collect::<Result<Vec<_>, _>>()?;
     records.push(RecordObject::new(r.policy)?);
     records.push(RecordObject::new(r.run)?);
+    if let Some(grant) = run_grant {
+        records.push(RecordObject::new(grant)?);
+    }
     state_event(&mut h, None, Stage::Preparing, r.run.record().recorded_at())?;
     add_event(&mut h, &records, r.run.record().recorded_at())?;
     state_event(
@@ -189,7 +214,7 @@ pub fn inspect(
     )?;
     let source = capture::capture(r.source, &request.requested_scope, &limits, &mut guard)?;
     guard()?;
-    let capture_at = wall.get();
+    let capture_at = budget.borrow().at();
     let capture = source.record(
         run_id,
         RecordId::from_random_bytes(journal::random_bytes()?),
@@ -201,7 +226,7 @@ pub fn inspect(
     state_event(&mut h, Some(Stage::Capturing), Stage::Analyzing, capture_at)?;
     let analysis = analysis::analyze(&source, r.pack, &r.analysis_limits, &mut guard)?;
     guard()?;
-    let analysis_at = wall.get();
+    let analysis_at = budget.borrow().at();
     let findings = analysis
         .findings()
         .iter()
@@ -242,7 +267,7 @@ pub fn inspect(
     let mut store = SqliteJournal::create(
         r.evidence_root,
         run_id,
-        RunMode::Inspect,
+        mode,
         EvidenceBatch {
             records,
             manifests: vec![source.manifest().clone(), pack_manifest],
@@ -251,8 +276,17 @@ pub fn inspect(
         h.events,
         checkpoint,
     )?;
-    guard()?;
-    store.finish_inspection(wall.get())?;
+    if let Err(error) = guard() {
+        if mode == RunMode::Wash {
+            close_wash(
+                &mut store,
+                &budget.borrow(),
+                Outcome::Blocked,
+                BuiltinReason::AuthExpired,
+            )?;
+        }
+        return Err(error);
+    }
     Ok(Inspection {
         source,
         analysis,
@@ -260,6 +294,430 @@ pub fn inspect(
         findings,
         journal: store,
     })
+}
+
+fn check_run_grant(
+    r: &SourceRequest<'_>,
+    grant: &StoredRecord<AuthorizationPayload>,
+    at: Timestamp,
+) -> Result<(), IdentityError> {
+    grant.verify_reference(&grant.reference(), r.run.record().run_id())?;
+    let p = grant.record().payload();
+    if r.run.record().payload().mode != RunMode::Wash
+        || p.grant_kind != GrantKind::Run
+        || p.actor != *r.session
+        || p.run_request_ref != r.run.reference()
+        || p.policy_ref != r.policy.reference()
+        || !p.permitted_actions.contains(&AuthorityAction::ReadSource)
+        || grant.record().recorded_at() < r.run.record().recorded_at()
+        || grant.record().recorded_at() > at
+        || p.valid_until.is_some_and(|expiry| at >= expiry)
+    {
+        return Err(invalid(
+            "live owning RUN authority over the exact request is required",
+        ));
+    }
+    Ok(())
+}
+
+/// Observations from the owning qualification/validation adapters. These are
+/// not qualification evidence; Unknown/Fail never enables a staging effect.
+#[derive(Clone, Copy)]
+pub struct WashGates {
+    pub run_ref: RecordRef,
+    pub policy_ref: RecordRef,
+    pub input_artifact_hash: Digest,
+    pub profile_qualified: Gate,
+    pub baseline_validated: Gate,
+    pub validation_preserved: Gate,
+}
+impl WashGates {
+    fn blocker(self) -> Option<BuiltinReason> {
+        if self.profile_qualified != Gate::Pass {
+            Some(BuiltinReason::ProfileUnqualified)
+        } else if self.baseline_validated == Gate::Fail || self.validation_preserved == Gate::Fail {
+            Some(BuiltinReason::CheckFailed)
+        } else if self.baseline_validated != Gate::Pass || self.validation_preserved != Gate::Pass {
+            Some(BuiltinReason::CheckIncomplete)
+        } else {
+            None
+        }
+    }
+}
+pub struct WashRequest<'a> {
+    pub source: SourceRequest<'a>,
+    pub run_grant: Option<&'a StoredRecord<AuthorizationPayload>>,
+    pub gates: WashGates,
+}
+
+/// A foreground backend session. Its journal writer lease stays owned across
+/// the authorization wait; dropping it never permits replay on restart.
+pub struct PreparedWash {
+    run: StoredRecord<RunPayload>,
+    policy: StoredRecord<PolicyPayload>,
+    run_grant: StoredRecord<AuthorizationPayload>,
+    session: Actor,
+    budget: RefCell<RunBudget>,
+    built: BuiltCleanupPlan,
+    journal: SqliteJournal,
+    mutation: MutationCoordinator,
+    staging: StagingRoot,
+}
+
+pub fn prepare_wash(
+    r: WashRequest<'_>,
+    mut clock: impl FnMut() -> TimeObservation,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<PreparedWash, IdentityError> {
+    let input = &r.source;
+    let request = input.run.record().payload();
+    if request.mode != RunMode::Wash
+        || request.requested_model_profile.is_some()
+        || input
+            .policy
+            .record()
+            .payload()
+            .configuration()
+            .model
+            .profile
+            .is_some()
+        || request.limits.max_model_calls.get() != 0
+        || request.limits.max_context_tokens.get() != 0
+    {
+        return Err(invalid(
+            "this backend entry point only supports explicit deterministic WASH",
+        ));
+    }
+    let grant = r
+        .run_grant
+        .ok_or_else(|| invalid("RUN authority is missing"))?;
+    let budget = RefCell::new(RunBudget::new(input.run, input.policy)?);
+    budget
+        .borrow_mut()
+        .observe(clock(), cancelled())
+        .map_err(|stop| stop.error())?;
+    check_run_grant(input, grant, budget.borrow().at())?;
+    let staging = StagingRoot::new(input.evidence_root, input.source)
+        .map_err(|_| invalid("private WASH staging root is unavailable"))?;
+    let mut captured = capture_run(
+        input,
+        RunMode::Wash,
+        Some(grant),
+        &budget,
+        &mut clock,
+        &mut cancelled,
+    )?;
+    if r.gates.run_ref != input.run.reference()
+        || r.gates.policy_ref != input.policy.reference()
+        || r.gates.input_artifact_hash != captured.source.manifest().digest()?
+    {
+        close_wash(
+            &mut captured.journal,
+            &budget.borrow(),
+            Outcome::Blocked,
+            BuiltinReason::EvidenceInvalid,
+        )?;
+        return Err(invalid(
+            "WASH gate observations do not bind the exact run, policy and captured artifact",
+        ));
+    }
+    let validation = if r.gates.baseline_validated == Gate::Pass {
+        r.gates.validation_preserved
+    } else {
+        r.gates.baseline_validated
+    };
+    let plan_at = budget.borrow().at();
+    let built = plan::build_cleanup(
+        CleanupRequest {
+            run: input.run,
+            compiled: input.compiled,
+            policy: input.policy,
+            capture: &captured.capture,
+            source: &captured.source,
+            findings: &captured.findings,
+            pack: input.pack,
+            analysis_limits: &input.analysis_limits,
+            previous_plan: None,
+            profile_qualified: r.gates.profile_qualified,
+            budget_available: Gate::Pass,
+            validation_preserved: validation,
+            recorded_at: plan_at,
+        },
+        journal::random_bytes,
+        || {
+            budget
+                .borrow_mut()
+                .observe(clock(), cancelled())
+                .map_err(|stop| stop.error())?;
+            check_run_grant(input, grant, budget.borrow().at())
+        },
+    );
+    let built = match built {
+        Ok(built) => built,
+        Err(error) => {
+            close_wash(
+                &mut captured.journal,
+                &budget.borrow(),
+                Outcome::Blocked,
+                if grant
+                    .record()
+                    .payload()
+                    .valid_until
+                    .is_some_and(|expiry| budget.borrow().at() >= expiry)
+                {
+                    BuiltinReason::AuthExpired
+                } else {
+                    BuiltinReason::EvidenceInvalid
+                },
+            )?;
+            return Err(error);
+        }
+    };
+    let mut records = vec![RecordObject::new(built.plan())?];
+    records.extend(
+        built
+            .decisions()
+            .iter()
+            .map(RecordObject::new)
+            .collect::<Result<Vec<_>, _>>()?,
+    );
+    let checkpoint = captured.journal.view()?.journal;
+    captured.journal.record_wash_plan(
+        checkpoint,
+        EvidenceBatch {
+            records,
+            manifests: vec![built.expected().clone()],
+            blobs: built.blobs().clone(),
+        },
+        built.plan(),
+        budget.borrow().at(),
+    )?;
+    let denied = built
+        .decisions()
+        .iter()
+        .find(|d| d.record().payload().action() == Action::Block)
+        .map(|d| {
+            d.record()
+                .payload()
+                .reason_codes()
+                .iter()
+                .find_map(|r| r.builtin())
+                .unwrap_or(BuiltinReason::ScopeDenied)
+        });
+    if let Some(reason) = r.gates.blocker().or(denied) {
+        close_wash(
+            &mut captured.journal,
+            &budget.borrow(),
+            Outcome::Blocked,
+            reason,
+        )?;
+    }
+    Ok(PreparedWash {
+        run: input.run.clone(),
+        policy: input.policy.clone(),
+        run_grant: grant.clone(),
+        session: input.session.clone(),
+        budget,
+        built,
+        journal: captured.journal,
+        mutation: MutationCoordinator::new(input.run, input.session.clone())?,
+        staging,
+    })
+}
+
+fn close_wash(
+    journal: &mut SqliteJournal,
+    budget: &RunBudget,
+    outcome: Outcome,
+    reason: BuiltinReason,
+) -> Result<(), IdentityError> {
+    let view = journal.view()?;
+    let (outcome, reason) = if outcome == Outcome::Incomplete {
+        (outcome, reason)
+    } else {
+        budget
+            .stopped()
+            .map_or((outcome, reason), |stop| (stop.outcome(), stop.reason()))
+    };
+    journal.stop_wash(view.journal, outcome, reason.into(), budget.at())
+}
+
+fn authority_blocker(
+    view: &AuthorityView<'_>,
+    revoked: &[StoredRecord<RevocationPayload>],
+    at: Timestamp,
+) -> Option<BuiltinReason> {
+    if revoked.iter().any(|r| {
+        r.record().recorded_at() <= at
+            && r.record().payload().actor == *view.session
+            && [view.run_grant.reference(), view.change_grant.reference()]
+                .contains(&r.record().payload().authorization_ref)
+    }) {
+        Some(BuiltinReason::AuthRevoked)
+    } else if [view.run_grant, view.change_grant].iter().any(|g| {
+        g.record()
+            .payload()
+            .valid_until
+            .is_some_and(|expiry| at >= expiry)
+    }) {
+        Some(BuiltinReason::AuthExpired)
+    } else {
+        None
+    }
+}
+
+impl PreparedWash {
+    pub fn plan(&self) -> &BuiltCleanupPlan {
+        &self.built
+    }
+    pub fn journal(&self) -> &SqliteJournal {
+        &self.journal
+    }
+    pub fn revoke(
+        &mut self,
+        revocation: &StoredRecord<RevocationPayload>,
+    ) -> Result<(), MutationError> {
+        self.mutation.revoke(&mut self.journal, revocation)
+    }
+    /// Check the currently displayed plan and live authority before recording
+    /// intent. A missing/invalid grant leaves an unmodified authorization wait.
+    pub fn apply(
+        &mut self,
+        grant: Option<&StoredRecord<AuthorizationPayload>>,
+        applier: ComponentIdentity,
+        mut clock: impl FnMut() -> TimeObservation,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<AppliedRevision, MutationError> {
+        let checkpoint = self.journal.view().map_err(|_| MutationError::Incomplete)?;
+        if checkpoint.writer.stage != Stage::AwaitingAuthorization {
+            return Err(MutationError::Blocked(invalid(
+                "WASH is not awaiting current plan authority",
+            )));
+        }
+        let guarded = self.budget.borrow_mut().observe(clock(), cancelled());
+        if let Err(stop) = guarded {
+            close_wash(
+                &mut self.journal,
+                &self.budget.borrow(),
+                stop.outcome(),
+                stop.reason(),
+            )
+            .map_err(|_| MutationError::Incomplete)?;
+            return Err(MutationError::Blocked(stop.error()));
+        }
+        let verified = self
+            .built
+            .verified()
+            .ok_or_else(|| MutationError::Blocked(invalid("WASH plan is held by policy")))?;
+        let grant =
+            grant.ok_or_else(|| MutationError::Blocked(invalid("CHANGE authority is missing")))?;
+        let view = AuthorityView {
+            run: &self.run,
+            policy: &self.policy,
+            run_grant: &self.run_grant,
+            change_grant: grant,
+            decisions: self.built.decisions(),
+            session: &self.session,
+        };
+        let revoked = self
+            .journal
+            .revocations()
+            .map_err(|_| MutationError::Incomplete)?;
+        if let Err(error) = grants::check(verified, &view, &revoked, self.budget.borrow().at()) {
+            if let Some(reason) = authority_blocker(&view, &revoked, self.budget.borrow().at()) {
+                close_wash(
+                    &mut self.journal,
+                    &self.budget.borrow(),
+                    Outcome::Blocked,
+                    reason,
+                )
+                .map_err(|_| MutationError::Incomplete)?;
+            }
+            return Err(MutationError::Blocked(error));
+        }
+        let metadata = MutationMetadata {
+            operation_id: OperationId::from_random_bytes(
+                journal::random_bytes().map_err(MutationError::Blocked)?,
+            ),
+            record_id: RecordId::from_random_bytes(
+                journal::random_bytes().map_err(MutationError::Blocked)?,
+            ),
+            applier,
+        };
+        let reserved = self
+            .budget
+            .borrow_mut()
+            .reserve_changes(verified.changed_files(), verified.replacement_bytes());
+        if let Err(stop) = reserved {
+            close_wash(
+                &mut self.journal,
+                &self.budget.borrow(),
+                stop.outcome(),
+                stop.reason(),
+            )
+            .map_err(|_| MutationError::Incomplete)?;
+            return Err(MutationError::Blocked(stop.error()));
+        }
+        self.journal
+            .authorize_wash(
+                checkpoint.journal,
+                self.built.plan().reference(),
+                grant,
+                self.budget.borrow().at(),
+            )
+            .map_err(|_| MutationError::Incomplete)?;
+        let result = self.mutation.apply(
+            verified,
+            &view,
+            &self.staging,
+            &mut self.journal,
+            metadata,
+            || {
+                let observed = clock();
+                let failed = self
+                    .budget
+                    .borrow_mut()
+                    .observe(
+                        TimeObservation {
+                            wall: observed.wall,
+                            elapsed_ms: observed.elapsed_ms,
+                        },
+                        cancelled(),
+                    )
+                    .is_err();
+                // The existing executor's clock is infallible. Force its normal
+                // pre-effect deadline/abort path while retaining the real stop cause.
+                TimeObservation {
+                    wall: observed.wall,
+                    elapsed_ms: if failed {
+                        UInt::new(u64::MAX)
+                    } else {
+                        observed.elapsed_ms
+                    },
+                }
+            },
+        );
+        if let Err(error) = &result {
+            let (outcome, reason) = match error {
+                MutationError::Incomplete => (Outcome::Incomplete, BuiltinReason::EffectUncertain),
+                MutationError::Failed(_) => (Outcome::Failed, BuiltinReason::OperationFailed),
+                MutationError::Blocked(_) => {
+                    let revoked = self
+                        .journal
+                        .revocations()
+                        .map_err(|_| MutationError::Incomplete)?;
+                    (
+                        Outcome::Blocked,
+                        authority_blocker(&view, &revoked, self.budget.borrow().at())
+                            .unwrap_or(BuiltinReason::EvidenceInvalid),
+                    )
+                }
+            };
+            close_wash(&mut self.journal, &self.budget.borrow(), outcome, reason)
+                .map_err(|_| MutationError::Incomplete)?;
+        }
+        result
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -353,8 +811,8 @@ mod tests {
                 pack: detector::pack(),
             }
         }
-        fn request<'a>(&'a self, t: &'a Temp) -> InspectionRequest<'a> {
-            InspectionRequest {
+        fn request<'a>(&'a self, t: &'a Temp) -> SourceRequest<'a> {
+            SourceRequest {
                 source: &t.source,
                 evidence_root: &t.state,
                 run: &self.run,
@@ -576,5 +1034,757 @@ mod tests {
             fs::read(t.source.join("a.rs")).unwrap(),
             b"// Generated by Sample\nfn main() {}\n"
         );
+    }
+
+    // Passing gates below are fixture observations, not runtime qualification.
+    fn passing_gates(f: &Fixture, t: &Temp) -> WashGates {
+        WashGates {
+            run_ref: f.run.reference(),
+            policy_ref: f.policy.reference(),
+            input_artifact_hash: t.capture().manifest().digest().unwrap(),
+            profile_qualified: Gate::Pass,
+            baseline_validated: Gate::Pass,
+            validation_preserved: Gate::Pass,
+        }
+    }
+    fn wash_fixture() -> (Fixture, StoredRecord<AuthorizationPayload>) {
+        use crate::domain::records::GrantBindings;
+        let mut f = Fixture::new();
+        let mut p = f.run.record().payload().clone();
+        p.mode = RunMode::Wash;
+        f.run = record(1, p);
+        let grant = record(
+            90,
+            AuthorizationPayload {
+                grant_kind: GrantKind::Run,
+                actor: f.session.clone(),
+                run_request_ref: f.run.reference(),
+                policy_ref: f.policy.reference(),
+                decision_refs: vec![],
+                bindings: GrantBindings {
+                    artifact_hash: None,
+                    plan_ref: None,
+                    review_ref: None,
+                    export_profile: None,
+                    destination_token: None,
+                },
+                permitted_actions: vec![AuthorityAction::ReadSource],
+                valid_until: None,
+            },
+        );
+        (f, grant)
+    }
+    fn prepare(
+        f: &Fixture,
+        t: &Temp,
+        grant: &StoredRecord<AuthorizationPayload>,
+        clock: &mut impl FnMut() -> TimeObservation,
+    ) -> PreparedWash {
+        prepare_wash(
+            WashRequest {
+                source: f.request(t),
+                run_grant: Some(grant),
+                gates: passing_gates(f, t),
+            },
+            clock,
+            || false,
+        )
+        .unwrap()
+    }
+    fn change(wash: &PreparedWash) -> StoredRecord<AuthorizationPayload> {
+        use crate::domain::records::GrantBindings;
+        StoredRecord::new(
+            RecordEnvelope::new(
+                id(91),
+                run_id(),
+                wash.budget.borrow().at(),
+                None,
+                AuthorizationPayload {
+                    grant_kind: GrantKind::Change,
+                    actor: wash.session.clone(),
+                    run_request_ref: wash.run.reference(),
+                    policy_ref: wash.policy.reference(),
+                    decision_refs: wash
+                        .built
+                        .decisions()
+                        .iter()
+                        .map(|d| d.reference())
+                        .collect(),
+                    bindings: GrantBindings {
+                        artifact_hash: Some(
+                            wash.built.plan().record().payload().input_artifact_hash,
+                        ),
+                        plan_ref: Some(wash.built.plan().reference()),
+                        review_ref: None,
+                        export_profile: None,
+                        destination_token: None,
+                    },
+                    permitted_actions: vec![AuthorityAction::ApplyChanges],
+                    valid_until: None,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    }
+    fn clean_source(t: &Temp) {
+        t.write("a.rs", b"// Generated by Sample\nfn main() {}\n");
+    }
+    fn component() -> ComponentIdentity {
+        crate::wash::plan::tests::component()
+    }
+
+    #[test]
+    fn wash_real_source_to_exact_private_revision_and_durable_validating() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let (f, parent) = wash_fixture();
+        let t = Temp::new();
+        let original = b"// Generated by Sample\r\n// Copyright Example\r\n/// Kept documentation\r\nfn main() { let text = \"Generated by Sample\"; }\r\n";
+        t.write("src/a.rs", original);
+        fs::set_permissions(t.source.join("src/a.rs"), fs::Permissions::from_mode(0o500)).unwrap();
+        fs::create_dir(t.source.join("empty")).unwrap();
+        let inode = fs::metadata(t.source.join("src/a.rs")).unwrap().ino();
+        let mut clock = clock();
+        let mut wash = prepare(&f, &t, &parent, &mut clock);
+        let expected = wash.plan().expected().digest().unwrap();
+        assert_eq!(
+            wash.journal().view().unwrap().writer.stage,
+            Stage::AwaitingAuthorization
+        );
+        assert_eq!(
+            wash.journal()
+                .record::<crate::domain::records::PlanPayload>(wash.plan().plan().reference())
+                .unwrap(),
+            *wash.plan().plan()
+        );
+        assert!(wash.apply(None, component(), &mut clock, || false).is_err());
+        let approval = change(&wash);
+        let applied = wash
+            .apply(Some(&approval), component(), &mut clock, || false)
+            .unwrap();
+        applied.candidate.verify().unwrap();
+        assert_eq!(applied.candidate.manifest().digest().unwrap(), expected);
+        assert_eq!(
+            fs::read(applied.candidate.path().join("src/a.rs")).unwrap(),
+            &original[b"// Generated by Sample\r\n".len()..]
+        );
+        assert!(applied.candidate.path().join("empty").is_dir());
+        assert_eq!(
+            fs::metadata(applied.candidate.path().join("src/a.rs"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0o100
+        );
+        assert_eq!(fs::read(t.source.join("src/a.rs")).unwrap(), original);
+        assert_eq!(
+            fs::metadata(t.source.join("src/a.rs")).unwrap().ino(),
+            inode
+        );
+        let view = wash.journal().view().unwrap();
+        assert_eq!(view.writer.stage, Stage::Validating);
+        assert_eq!(view.outcome, None);
+        assert_eq!(view.writer.active_artifact, expected);
+        assert_eq!(view.writer.applied_files.get(), 1);
+        assert!(
+            wash.apply(Some(&approval), component(), &mut clock, || false)
+                .is_err()
+        );
+        assert_eq!(wash.journal().view().unwrap(), view);
+        drop(wash);
+        let reopened = SqliteJournal::open(&t.state, Some(view.journal)).unwrap();
+        let recovered = reopened.view().unwrap();
+        assert_eq!(recovered.outcome, Some(Outcome::Incomplete));
+        assert_eq!(recovered.writer.active_artifact, expected);
+        assert_eq!(recovered.writer.applied_files.get(), 1);
+    }
+    #[test]
+    fn wash_noop_preserves_hash_and_accounts_zero_changes() {
+        let (f, parent) = wash_fixture();
+        let t = Temp::new();
+        t.write("a.rs", b"// Copyright Example\nfn main() {}\n");
+        let mut clock = clock();
+        let mut wash = prepare(&f, &t, &parent, &mut clock);
+        assert!(wash.plan().plan().record().payload().proposals.is_empty());
+        let before = wash.journal().view().unwrap().writer.active_artifact;
+        let approval = change(&wash);
+        let applied = wash
+            .apply(Some(&approval), component(), &mut clock, || false)
+            .unwrap();
+        assert_eq!(applied.candidate.manifest().digest().unwrap(), before);
+        assert_eq!(wash.journal().view().unwrap().writer.applied_files.get(), 0);
+    }
+    #[test]
+    fn wash_requires_exact_live_run_authority_before_source_capture() {
+        for mode in 0..5 {
+            let (mut f, parent) = wash_fixture();
+            let t = Temp::new();
+            clean_source(&t);
+            let mut p = parent.record().payload().clone();
+            match mode {
+                1 => p.actor.subject = "another-session".into(),
+                2 => p.run_request_ref.record_hash = Digest::of_bytes(b"other"),
+                3 => p.valid_until = Some(now(0)),
+                4 => {
+                    let mut request = f.run.record().payload().clone();
+                    request.mode = RunMode::Inspect;
+                    f.run = record(1, request);
+                }
+                _ => {}
+            }
+            let parent = record(90, p);
+            let result = prepare_wash(
+                WashRequest {
+                    source: f.request(&t),
+                    run_grant: if mode == 0 { None } else { Some(&parent) },
+                    gates: passing_gates(&f, &t),
+                },
+                clock(),
+                || false,
+            );
+            assert!(result.is_err());
+            assert!(!t.state.join("journal.sqlite").exists());
+            assert_eq!(
+                fs::read(t.source.join("a.rs")).unwrap(),
+                b"// Generated by Sample\nfn main() {}\n"
+            );
+        }
+    }
+    #[test]
+    fn wash_preserves_unqualified_and_failed_baseline_evidence_without_effects() {
+        for (mode, reason) in [
+            (0, BuiltinReason::ProfileUnqualified),
+            (1, BuiltinReason::CheckIncomplete),
+            (2, BuiltinReason::CheckFailed),
+            (3, BuiltinReason::CheckIncomplete),
+        ] {
+            let (f, parent) = wash_fixture();
+            let t = Temp::new();
+            clean_source(&t);
+            let mut gates = passing_gates(&f, &t);
+            match mode {
+                0 => gates.profile_qualified = Gate::Unknown,
+                1 => gates.baseline_validated = Gate::Unknown,
+                2 => gates.baseline_validated = Gate::Fail,
+                _ => gates.validation_preserved = Gate::Unknown,
+            }
+            let mut clock = clock();
+            let mut wash = prepare_wash(
+                WashRequest {
+                    source: f.request(&t),
+                    run_grant: Some(&parent),
+                    gates,
+                },
+                &mut clock,
+                || false,
+            )
+            .unwrap();
+            assert!(wash.plan().verified().is_none());
+            assert!(!wash.plan().decisions().is_empty());
+            let view = wash.journal().view().unwrap();
+            assert_eq!(view.outcome, Some(Outcome::Blocked));
+            assert_eq!(
+                wash.journal()
+                    .events()
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .event()
+                    .transition()
+                    .unwrap()
+                    .reason_code()
+                    .unwrap()
+                    .builtin(),
+                Some(reason)
+            );
+            let approval = change(&wash);
+            assert!(
+                wash.apply(Some(&approval), component(), &mut clock, || false)
+                    .is_err()
+            );
+            assert_eq!(wash.journal().view().unwrap(), view);
+            drop(wash);
+            assert_eq!(
+                SqliteJournal::open(&t.state, Some(view.journal))
+                    .unwrap()
+                    .view()
+                    .unwrap(),
+                view
+            );
+        }
+    }
+    #[test]
+    fn wash_policy_hold_stays_non_executable_even_with_a_matching_grant() {
+        let (f, parent) = wash_fixture();
+        let t = Temp::new();
+        t.write(
+            "a.rs",
+            b"// Generated by Sample\n// Generated by Unregistered\nfn main() {}\n",
+        );
+        let mut clock = clock();
+        let mut wash = prepare(&f, &t, &parent, &mut clock);
+        assert!(wash.plan().verified().is_none());
+        let before = wash.journal().view().unwrap();
+        let approval = change(&wash);
+        assert!(
+            wash.apply(Some(&approval), component(), &mut clock, || false)
+                .is_err()
+        );
+        assert_eq!(wash.journal().view().unwrap(), before);
+        assert!(
+            wash.journal()
+                .events()
+                .unwrap()
+                .iter()
+                .all(|e| e.event().event_type() != EventType::MutationIntent)
+        );
+    }
+    #[test]
+    fn wash_rejects_stale_foreign_expired_and_revoked_change_authority() {
+        for mode in 0..5 {
+            let (f, parent) = wash_fixture();
+            let t = Temp::new();
+            clean_source(&t);
+            let mut clock = clock();
+            let mut wash = prepare(&f, &t, &parent, &mut clock);
+            let good = change(&wash);
+            let mut p = good.record().payload().clone();
+            match mode {
+                0 => p.bindings.plan_ref.as_mut().unwrap().record_hash = Digest::of_bytes(b"stale"),
+                1 => p.actor.subject = "foreign".into(),
+                2 => p.valid_until = Some(wash.budget.borrow().at()),
+                3 | 4 => {
+                    let target = if mode == 3 {
+                        good.clone()
+                    } else {
+                        parent.clone()
+                    };
+                    if mode == 3 {
+                        wash.journal
+                            .prepare(EvidenceBatch {
+                                records: vec![RecordObject::new(&good).unwrap()],
+                                ..Default::default()
+                            })
+                            .unwrap();
+                    }
+                    let revocation = record(
+                        92,
+                        RevocationPayload {
+                            authorization_ref: target.reference(),
+                            actor: f.session.clone(),
+                            reason_code: BuiltinReason::AuthRevoked.into(),
+                        },
+                    );
+                    wash.revoke(&revocation).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let approval = StoredRecord::new(
+                RecordEnvelope::new(id(91), run_id(), good.record().recorded_at(), None, p)
+                    .unwrap(),
+            )
+            .unwrap();
+            let before = wash.journal().view().unwrap();
+            assert!(
+                wash.apply(Some(&approval), component(), &mut clock, || false)
+                    .is_err()
+            );
+            if mode < 2 {
+                assert_eq!(wash.journal().view().unwrap(), before);
+            } else {
+                let after = wash.journal().view().unwrap();
+                assert_eq!(after.outcome, Some(Outcome::Blocked));
+                assert_eq!(after.writer.active_artifact, before.writer.active_artifact);
+                assert_eq!(after.writer.applied_files.get(), 0);
+            }
+            assert!(
+                wash.journal()
+                    .events()
+                    .unwrap()
+                    .iter()
+                    .all(|e| e.event().event_type() != EventType::MutationIntent)
+            );
+        }
+    }
+    #[test]
+    fn wash_deadline_or_cancel_while_waiting_closes_with_the_precise_outcome() {
+        for cancellation in [false, true] {
+            let (f, parent) = wash_fixture();
+            let t = Temp::new();
+            clean_source(&t);
+            let mut clock = clock();
+            let mut wash = prepare(&f, &t, &parent, &mut clock);
+            let approval = change(&wash);
+            let at = if cancellation { now(10000) } else { now(60000) };
+            assert!(
+                wash.apply(
+                    Some(&approval),
+                    component(),
+                    || TimeObservation {
+                        wall: at,
+                        elapsed_ms: UInt::new(if cancellation { 10000 } else { 60000 })
+                    },
+                    || cancellation
+                )
+                .is_err()
+            );
+            let view = wash.journal().view().unwrap();
+            assert_eq!(
+                view.outcome,
+                Some(if cancellation {
+                    Outcome::Cancelled
+                } else {
+                    Outcome::Blocked
+                })
+            );
+            assert_eq!(view.writer.applied_files.get(), 0);
+            let saved = view.journal;
+            assert!(
+                wash.apply(Some(&approval), component(), &mut clock, || false)
+                    .is_err()
+            );
+            assert_eq!(wash.journal().view().unwrap().journal, saved);
+        }
+    }
+    #[test]
+    fn wash_cancellation_at_each_mutation_boundary_never_promotes_a_candidate() {
+        for stop_at in 1..=5 {
+            let (f, parent) = wash_fixture();
+            let t = Temp::new();
+            clean_source(&t);
+            let mut clock = clock();
+            let mut wash = prepare(&f, &t, &parent, &mut clock);
+            let before = wash.journal().view().unwrap().writer.active_artifact;
+            let approval = change(&wash);
+            let mut calls = 0;
+            assert!(
+                wash.apply(Some(&approval), component(), &mut clock, || {
+                    calls += 1;
+                    calls == stop_at
+                })
+                .is_err()
+            );
+            let view = wash.journal().view().unwrap();
+            assert_eq!(view.outcome, Some(Outcome::Cancelled), "boundary {stop_at}");
+            assert_eq!(view.writer.active_artifact, before);
+            assert_eq!(view.writer.applied_files.get(), 0);
+            assert!(view.writer.unfinished_operation.is_none());
+            assert_eq!(
+                fs::read(t.source.join("a.rs")).unwrap(),
+                b"// Generated by Sample\nfn main() {}\n"
+            );
+        }
+    }
+    #[test]
+    fn wash_sticky_budget_rejects_clock_reset_between_planning_and_apply() {
+        let (f, parent) = wash_fixture();
+        let t = Temp::new();
+        clean_source(&t);
+        let mut clock = clock();
+        let mut wash = prepare(&f, &t, &parent, &mut clock);
+        let approval = change(&wash);
+        assert!(
+            wash.apply(
+                Some(&approval),
+                component(),
+                || TimeObservation {
+                    wall: now(0),
+                    elapsed_ms: UInt::new(0)
+                },
+                || false
+            )
+            .is_err()
+        );
+        assert_eq!(
+            wash.journal().view().unwrap().outcome,
+            Some(Outcome::Incomplete)
+        );
+    }
+    #[test]
+    fn wash_persisted_transitions_reject_stale_checkpoints_and_skip_attempts() {
+        let (f, parent) = wash_fixture();
+        let t = Temp::new();
+        clean_source(&t);
+        let mut clock = clock();
+        let mut wash = prepare(&f, &t, &parent, &mut clock);
+        let before = wash.journal().view().unwrap();
+        let old = wash
+            .journal()
+            .events()
+            .unwrap()
+            .first()
+            .unwrap()
+            .checkpoint();
+        let approval = change(&wash);
+        assert!(
+            wash.journal
+                .authorize_wash(old, wash.built.plan().reference(), &approval, now(10000))
+                .is_err()
+        );
+        assert!(
+            wash.journal
+                .stop_wash(
+                    before.journal,
+                    Outcome::Exported,
+                    BuiltinReason::OperationFailed.into(),
+                    now(10000)
+                )
+                .is_err()
+        );
+        assert!(
+            wash.journal
+                .record_wash_plan(
+                    before.journal,
+                    EvidenceBatch::default(),
+                    wash.built.plan(),
+                    now(10000)
+                )
+                .is_err()
+        );
+        assert_eq!(wash.journal().view().unwrap(), before);
+    }
+    #[test]
+    fn wash_uncertain_promotion_is_incomplete_even_after_a_committed_candidate() {
+        use crate::evidence::sqlite::Fault;
+        for fault in [Fault::BeforeCommit, Fault::AfterCommit] {
+            let (f, parent) = wash_fixture();
+            let t = Temp::new();
+            clean_source(&t);
+            let mut clock = clock();
+            let mut wash = prepare(&f, &t, &parent, &mut clock);
+            let before = wash.journal().view().unwrap().writer.active_artifact;
+            let expected = wash.plan().expected().digest().unwrap();
+            let approval = change(&wash);
+            wash.journal.inject(fault);
+            assert!(matches!(
+                wash.apply(Some(&approval), component(), &mut clock, || false),
+                Err(MutationError::Incomplete)
+            ));
+            let view = wash.journal().view().unwrap();
+            assert_eq!(view.outcome, Some(Outcome::Incomplete));
+            assert_eq!(
+                view.writer.active_artifact,
+                if fault == Fault::AfterCommit {
+                    expected
+                } else {
+                    before
+                }
+            );
+            let checkpoint = view.journal;
+            drop(wash);
+            let reopened = SqliteJournal::open(&t.state, Some(checkpoint)).unwrap();
+            assert_eq!(reopened.view().unwrap(), view);
+        }
+    }
+    #[test]
+    fn wash_rejects_gate_observations_for_another_run_policy_or_source() {
+        for mode in 0..3 {
+            let (f, parent) = wash_fixture();
+            let t = Temp::new();
+            clean_source(&t);
+            let mut gates = passing_gates(&f, &t);
+            match mode {
+                0 => gates.run_ref.record_hash = Digest::of_bytes(b"other-run"),
+                1 => gates.policy_ref.record_hash = Digest::of_bytes(b"other-policy"),
+                _ => gates.input_artifact_hash = Digest::of_bytes(b"other-source"),
+            }
+            assert!(
+                prepare_wash(
+                    WashRequest {
+                        source: f.request(&t),
+                        run_grant: Some(&parent),
+                        gates
+                    },
+                    clock(),
+                    || false
+                )
+                .is_err()
+            );
+            let reopened = SqliteJournal::open(&t.state, None).unwrap();
+            assert_eq!(reopened.view().unwrap().outcome, Some(Outcome::Blocked));
+            assert!(
+                reopened
+                    .events()
+                    .unwrap()
+                    .iter()
+                    .all(|e| e.event().event_type() != EventType::MutationIntent)
+            );
+        }
+    }
+    #[test]
+    fn wash_cancellation_after_capture_commit_is_a_durable_known_stop() {
+        let (f, parent) = wash_fixture();
+        let t = Temp::new();
+        clean_source(&t);
+        assert!(
+            prepare_wash(
+                WashRequest {
+                    source: f.request(&t),
+                    run_grant: Some(&parent),
+                    gates: passing_gates(&f, &t)
+                },
+                clock(),
+                || t.state.join("journal.sqlite").exists()
+            )
+            .is_err()
+        );
+        let reopened = SqliteJournal::open(&t.state, None).unwrap();
+        assert_eq!(reopened.view().unwrap().outcome, Some(Outcome::Cancelled));
+        assert_eq!(reopened.view().unwrap().writer.applied_files.get(), 0);
+    }
+    #[test]
+    fn wash_whole_plan_budget_denial_is_durable_and_cannot_be_overridden_by_approval() {
+        let (f, parent) = wash_fixture();
+        let t = Temp::new();
+        for name in ["a.rs", "b.rs", "c.rs"] {
+            t.write(name, b"// Generated by Sample\nfn kept() {}\n");
+        }
+        let mut clock = clock();
+        let mut wash = prepare(&f, &t, &parent, &mut clock);
+        assert!(wash.plan().verified().is_none());
+        assert_eq!(
+            wash.journal().view().unwrap().outcome,
+            Some(Outcome::Blocked)
+        );
+        assert_eq!(
+            wash.journal()
+                .events()
+                .unwrap()
+                .last()
+                .unwrap()
+                .event()
+                .transition()
+                .unwrap()
+                .reason_code()
+                .unwrap()
+                .builtin(),
+            Some(BuiltinReason::BudgetExceeded)
+        );
+        let approval = change(&wash);
+        assert!(
+            wash.apply(Some(&approval), component(), &mut clock, || false)
+                .is_err()
+        );
+        assert_eq!(wash.journal().view().unwrap().writer.applied_files.get(), 0);
+        assert!(
+            wash.journal()
+                .events()
+                .unwrap()
+                .iter()
+                .all(|e| e.event().event_type() != EventType::MutationIntent)
+        );
+    }
+    #[test]
+    fn wash_process_child() {
+        use crate::evidence::sqlite::Fault;
+        let Ok(mode) = std::env::var("CODEWASH_WASH_CRASH_MODE") else {
+            return;
+        };
+        let root = std::path::PathBuf::from(std::env::var_os("CODEWASH_WASH_CRASH_ROOT").unwrap());
+        let t = Temp {
+            source: root.join("source"),
+            state: root.join("state"),
+            root,
+        };
+        let (f, parent) = wash_fixture();
+        let mut clock = clock();
+        let mut wash = prepare(&f, &t, &parent, &mut clock);
+        let approval = change(&wash);
+        wash.journal.inject(match mode.as_str() {
+            "intent" => Fault::ExitAfterIntent,
+            "uncommitted" => Fault::ExitBeforePromotionCommit,
+            "committed" => Fault::ExitAfterPromotionCommit,
+            _ => panic!("unknown WASH crash boundary"),
+        });
+        wash.apply(Some(&approval), component(), &mut clock, || false)
+            .unwrap();
+        panic!("crash boundary was not reached");
+    }
+    #[test]
+    fn wash_sigkill_recovers_the_generated_plan_without_replaying_effects() {
+        use std::{
+            os::unix::process::ExitStatusExt,
+            process::Command,
+            time::{Duration, Instant},
+        };
+        for mode in ["intent", "uncommitted", "committed"] {
+            let t = Temp::new();
+            clean_source(&t);
+            let before = t.capture().manifest().digest().unwrap();
+            let expected = crate::domain::artifact::ArtifactManifest::new(vec![
+                crate::domain::artifact::Entry::from_bytes(
+                    "a.rs".parse().unwrap(),
+                    b"fn main() {}\n",
+                    false,
+                ),
+            ])
+            .unwrap()
+            .digest()
+            .unwrap();
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app::coordinator::tests::wash_process_child",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("CODEWASH_WASH_CRASH_MODE", mode)
+                .env("CODEWASH_WASH_CRASH_ROOT", &t.root)
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !t.state.join("test-crash-boundary").exists() {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "child exited before the WASH boundary"
+                );
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("WASH child missed its crash boundary");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            child.kill().unwrap();
+            assert_eq!(child.wait().unwrap().signal(), Some(9));
+            let reopened = SqliteJournal::open(&t.state, None).unwrap();
+            let view = reopened.view().unwrap();
+            assert_eq!(view.outcome, Some(Outcome::Incomplete));
+            assert_eq!(
+                view.writer.active_artifact,
+                if mode == "committed" {
+                    expected
+                } else {
+                    before
+                }
+            );
+            assert_eq!(
+                view.writer.applied_files.get(),
+                u64::from(mode == "committed")
+            );
+            assert_eq!(
+                reopened
+                    .events()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| e.event().event_type() == EventType::MutationCompleted)
+                    .count(),
+                usize::from(mode == "committed")
+            );
+            assert_eq!(
+                fs::read(t.source.join("a.rs")).unwrap(),
+                b"// Generated by Sample\nfn main() {}\n"
+            );
+            let checkpoint = view.journal;
+            drop(reopened);
+            assert_eq!(
+                SqliteJournal::open(&t.state, Some(checkpoint))
+                    .unwrap()
+                    .view()
+                    .unwrap(),
+                view
+            );
+        }
     }
 }

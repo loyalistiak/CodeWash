@@ -16,10 +16,16 @@ use crate::{
     app::recovery,
     domain::{
         artifact::{ArtifactManifest, Entry},
+        error::ReasonCode,
         event::{Checkpoint, EventData, EventType, StoredEvent},
-        identity::{IdentityError, OperationId, RecordId, RunId, decode_json},
+        identity::{
+            IdentityError, OperationId, RecordId, RecordRef, RunId, Timestamp, decode_json,
+        },
         lifecycle::{Outcome, RunMode, Stage, Transition},
-        records::{RecordPayload, RevocationPayload, StoredRecord, TransformationPayload},
+        records::{
+            AuthorizationPayload, GrantKind, PlanPayload, RecordPayload, RevocationPayload,
+            StoredRecord, TransformationPayload,
+        },
     },
     ports::store::{MutationIntent, MutationJournal, WriterCheckpoint},
     workspace::staging::Candidate,
@@ -608,6 +614,208 @@ impl SqliteJournal {
             },
             journal::now()?,
         )?;
+        self.commit(h, WriteKind::Other)
+    }
+    fn wash_checkpoint(
+        &self,
+        expected: Checkpoint,
+        stage: Stage,
+    ) -> Result<History, IdentityError> {
+        self.writable()?;
+        let h = self.validate()?;
+        if h.mode != RunMode::Wash
+            || self.view.journal != expected
+            || self.view.writer.stage != stage
+            || self.view.writer.unfinished_operation.is_some()
+        {
+            return Err(invalid("stale or incompatible WASH checkpoint"));
+        }
+        Ok(h)
+    }
+    fn add_at(
+        h: &mut History,
+        mut refs: Vec<RecordRef>,
+        at: Timestamp,
+    ) -> Result<(), IdentityError> {
+        refs.sort_by_key(|r| r.record_id);
+        if refs.windows(2).any(|w| w[0].record_id == w[1].record_id) {
+            return Err(invalid("duplicate WASH evidence identity"));
+        }
+        journal::append(
+            h,
+            EventData {
+                event_type: EventType::RecordsAdded,
+                operation_id: None,
+                record_refs: refs,
+                transition: None,
+            },
+            at,
+        )?;
+        Ok(())
+    }
+    fn transition_at(
+        h: &mut History,
+        transition: Transition,
+        refs: Vec<RecordRef>,
+        at: Timestamp,
+    ) -> Result<(), IdentityError> {
+        journal::append(
+            h,
+            EventData {
+                event_type: EventType::StateChanged,
+                operation_id: None,
+                record_refs: refs,
+                transition: Some(transition),
+            },
+            at,
+        )?;
+        Ok(())
+    }
+    /// Commit the complete proposed PLAN/DECISION closure and both planning
+    /// transitions together. A recorded plan grants no permission to stage it.
+    pub fn record_wash_plan(
+        &mut self,
+        expected: Checkpoint,
+        batch: EvidenceBatch,
+        plan: &StoredRecord<PlanPayload>,
+        at: Timestamp,
+    ) -> Result<(), IdentityError> {
+        let mut h = self.wash_checkpoint(expected, Stage::Analyzing)?;
+        plan.verify_reference(&plan.reference(), h.run_id)?;
+        if plan.record().payload().input_artifact_hash != self.view.writer.active_artifact
+            || plan.record().payload().previous_plan_ref.is_some()
+            || plan.record().recorded_at() > at
+        {
+            return Err(invalid(
+                "WASH plan does not bind the current captured source",
+            ));
+        }
+        let refs = batch
+            .records
+            .iter()
+            .map(RecordObject::reference)
+            .collect::<Vec<_>>();
+        if !refs.contains(&plan.reference()) {
+            return Err(invalid("WASH evidence batch lacks its exact PLAN"));
+        }
+        for (hash, bytes) in &batch.blobs {
+            self.blobs.put(*hash, bytes)?;
+        }
+        Self::merge(&mut h, batch)?;
+        if h.plan(plan.reference())? != plan {
+            return Err(invalid(
+                "persisted WASH plan differs from the supplied PLAN",
+            ));
+        }
+        Self::transition_at(
+            &mut h,
+            Transition::new(Some(Stage::Analyzing), Stage::Planning, None, None)
+                .map_err(|_| invalid("invalid WASH planning transition"))?,
+            vec![],
+            at,
+        )?;
+        Self::add_at(&mut h, refs, at)?;
+        Self::transition_at(
+            &mut h,
+            Transition::new(
+                Some(Stage::Planning),
+                Stage::AwaitingAuthorization,
+                None,
+                None,
+            )
+            .map_err(|_| invalid("invalid WASH authorization transition"))?,
+            vec![plan.reference()],
+            at,
+        )?;
+        self.commit(h, WriteKind::Other)
+    }
+    /// Persist an already checked CHANGE grant and enter TRANSFORMING for the
+    /// exact currently displayed plan. The mutation executor rechecks authority.
+    pub fn authorize_wash(
+        &mut self,
+        expected: Checkpoint,
+        plan: RecordRef,
+        grant: &StoredRecord<AuthorizationPayload>,
+        at: Timestamp,
+    ) -> Result<(), IdentityError> {
+        let mut h = self.wash_checkpoint(expected, Stage::AwaitingAuthorization)?;
+        let last = h
+            .events
+            .iter()
+            .rev()
+            .find(|e| e.event().transition().is_some())
+            .ok_or(invalid("WASH journal is empty"))?
+            .event();
+        if last
+            .transition()
+            .is_none_or(|t| t.to() != Stage::AwaitingAuthorization)
+            || last.record_refs() != [plan]
+        {
+            return Err(invalid(
+                "CHANGE authority does not target the current WASH plan",
+            ));
+        }
+        grant.verify_reference(&grant.reference(), h.run_id)?;
+        let p = grant.record().payload();
+        let proposed = h.plan(plan)?.record().payload();
+        if p.grant_kind != GrantKind::Change
+            || p.bindings.plan_ref != Some(plan)
+            || p.bindings.artifact_hash != Some(self.view.writer.active_artifact)
+            || p.policy_ref != proposed.policy_ref
+            || grant.record().recorded_at() > at
+        {
+            return Err(invalid(
+                "CHANGE grant is not bound to the current WASH candidate",
+            ));
+        }
+        Self::merge(
+            &mut h,
+            EvidenceBatch {
+                records: vec![RecordObject::new(grant)?],
+                ..Default::default()
+            },
+        )?;
+        Self::add_at(&mut h, vec![grant.reference()], at)?;
+        Self::transition_at(
+            &mut h,
+            Transition::new(
+                Some(Stage::AwaitingAuthorization),
+                Stage::Transforming,
+                None,
+                None,
+            )
+            .map_err(|_| invalid("invalid WASH transformation transition"))?,
+            vec![plan, grant.reference()],
+            at,
+        )?;
+        self.commit(h, WriteKind::Other)
+    }
+    /// Close known pre-effect failures or explicitly uncertain effects. This
+    /// method cannot manufacture INSPECTED/EXPORTED or skip candidate validation.
+    pub fn stop_wash(
+        &mut self,
+        expected: Checkpoint,
+        outcome: Outcome,
+        reason: ReasonCode,
+        at: Timestamp,
+    ) -> Result<(), IdentityError> {
+        self.writable()?;
+        let mut h = self.validate()?;
+        if h.mode != RunMode::Wash
+            || self.view.journal != expected
+            || matches!(outcome, Outcome::Inspected | Outcome::Exported)
+            || (self.view.writer.unfinished_operation.is_some() && outcome != Outcome::Incomplete)
+        {
+            return Err(invalid("invalid or uncertain WASH terminal outcome"));
+        }
+        let transition = Transition::new(
+            Some(self.view.writer.stage),
+            Stage::Terminal,
+            Some(outcome),
+            Some(reason),
+        )
+        .map_err(|_| invalid("invalid WASH terminal transition"))?;
+        Self::transition_at(&mut h, transition, vec![], at)?;
         self.commit(h, WriteKind::Other)
     }
     /// Close a limited, non-executing inspection. INSPECTED is not an accepted
