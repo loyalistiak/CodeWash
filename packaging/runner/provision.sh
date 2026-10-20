@@ -30,9 +30,12 @@ host() {
   sudo loginctl enable-linger cwrunner
   sudo systemctl restart "user@${uid}.service"
 
-  sudo -u cwrunner env -i HOME="$root/runtime-home" PATH=/usr/bin:/bin \
-    XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
-    /usr/bin/podman --remote=false info --format=json > runner-evidence/podman-info.json
+  (
+    cd /var/tmp
+    sudo -u cwrunner env -i HOME="$root/runtime-home" PATH=/usr/bin:/bin \
+      XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+      /usr/bin/podman --remote=false info --format=json
+  ) > runner-evidence/podman-info.json
   CW_RUNNER_ROOT="$root" CW_RUNNER_UID="$uid" python3 - <<'PY'
 import hashlib,json,os,pathlib,platform
 info=json.loads(pathlib.Path('runner-evidence/podman-info.json').read_text())
