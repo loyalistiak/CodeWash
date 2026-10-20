@@ -610,6 +610,48 @@ impl SqliteJournal {
         )?;
         self.commit(h, WriteKind::Other)
     }
+    /// Close a limited, non-executing inspection. INSPECTED is not an accepted
+    /// export and makes no claim that unsupported content passed validation.
+    pub fn finish_inspection(
+        &mut self,
+        at: crate::domain::identity::Timestamp,
+    ) -> Result<(), IdentityError> {
+        self.writable()?;
+        let mut h = self.validate()?;
+        if h.mode != RunMode::Inspect
+            || self.view.writer.stage != Stage::Analyzing
+            || self.view.writer.unfinished_operation.is_some()
+            || self.view.writer.applied_files.get() != 0
+        {
+            return Err(invalid(
+                "only an analyzed non-mutating INSPECT run may finish inspection",
+            ));
+        }
+        let refs = h
+            .records
+            .values()
+            .filter(|r| matches!(r, RecordObject::Capture(_) | RecordObject::Finding(_)))
+            .map(RecordObject::reference)
+            .collect();
+        let transition = Transition::new(
+            Some(Stage::Analyzing),
+            Stage::Terminal,
+            Some(Outcome::Inspected),
+            None,
+        )
+        .map_err(|_| invalid("invalid inspection transition"))?;
+        journal::append(
+            &mut h,
+            EventData {
+                event_type: EventType::StateChanged,
+                operation_id: None,
+                record_refs: refs,
+                transition: Some(transition),
+            },
+            at,
+        )?;
+        self.commit(h, WriteKind::Other)
+    }
     pub fn view(&self) -> Result<ReplayedView, IdentityError> {
         self.validate()?;
         Ok(self.view.clone())
