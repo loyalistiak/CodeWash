@@ -818,6 +818,147 @@ impl SqliteJournal {
         Self::transition_at(&mut h, transition, vec![], at)?;
         self.commit(h, WriteKind::Other)
     }
+    /// Add a complete validation report and its required evidence under the
+    /// current phase/checkpoint. This never advances review on an incomplete check.
+    pub fn record_validation(
+        &mut self,
+        expected: Checkpoint,
+        batch: EvidenceBatch,
+        report: &StoredRecord<crate::domain::records::ValidationReportPayload>,
+        at: Timestamp,
+    ) -> Result<(), IdentityError> {
+        use crate::domain::validation::ValidationStage;
+        let stage = if report.record().payload().stage == ValidationStage::Candidate {
+            Stage::Validating
+        } else {
+            Stage::Analyzing
+        };
+        let mut h = self.wash_checkpoint(expected, stage)?;
+        report.verify_reference(&report.reference(), h.run_id)?;
+        if report.record().recorded_at() > at
+            || report
+                .record()
+                .payload()
+                .artifact_hash
+                .is_some_and(|hash| hash != self.view.writer.active_artifact)
+        {
+            return Err(invalid(
+                "validation report time/artifact differs from the current phase",
+            ));
+        }
+        let refs = batch
+            .records
+            .iter()
+            .map(RecordObject::reference)
+            .collect::<Vec<_>>();
+        if !refs.contains(&report.reference()) {
+            return Err(invalid("validation batch lacks its exact report"));
+        }
+        for (hash, bytes) in &batch.blobs {
+            self.blobs.put(*hash, bytes)?;
+        }
+        Self::merge(&mut h, batch)?;
+        Self::add_at(&mut h, refs, at)?;
+        self.commit(h, WriteKind::Other)
+    }
+    pub fn ready_for_review(
+        &mut self,
+        expected: Checkpoint,
+        preflight: RecordRef,
+        compared: &crate::validation::results::ComparedValidation,
+        at: Timestamp,
+    ) -> Result<(), IdentityError> {
+        use crate::domain::validation::{Aggregate, ValidationStage};
+        let mut h = self.wash_checkpoint(expected, Stage::Validating)?;
+        let report = |reference| match h.resolve(reference)? {
+            RecordObject::ValidationReport(r) => Ok(r),
+            _ => Err(invalid("review gate requires VALIDATION_REPORT")),
+        };
+        let p = report(preflight)?;
+        let b = report(compared.baseline())?;
+        let c = report(compared.candidate())?;
+        let mut measured_preflight = false;
+        for check in &p.record().payload().checks {
+            if let Some(d) = &check.diagnostic {
+                let normalized: crate::validation::results::Diagnostic =
+                    crate::domain::identity::decode_json(&self.diagnostic_bytes(d)?)?;
+                if let Some(probe) = &normalized.runner_observation {
+                    let observation: crate::profiles::qualify::ProbeObservation =
+                        crate::domain::identity::decode_json(&self.diagnostic_bytes(probe)?)?;
+                    if observation.host_fingerprint != compared.runner_host() {
+                        return Err(invalid("preflight and comparison runner hosts differ"));
+                    }
+                    measured_preflight = true;
+                }
+            }
+        }
+        if !measured_preflight {
+            return Err(invalid(
+                "preflight has no retained runner boundary evidence",
+            ));
+        }
+        if p.record().payload().stage != ValidationStage::Preflight
+            || p.record().payload().aggregate != Aggregate::Pass
+            || b.record().payload().stage != ValidationStage::Baseline
+            || c.record().payload().stage != ValidationStage::Candidate
+            || b.record().payload().aggregate != Aggregate::Pass
+            || c.record().payload().aggregate != Aggregate::Pass
+            || p.record().payload().environment != b.record().payload().environment
+            || b.record().payload().environment != c.record().payload().environment
+            || compared.artifact() != self.view.writer.active_artifact
+            || c.record().payload().artifact_hash != Some(compared.artifact())
+        {
+            return Err(invalid(
+                "review requires current passing preflight/baseline/candidate evidence",
+            ));
+        }
+        let plan = |r: RecordRef| match h.resolve(r)? {
+            RecordObject::ValidationPlan(p) => Ok(p),
+            _ => Err(invalid("validation plan is unresolved")),
+        };
+        let first = plan(p.record().payload().validation_plan_ref)?;
+        let comparison = plan(b.record().payload().validation_plan_ref)?;
+        if comparison.reference() != c.record().payload().validation_plan_ref
+            || first.record().payload().policy_ref != comparison.record().payload().policy_ref
+        {
+            return Err(invalid("review gate validation policy/plan changed"));
+        }
+        let policy = match h.resolve(comparison.record().payload().policy_ref)? {
+            RecordObject::Policy(p) => p,
+            _ => return Err(invalid("validation policy is unresolved")),
+        };
+        if policy
+            .record()
+            .payload()
+            .configuration()
+            .validation
+            .optional_failure
+            == crate::domain::policy::OptionalFailure::Block
+            && b.record()
+                .payload()
+                .checks
+                .iter()
+                .chain(c.record().payload().checks.iter())
+                .any(|r| {
+                    r.result != crate::domain::validation::CheckStatus::Pass
+                        && r.result != crate::domain::validation::CheckStatus::NotApplicable
+                })
+        {
+            return Err(invalid(
+                "an optional check blocks review under current policy",
+            ));
+        }
+        let mut refs = vec![preflight, compared.baseline(), compared.candidate()];
+        refs.sort_by_key(|r| r.record_id);
+        Self::transition_at(
+            &mut h,
+            Transition::new(Some(Stage::Validating), Stage::AwaitingReview, None, None)
+                .map_err(|_| invalid("invalid validated review transition"))?,
+            refs,
+            at,
+        )?;
+        self.commit(h, WriteKind::Other)
+    }
     /// Close a limited, non-executing inspection. INSPECTED is not an accepted
     /// export and makes no claim that unsupported content passed validation.
     pub fn finish_inspection(
@@ -873,6 +1014,15 @@ impl SqliteJournal {
     ) -> Result<StoredRecord<P>, IdentityError> {
         let h = self.validate()?;
         StoredRecord::from_json(&h.resolve(reference)?.bytes()?)
+    }
+    pub fn diagnostic_bytes(
+        &self,
+        reference: &crate::domain::identity::BlobRef,
+    ) -> Result<Vec<u8>, IdentityError> {
+        self.validate()?;
+        let bytes = self.blobs.read(reference.digest)?;
+        reference.verify(Some(&bytes))?;
+        Ok(bytes)
     }
     fn writable(&self) -> Result<(), IdentityError> {
         if self.view.quarantined || self.view.writer.stage == Stage::Terminal {

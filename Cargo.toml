@@ -33,3 +33,5 @@ serde_json_canonicalizer = "0.4.1"
 sha2 = "0.11.1"
 time = { version = "0.3.55", default-features = false, features = ["std"] }
 uuid = { version = "1.28.0", default-features = false }
+# Parse captured Cargo/rustfmt configuration before fixed isolated checks.
+toml = "=0.9.8"

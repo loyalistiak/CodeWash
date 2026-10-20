@@ -50,7 +50,8 @@ macro_rules! record_objects {
 }
 record_objects! {Run:"RUN"=>RunPayload,Capture:"CAPTURE"=>CapturePayload,Finding:"FINDING"=>FindingPayload,Policy:"POLICY"=>PolicyPayload,
 Plan:"PLAN"=>PlanPayload,Decision:"DECISION"=>DecisionPayload,Authorization:"AUTHORIZATION"=>AuthorizationPayload,Revocation:"REVOCATION"=>RevocationPayload,
-Transformation:"TRANSFORMATION"=>TransformationPayload,Recovery:"RECOVERY"=>RecoveryPayload}
+Transformation:"TRANSFORMATION"=>TransformationPayload,Recovery:"RECOVERY"=>RecoveryPayload,
+ValidationPlan:"VALIDATION_PLAN"=>ValidationPlanPayload,ValidationReport:"VALIDATION_REPORT"=>ValidationReportPayload}
 impl RecordObject {
     pub fn new<P: RecordPayload>(record: &StoredRecord<P>) -> Result<Self, IdentityError> {
         Self::from_json(&serde_json::to_vec(record)?)
@@ -286,6 +287,87 @@ impl History {
                     self.authorization(p.authorization_ref)?;
                     self.manifest(p.input_artifact_hash)?;
                     self.manifest(p.expected_output_artifact_hash)?;
+                }
+                RecordObject::ValidationPlan(r) => {
+                    let p = r.record().payload();
+                    p.verify_policy(self.policy(p.policy_ref)?)?;
+                    if let Some(hash) = p.coverage.scope_artifact_hash {
+                        p.coverage.verify_manifest(self.manifest(hash)?, true)?;
+                    }
+                }
+                RecordObject::ValidationReport(r) => {
+                    let p = r.record().payload();
+                    let plan = match self.resolve(p.validation_plan_ref)? {
+                        RecordObject::ValidationPlan(plan) => plan,
+                        _ => {
+                            return Err(invalid(
+                                "validation report does not resolve VALIDATION_PLAN",
+                            ));
+                        }
+                    };
+                    p.verify_plan(plan, self.run_id)?;
+                    if let Some(hash) = p.artifact_hash {
+                        plan.record().payload().coverage.verify_manifest(
+                            self.manifest(hash)?,
+                            p.stage == crate::domain::validation::ValidationStage::Baseline,
+                        )?;
+                    }
+                    for check in &p.checks {
+                        if let Some(diagnostic) = &check.diagnostic {
+                            let bytes = blobs.read(diagnostic.digest)?;
+                            diagnostic.verify(Some(&bytes))?;
+                            let normalized: crate::validation::results::Diagnostic =
+                                decode_json(&bytes)?;
+                            let spec = plan
+                                .record()
+                                .payload()
+                                .checks
+                                .iter()
+                                .find(|s| s.check_id == check.check_id)
+                                .ok_or(invalid("diagnostic check is not in the frozen plan"))?;
+                            if normalized.check_id != check.check_id
+                                || normalized.artifact_hash != p.artifact_hash
+                                || normalized.configuration_digest
+                                    != spec.configuration.profile.digest
+                            {
+                                return Err(invalid(
+                                    "diagnostic check/artifact/configuration binding differs",
+                                ));
+                            }
+                            if p.stage == crate::domain::validation::ValidationStage::Candidate {
+                                let parent = normalized
+                                    .baseline_ref
+                                    .ok_or(invalid("candidate diagnostic omits baseline"))?;
+                                if !check.evidence_refs.contains(&parent) {
+                                    return Err(invalid(
+                                        "candidate diagnostic baseline is not a result reference",
+                                    ));
+                                }
+                                match self.resolve(parent)? {
+                                    RecordObject::ValidationReport(b)
+                                        if b.record().payload().stage
+                                            == crate::domain::validation::ValidationStage::Baseline
+                                            && b.record().payload().validation_plan_ref
+                                                == p.validation_plan_ref => {}
+                                    _ => {
+                                        return Err(invalid(
+                                            "candidate diagnostic does not resolve its baseline plan",
+                                        ));
+                                    }
+                                }
+                            } else if normalized.baseline_ref.is_some() {
+                                return Err(invalid(
+                                    "non-candidate diagnostic has a baseline parent",
+                                ));
+                            }
+                            if let Some(probe) = &normalized.runner_observation {
+                                let bytes = blobs.read(probe.digest)?;
+                                probe.verify(Some(&bytes))?;
+                                let _: crate::profiles::qualify::ProbeObservation =
+                                    decode_json(&bytes)?;
+                            }
+                        }
+                    }
                 }
                 RecordObject::Recovery(_) => {}
             }

@@ -399,7 +399,7 @@ pub fn prepare_wash(
     check_run_grant(input, grant, budget.borrow().at())?;
     let staging = StagingRoot::new(input.evidence_root, input.source)
         .map_err(|_| invalid("private WASH staging root is unavailable"))?;
-    let mut captured = capture_run(
+    let captured = capture_run(
         input,
         RunMode::Wash,
         Some(grant),
@@ -407,9 +407,44 @@ pub fn prepare_wash(
         &mut clock,
         &mut cancelled,
     )?;
-    if r.gates.run_ref != input.run.reference()
-        || r.gates.policy_ref != input.policy.reference()
-        || r.gates.input_artifact_hash != captured.source.manifest().digest()?
+    finish_wash(
+        Preparation {
+            source: r.source,
+            grant,
+            gates: r.gates,
+            budget,
+            captured,
+            staging,
+        },
+        &mut clock,
+        &mut cancelled,
+    )
+}
+struct Preparation<'a> {
+    source: SourceRequest<'a>,
+    grant: &'a StoredRecord<AuthorizationPayload>,
+    gates: WashGates,
+    budget: RefCell<RunBudget>,
+    captured: Inspection,
+    staging: StagingRoot,
+}
+fn finish_wash(
+    p: Preparation<'_>,
+    clock: &mut impl FnMut() -> TimeObservation,
+    cancelled: &mut impl FnMut() -> bool,
+) -> Result<PreparedWash, IdentityError> {
+    let Preparation {
+        source,
+        grant,
+        gates,
+        budget,
+        mut captured,
+        staging,
+    } = p;
+    let input = &source;
+    if gates.run_ref != input.run.reference()
+        || gates.policy_ref != input.policy.reference()
+        || gates.input_artifact_hash != captured.source.manifest().digest()?
     {
         close_wash(
             &mut captured.journal,
@@ -421,10 +456,10 @@ pub fn prepare_wash(
             "WASH gate observations do not bind the exact run, policy and captured artifact",
         ));
     }
-    let validation = if r.gates.baseline_validated == Gate::Pass {
-        r.gates.validation_preserved
+    let validation = if gates.baseline_validated == Gate::Pass {
+        gates.validation_preserved
     } else {
-        r.gates.baseline_validated
+        gates.baseline_validated
     };
     let plan_at = budget.borrow().at();
     let built = plan::build_cleanup(
@@ -438,7 +473,7 @@ pub fn prepare_wash(
             pack: input.pack,
             analysis_limits: &input.analysis_limits,
             previous_plan: None,
-            profile_qualified: r.gates.profile_qualified,
+            profile_qualified: gates.profile_qualified,
             budget_available: Gate::Pass,
             validation_preserved: validation,
             recorded_at: plan_at,
@@ -504,7 +539,7 @@ pub fn prepare_wash(
                 .find_map(|r| r.builtin())
                 .unwrap_or(BuiltinReason::ScopeDenied)
         });
-    if let Some(reason) = r.gates.blocker().or(denied) {
+    if let Some(reason) = gates.blocker().or(denied) {
         close_wash(
             &mut captured.journal,
             &budget.borrow(),
@@ -717,6 +752,858 @@ impl PreparedWash {
                 .map_err(|_| MutationError::Incomplete)?;
         }
         result
+    }
+}
+
+pub struct ValidationProfiles {
+    pub preflight: Vec<crate::domain::policy::ProfilePin>,
+    pub comparison: Vec<crate::domain::policy::ProfilePin>,
+    pub doctest_applicable: bool,
+    pub revision: String,
+}
+pub struct CheckedWashRequest<'a> {
+    pub source: SourceRequest<'a>,
+    pub run_grant: &'a StoredRecord<AuthorizationPayload>,
+    pub profiles: &'a ValidationProfiles,
+    pub registry: &'a crate::profiles::registry::Registry,
+}
+pub struct ValidationSession {
+    preflight: StoredRecord<crate::domain::records::ValidationReportPayload>,
+    baseline: StoredRecord<crate::domain::records::ValidationReportPayload>,
+    plan: StoredRecord<crate::domain::records::ValidationPlanPayload>,
+    source: CapturedSource,
+    detector: Digest,
+}
+pub enum CheckedWash {
+    Blocked {
+        journal: Box<SqliteJournal>,
+        report: Box<StoredRecord<crate::domain::records::ValidationReportPayload>>,
+    },
+    Ready {
+        wash: Box<PreparedWash>,
+        validation: Box<ValidationSession>,
+    },
+}
+fn validation_record<P: crate::domain::records::RecordPayload>(
+    run: &StoredRecord<RunPayload>,
+    at: Timestamp,
+    payload: P,
+) -> Result<StoredRecord<P>, IdentityError> {
+    StoredRecord::new(RecordEnvelope::new(
+        RecordId::from_random_bytes(journal::random_bytes()?),
+        run.record().run_id(),
+        at,
+        None,
+        payload,
+    )?)
+}
+fn retain_validation(
+    store: &mut SqliteJournal,
+    plan: &StoredRecord<crate::domain::records::ValidationPlanPayload>,
+    evidence: crate::validation::plan::ValidationEvidence,
+    registry: &crate::profiles::registry::Registry,
+    at: Timestamp,
+) -> Result<
+    (
+        StoredRecord<crate::domain::records::ValidationReportPayload>,
+        bool,
+    ),
+    IdentityError,
+> {
+    let mut blobs = evidence.blobs;
+    for check in &plan.record().payload().checks {
+        blobs.extend(registry.attachments(&check.configuration.profile)?);
+    }
+    let attachments = crate::domain::artifact::ArtifactManifest::new(
+        blobs
+            .iter()
+            .map(|(hash, bytes)| {
+                crate::domain::artifact::Entry::from_bytes(
+                    format!(
+                        "validation-{}.json",
+                        hash.to_string().replace("sha256:", "")
+                    )
+                    .parse()
+                    .unwrap(),
+                    bytes,
+                    false,
+                )
+            })
+            .collect(),
+    )?;
+    let batch = EvidenceBatch {
+        records: vec![
+            RecordObject::new(plan)?,
+            RecordObject::new(&evidence.report)?,
+        ],
+        manifests: vec![attachments],
+        blobs,
+    };
+    store.record_validation(store.view()?.journal, batch, &evidence.report, at)?;
+    Ok((evidence.report, evidence.termination_confirmed))
+}
+/// Execute and retain real preflight/baseline observations before constructing a
+/// WASH plan. Failed required checks return a durable blocked run without mutation.
+pub fn prepare_checked_wash(
+    r: CheckedWashRequest<'_>,
+    runner: &mut impl crate::ports::runner::RunnerPort,
+    mut clock: impl FnMut() -> TimeObservation,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<CheckedWash, IdentityError> {
+    use crate::domain::{
+        profiles::Comparison,
+        validation::{Aggregate, ValidationStage},
+    };
+    let input = &r.source;
+    if input.run.record().payload().mode != RunMode::Wash
+        || input
+            .run
+            .record()
+            .payload()
+            .requested_model_profile
+            .is_some()
+        || input
+            .policy
+            .record()
+            .payload()
+            .configuration()
+            .model
+            .profile
+            .is_some()
+        || input.run.record().payload().limits.max_model_calls.get() != 0
+        || input.run.record().payload().limits.max_context_tokens.get() != 0
+    {
+        return Err(invalid(
+            "checked WASH currently supports the deterministic path",
+        ));
+    }
+    let budget = RefCell::new(RunBudget::new(input.run, input.policy)?);
+    budget
+        .borrow_mut()
+        .observe(clock(), cancelled())
+        .map_err(|s| s.error())?;
+    check_run_grant(input, r.run_grant, budget.borrow().at())?;
+    let staging = StagingRoot::new(input.evidence_root, input.source)
+        .map_err(|_| invalid("private WASH staging is unavailable"))?;
+    let mut captured = capture_run(
+        input,
+        RunMode::Wash,
+        Some(r.run_grant),
+        &budget,
+        &mut clock,
+        &mut cancelled,
+    )?;
+    let snapshot = crate::validation::plan::PrivateSnapshot::materialize(
+        input.evidence_root,
+        input.source,
+        &captured.source,
+        OperationId::from_random_bytes(journal::random_bytes()?),
+    )?;
+    let baseline_source = capture::capture(
+        snapshot.path(),
+        &crate::domain::records::PathSelector {
+            include: vec![],
+            exclude: vec![],
+        },
+        &input.capture_limits,
+        || {
+            budget
+                .borrow_mut()
+                .observe(clock(), cancelled())
+                .map_err(|s| s.error())
+        },
+    )?;
+    if baseline_source.manifest() != captured.source.manifest() {
+        return Err(invalid("private baseline differs from captured input"));
+    }
+    let preflight_plan = validation_record(
+        input.run,
+        budget.borrow().at(),
+        crate::validation::plan::freeze(
+            input.policy,
+            &captured.source,
+            &r.profiles.preflight,
+            r.registry,
+            Comparison::None,
+            false,
+            r.profiles.revision.clone(),
+        )?,
+    )?;
+    let preflight_evidence = crate::validation::plan::execute(
+        crate::validation::plan::ValidationRequest {
+            run: input.run,
+            policy: input.policy,
+            run_grant: r.run_grant,
+            session: input.session,
+            plan: &preflight_plan,
+            stage: ValidationStage::Preflight,
+            source: &baseline_source,
+            source_root: snapshot.path(),
+            baseline_source: None,
+            baseline: None,
+            registry: r.registry,
+            pack: input.pack,
+            analysis_limits: &input.analysis_limits,
+            record_id: RecordId::from_random_bytes(journal::random_bytes()?),
+            operation_id: OperationId::from_random_bytes(journal::random_bytes()?),
+        },
+        &mut budget.borrow_mut(),
+        runner,
+        &mut clock,
+        &mut cancelled,
+    )?;
+    let (preflight, confirmed) = retain_validation(
+        &mut captured.journal,
+        &preflight_plan,
+        preflight_evidence,
+        r.registry,
+        budget.borrow().at(),
+    )?;
+    if preflight.record().payload().aggregate != Aggregate::Pass || !confirmed {
+        close_wash(
+            &mut captured.journal,
+            &budget.borrow(),
+            if confirmed {
+                Outcome::Blocked
+            } else {
+                Outcome::Incomplete
+            },
+            if confirmed {
+                BuiltinReason::ProfileUnqualified
+            } else {
+                BuiltinReason::EffectUncertain
+            },
+        )?;
+        return Ok(CheckedWash::Blocked {
+            journal: Box::new(captured.journal),
+            report: Box::new(preflight),
+        });
+    }
+    let comparison_plan = validation_record(
+        input.run,
+        budget.borrow().at(),
+        crate::validation::plan::freeze(
+            input.policy,
+            &captured.source,
+            &r.profiles.comparison,
+            r.registry,
+            Comparison::SamePlanBaseline,
+            r.profiles.doctest_applicable,
+            r.profiles.revision.clone(),
+        )?,
+    )?;
+    let baseline_evidence = crate::validation::plan::execute(
+        crate::validation::plan::ValidationRequest {
+            run: input.run,
+            policy: input.policy,
+            run_grant: r.run_grant,
+            session: input.session,
+            plan: &comparison_plan,
+            stage: ValidationStage::Baseline,
+            source: &baseline_source,
+            source_root: snapshot.path(),
+            baseline_source: None,
+            baseline: None,
+            registry: r.registry,
+            pack: input.pack,
+            analysis_limits: &input.analysis_limits,
+            record_id: RecordId::from_random_bytes(journal::random_bytes()?),
+            operation_id: OperationId::from_random_bytes(journal::random_bytes()?),
+        },
+        &mut budget.borrow_mut(),
+        runner,
+        &mut clock,
+        &mut cancelled,
+    )?;
+    let (baseline, confirmed) = retain_validation(
+        &mut captured.journal,
+        &comparison_plan,
+        baseline_evidence,
+        r.registry,
+        budget.borrow().at(),
+    )?;
+    if baseline.record().payload().aggregate != Aggregate::Pass
+        || !confirmed
+        || baseline.record().payload().environment != preflight.record().payload().environment
+    {
+        close_wash(
+            &mut captured.journal,
+            &budget.borrow(),
+            if confirmed {
+                Outcome::Blocked
+            } else {
+                Outcome::Incomplete
+            },
+            if confirmed {
+                BuiltinReason::CheckFailed
+            } else {
+                BuiltinReason::EffectUncertain
+            },
+        )?;
+        return Ok(CheckedWash::Blocked {
+            journal: Box::new(captured.journal),
+            report: Box::new(baseline),
+        });
+    }
+    let gates = WashGates {
+        run_ref: input.run.reference(),
+        policy_ref: input.policy.reference(),
+        input_artifact_hash: captured.source.manifest().digest()?,
+        profile_qualified: Gate::Pass,
+        baseline_validated: Gate::Pass,
+        validation_preserved: Gate::Pass,
+    };
+    let detector = input.pack.digest();
+    let wash = finish_wash(
+        Preparation {
+            source: r.source,
+            grant: r.run_grant,
+            gates,
+            budget,
+            captured,
+            staging,
+        },
+        &mut clock,
+        &mut cancelled,
+    )?;
+    Ok(CheckedWash::Ready {
+        wash: Box::new(wash),
+        validation: Box::new(ValidationSession {
+            preflight,
+            baseline,
+            plan: comparison_plan,
+            source: baseline_source,
+            detector,
+        }),
+    })
+}
+pub struct CandidateValidationRequest<'a> {
+    pub validation: &'a ValidationSession,
+    pub applied: &'a AppliedRevision,
+    pub registry: &'a crate::profiles::registry::Registry,
+    pub pack: &'a DetectorPack,
+    pub limits: &'a AnalysisLimits,
+}
+impl PreparedWash {
+    /// Freeze evidence first; only the complete passing comparison can advance
+    /// to AWAITING_REVIEW. Review/export remain separate human-authority steps.
+    pub fn validate_candidate(
+        &mut self,
+        r: CandidateValidationRequest<'_>,
+        runner: &mut impl crate::ports::runner::RunnerPort,
+        mut clock: impl FnMut() -> TimeObservation,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<StoredRecord<crate::domain::records::ValidationReportPayload>, IdentityError> {
+        use crate::domain::validation::{Aggregate, ValidationStage};
+        let view = self.journal.view()?;
+        r.applied
+            .candidate
+            .verify()
+            .map_err(|_| invalid("candidate integrity failed before validation"))?;
+        if view.writer.stage != Stage::Validating
+            || view.writer.active_artifact != r.applied.candidate.manifest().digest()?
+            || r.validation.detector != r.pack.digest()
+            || r.validation.plan.record().run_id() != self.run.record().run_id()
+        {
+            return Err(invalid(
+                "candidate validation context is stale or belongs to another run",
+            ));
+        }
+        if self
+            .journal
+            .record::<crate::domain::records::ValidationReportPayload>(
+                r.validation.baseline.reference(),
+            )?
+            != r.validation.baseline
+            || self
+                .journal
+                .record::<crate::domain::records::ValidationReportPayload>(
+                    r.validation.preflight.reference(),
+                )?
+                != r.validation.preflight
+        {
+            return Err(invalid(
+                "baseline or preflight differs from durable evidence",
+            ));
+        }
+        let revoked = self.journal.revocations()?;
+        if revoked
+            .iter()
+            .any(|v| v.record().payload().authorization_ref == self.run_grant.reference())
+        {
+            close_wash(
+                &mut self.journal,
+                &self.budget.borrow(),
+                Outcome::Blocked,
+                BuiltinReason::AuthRevoked,
+            )?;
+            return Err(invalid("validation RUN authority was revoked"));
+        }
+        let source = capture::capture(
+            r.applied.candidate.path(),
+            &crate::domain::records::PathSelector {
+                include: vec![],
+                exclude: vec![],
+            },
+            &CaptureLimits {
+                max_files: self.run.record().payload().limits.max_files.get(),
+                max_bytes: self.run.record().payload().limits.max_input_bytes.get(),
+                max_entries: 200000,
+                max_depth: 128,
+            },
+            || {
+                self.budget
+                    .borrow_mut()
+                    .observe(clock(), cancelled())
+                    .map_err(|s| s.error())
+            },
+        )?;
+        if source.manifest() != r.applied.candidate.manifest() {
+            return Err(invalid("candidate changed before validation capture"));
+        }
+        let mut evidence = crate::validation::plan::execute(
+            crate::validation::plan::ValidationRequest {
+                run: &self.run,
+                policy: &self.policy,
+                run_grant: &self.run_grant,
+                session: &self.session,
+                plan: &r.validation.plan,
+                stage: ValidationStage::Candidate,
+                source: &source,
+                source_root: r.applied.candidate.path(),
+                baseline_source: Some(&r.validation.source),
+                baseline: Some(&r.validation.baseline),
+                registry: r.registry,
+                pack: r.pack,
+                analysis_limits: r.limits,
+                record_id: RecordId::from_random_bytes(journal::random_bytes()?),
+                operation_id: OperationId::from_random_bytes(journal::random_bytes()?),
+            },
+            &mut self.budget.borrow_mut(),
+            runner,
+            &mut clock,
+            &mut cancelled,
+        )?;
+        let mut blobs = evidence.blobs.clone();
+        for check in &r.validation.baseline.record().payload().checks {
+            if let Some(d) = &check.diagnostic {
+                let bytes = self.journal.diagnostic_bytes(d)?;
+                let parsed: crate::validation::results::Diagnostic =
+                    crate::domain::identity::decode_json(&bytes)?;
+                blobs.insert(d.digest, bytes);
+                if let Some(q) = parsed.runner_observation {
+                    blobs.insert(q.digest, self.journal.diagnostic_bytes(&q)?);
+                }
+            }
+        }
+        let compared = if evidence.report.record().payload().aggregate == Aggregate::Pass
+            && evidence.termination_confirmed
+        {
+            crate::validation::results::compare(
+                &r.validation.plan,
+                &r.validation.baseline,
+                &evidence.report,
+                &blobs,
+                r.registry,
+                &self.policy,
+            )
+            .ok()
+        } else {
+            None
+        };
+        if evidence.report.record().payload().aggregate == Aggregate::Pass
+            && evidence.termination_confirmed
+            && compared.is_none()
+        {
+            let mut payload = evidence.report.record().payload().clone();
+            for result in &mut payload.checks {
+                if r.validation.plan.record().payload().checks.iter().any(|c| {
+                    c.check_id == result.check_id
+                        && c.required
+                        && c.category == crate::domain::policy::CheckCategory::Test
+                }) {
+                    result.result = crate::domain::validation::CheckStatus::Error;
+                    result.reason_code = Some(BuiltinReason::CheckIncomplete.into());
+                }
+            }
+            payload.aggregate = crate::domain::validation::aggregate(
+                &r.validation.plan.record().payload().checks,
+                &payload.checks,
+            );
+            evidence.report = StoredRecord::new(RecordEnvelope::new(
+                evidence.report.reference().record_id,
+                self.run.record().run_id(),
+                evidence.report.record().recorded_at(),
+                None,
+                payload,
+            )?)?;
+        }
+        let (report, confirmed) = retain_validation(
+            &mut self.journal,
+            &r.validation.plan,
+            evidence,
+            r.registry,
+            self.budget.borrow().at(),
+        )?;
+        if r.applied.candidate.verify().is_err() {
+            close_wash(
+                &mut self.journal,
+                &self.budget.borrow(),
+                Outcome::Incomplete,
+                BuiltinReason::EvidenceInvalid,
+            )?;
+            return Err(invalid("candidate integrity changed during validation"));
+        }
+        if let Some(compared) = compared {
+            if self
+                .journal
+                .ready_for_review(
+                    self.journal.view()?.journal,
+                    r.validation.preflight.reference(),
+                    &compared,
+                    self.budget.borrow().at(),
+                )
+                .is_err()
+            {
+                close_wash(
+                    &mut self.journal,
+                    &self.budget.borrow(),
+                    Outcome::Blocked,
+                    BuiltinReason::CheckFailed,
+                )?;
+            }
+        } else {
+            close_wash(
+                &mut self.journal,
+                &self.budget.borrow(),
+                if confirmed {
+                    Outcome::Blocked
+                } else {
+                    Outcome::Incomplete
+                },
+                if confirmed {
+                    BuiltinReason::CheckFailed
+                } else {
+                    BuiltinReason::EffectUncertain
+                },
+            )?;
+        }
+        Ok(report)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod validation_tests {
+    use super::*;
+    use crate::{
+        domain::{
+            records::GrantBindings,
+            validation::{Aggregate, ValidationStage},
+        },
+        validation::plan::tests::{Fixture, ScriptedRunner, clock},
+        wash::plan::tests::{id, run_id},
+    };
+    fn prepare(
+        f: &Fixture,
+        runner: &mut ScriptedRunner,
+        clock: &mut impl FnMut() -> TimeObservation,
+    ) -> CheckedWash {
+        prepare_checked_wash(
+            CheckedWashRequest {
+                source: f.source_request(),
+                run_grant: &f.grant,
+                profiles: &f.profiles,
+                registry: &f.registry,
+            },
+            runner,
+            clock,
+            || false,
+        )
+        .unwrap()
+    }
+    fn approval(wash: &PreparedWash) -> StoredRecord<AuthorizationPayload> {
+        StoredRecord::new(
+            RecordEnvelope::new(
+                id(91),
+                run_id(),
+                wash.budget.borrow().at(),
+                None,
+                AuthorizationPayload {
+                    grant_kind: GrantKind::Change,
+                    actor: wash.session.clone(),
+                    run_request_ref: wash.run.reference(),
+                    policy_ref: wash.policy.reference(),
+                    decision_refs: wash
+                        .built
+                        .decisions()
+                        .iter()
+                        .map(StoredRecord::reference)
+                        .collect(),
+                    bindings: GrantBindings {
+                        artifact_hash: Some(
+                            wash.built.plan().record().payload().input_artifact_hash,
+                        ),
+                        plan_ref: Some(wash.built.plan().reference()),
+                        review_ref: None,
+                        export_profile: None,
+                        destination_token: None,
+                    },
+                    permitted_actions: vec![AuthorityAction::ApplyChanges],
+                    valid_until: None,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    }
+    fn component() -> ComponentIdentity {
+        crate::wash::plan::tests::component()
+    }
+    #[test]
+    fn scripted_validation_reaches_review_with_exact_durable_reports_and_unchanged_source() {
+        let f = Fixture::new();
+        let original = std::fs::read(f.disk.source.join("src/lib.rs")).unwrap();
+        let mut runner = ScriptedRunner::default();
+        let mut clock = clock();
+        let CheckedWash::Ready {
+            mut wash,
+            validation,
+        } = prepare(&f, &mut runner, &mut clock)
+        else {
+            panic!("fixture should pass backend validation");
+        };
+        assert_eq!(
+            validation.preflight.record().payload().stage,
+            ValidationStage::Preflight
+        );
+        assert_eq!(validation.baseline.record().payload().checks.len(), 11);
+        assert_eq!(
+            validation.baseline.record().payload().aggregate,
+            Aggregate::Pass
+        );
+        assert!(
+            wash.plan().verified().is_some(),
+            "policy preserves Cargo configuration and permits only the marker"
+        );
+        let grant = approval(&wash);
+        let applied = wash
+            .apply(Some(&grant), component(), &mut clock, || false)
+            .unwrap();
+        let report = wash
+            .validate_candidate(
+                CandidateValidationRequest {
+                    validation: &validation,
+                    applied: &applied,
+                    registry: &f.registry,
+                    pack: &f.pack,
+                    limits: &crate::analysis::tests::limits(),
+                },
+                &mut runner,
+                &mut clock,
+                || false,
+            )
+            .unwrap();
+        assert_eq!(report.record().payload().aggregate, Aggregate::Pass);
+        assert_eq!(
+            wash.journal().view().unwrap().writer.stage,
+            Stage::AwaitingReview
+        );
+        assert_eq!(wash.journal().view().unwrap().outcome, None);
+        assert_eq!(
+            std::fs::read(f.disk.source.join("src/lib.rs")).unwrap(),
+            original
+        );
+        assert_eq!(
+            wash.journal()
+                .record::<crate::domain::records::ValidationReportPayload>(report.reference())
+                .unwrap(),
+            report
+        );
+        let view = wash.journal().view().unwrap();
+        drop(wash);
+        let store = SqliteJournal::open(&f.disk.state, Some(view.journal)).unwrap();
+        assert_eq!(store.view().unwrap().outcome, Some(Outcome::Incomplete));
+        assert_eq!(
+            store.view().unwrap().writer.active_artifact,
+            view.writer.active_artifact
+        );
+    }
+    #[test]
+    fn unavailable_preflight_retains_complete_report_and_never_mutates() {
+        let f = Fixture::new();
+        let mut runner = ScriptedRunner {
+            unavailable: true,
+            ..Default::default()
+        };
+        let mut clock = clock();
+        let CheckedWash::Blocked { journal, report } = prepare(&f, &mut runner, &mut clock) else {
+            panic!("unavailable runtime cannot pass");
+        };
+        assert_eq!(report.record().payload().aggregate, Aggregate::Incomplete);
+        assert_eq!(report.record().payload().checks.len(), 3);
+        assert_eq!(journal.view().unwrap().outcome, Some(Outcome::Blocked));
+        assert_eq!(runner.calls, 1);
+        assert!(
+            journal
+                .events()
+                .unwrap()
+                .iter()
+                .all(|e| e.event().event_type() != EventType::MutationIntent)
+        );
+    }
+    #[test]
+    fn malformed_runner_evidence_is_a_complete_error_report_without_mutation() {
+        let f = Fixture::new();
+        let mut runner = ScriptedRunner {
+            invalid_qualification: true,
+            ..Default::default()
+        };
+        let mut clock = clock();
+        let CheckedWash::Blocked { journal, report } = prepare(&f, &mut runner, &mut clock) else {
+            panic!("malformed proof cannot pass")
+        };
+        assert_eq!(report.record().payload().aggregate, Aggregate::Incomplete);
+        assert_eq!(report.record().payload().checks.len(), 3);
+        assert!(
+            report
+                .record()
+                .payload()
+                .checks
+                .iter()
+                .any(|c| c.result == crate::domain::validation::CheckStatus::Error)
+        );
+        assert_eq!(journal.view().unwrap().outcome, Some(Outcome::Blocked));
+        assert_eq!(runner.calls, 1);
+        assert_eq!(journal.view().unwrap().writer.applied_files.get(), 0);
+    }
+    #[test]
+    fn unconfirmed_runner_stop_is_incomplete_and_cannot_reach_review() {
+        let f = Fixture::new();
+        let mut runner = ScriptedRunner {
+            uncertain: true,
+            ..Default::default()
+        };
+        let mut clock = clock();
+        let CheckedWash::Blocked { journal, report } = prepare(&f, &mut runner, &mut clock) else {
+            panic!()
+        };
+        assert_eq!(report.record().payload().aggregate, Aggregate::Incomplete);
+        assert_eq!(journal.view().unwrap().outcome, Some(Outcome::Incomplete));
+    }
+    #[test]
+    fn failed_baseline_blocks_before_cleanup_and_preserves_exact_check_results() {
+        let f = Fixture::new();
+        let mut runner = ScriptedRunner {
+            fail_tests: true,
+            ..Default::default()
+        };
+        let mut clock = clock();
+        let CheckedWash::Blocked { journal, report } = prepare(&f, &mut runner, &mut clock) else {
+            panic!()
+        };
+        assert_eq!(report.record().payload().stage, ValidationStage::Baseline);
+        assert_eq!(report.record().payload().aggregate, Aggregate::Fail);
+        assert_eq!(report.record().payload().checks.len(), 11);
+        assert_eq!(journal.view().unwrap().outcome, Some(Outcome::Blocked));
+        assert_eq!(journal.view().unwrap().writer.applied_files.get(), 0);
+    }
+    #[test]
+    fn failed_or_changed_candidate_test_inventory_cannot_pass_the_frozen_plan() {
+        for changed in [false, true] {
+            let f = Fixture::new();
+            let mut runner = ScriptedRunner::default();
+            let mut clock = clock();
+            let CheckedWash::Ready {
+                mut wash,
+                validation,
+            } = prepare(&f, &mut runner, &mut clock)
+            else {
+                panic!()
+            };
+            let grant = approval(&wash);
+            let applied = wash
+                .apply(Some(&grant), component(), &mut clock, || false)
+                .unwrap();
+            runner.fail_tests = !changed;
+            runner.different_tests = changed;
+            let report = wash
+                .validate_candidate(
+                    CandidateValidationRequest {
+                        validation: &validation,
+                        applied: &applied,
+                        registry: &f.registry,
+                        pack: &f.pack,
+                        limits: &crate::analysis::tests::limits(),
+                    },
+                    &mut runner,
+                    &mut clock,
+                    || false,
+                )
+                .unwrap();
+            assert_ne!(report.record().payload().aggregate, Aggregate::Pass);
+            assert_eq!(
+                wash.journal().view().unwrap().outcome,
+                Some(Outcome::Blocked)
+            );
+            assert_eq!(
+                wash.journal().view().unwrap().writer.active_artifact,
+                applied.candidate.manifest().digest().unwrap()
+            );
+        }
+    }
+    #[test]
+    fn revoked_validation_authority_launches_no_candidate_checks() {
+        let f = Fixture::new();
+        let mut runner = ScriptedRunner::default();
+        let mut clock = clock();
+        let CheckedWash::Ready {
+            mut wash,
+            validation,
+        } = prepare(&f, &mut runner, &mut clock)
+        else {
+            panic!()
+        };
+        let grant = approval(&wash);
+        let applied = wash
+            .apply(Some(&grant), component(), &mut clock, || false)
+            .unwrap();
+        let revocation = StoredRecord::new(
+            RecordEnvelope::new(
+                id(92),
+                run_id(),
+                wash.budget.borrow().at(),
+                None,
+                RevocationPayload {
+                    authorization_ref: f.grant.reference(),
+                    actor: wash.session.clone(),
+                    reason_code: BuiltinReason::AuthRevoked.into(),
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        wash.revoke(&revocation).unwrap();
+        let calls = runner.calls;
+        assert!(
+            wash.validate_candidate(
+                CandidateValidationRequest {
+                    validation: &validation,
+                    applied: &applied,
+                    registry: &f.registry,
+                    pack: &f.pack,
+                    limits: &crate::analysis::tests::limits()
+                },
+                &mut runner,
+                &mut clock,
+                || false
+            )
+            .is_err()
+        );
+        assert_eq!(runner.calls, calls);
+        assert_eq!(
+            wash.journal().view().unwrap().outcome,
+            Some(Outcome::Blocked)
+        );
     }
 }
 

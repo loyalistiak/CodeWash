@@ -11,6 +11,8 @@
 
 use std::{collections::BTreeMap, fmt, marker::PhantomData};
 
+pub use super::validation::{ValidationPlanPayload, ValidationReportPayload};
+
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     de::{self, DeserializeOwned, MapAccess, Visitor},
@@ -1496,6 +1498,29 @@ flow_payload!(
     std::iter::once(&s.plan_ref).chain(std::iter::once(&s.authorization_ref))
 );
 flow_payload!(RecoveryPayload, Recovery, s, s.receipt_ref.iter());
+
+impl sealed::Sealed for ValidationPlanPayload {}
+impl RecordPayload for ValidationPlanPayload {
+    const RECORD_TYPE: RecordType = RecordType::ValidationPlan;
+    fn validate(&self) -> Result<(), IdentityError> {
+        ValidationPlanPayload::validate(self)
+    }
+    fn references(&self) -> impl Iterator<Item = &RecordRef> {
+        std::iter::once(&self.policy_ref)
+    }
+}
+impl sealed::Sealed for ValidationReportPayload {}
+impl RecordPayload for ValidationReportPayload {
+    const RECORD_TYPE: RecordType = RecordType::ValidationReport;
+    fn validate(&self) -> Result<(), IdentityError> {
+        ValidationReportPayload::validate(self)?;
+        consistent_refs(self.references())
+    }
+    fn references(&self) -> impl Iterator<Item = &RecordRef> {
+        std::iter::once(&self.validation_plan_ref)
+            .chain(self.checks.iter().flat_map(|c| c.evidence_refs.iter()))
+    }
+}
 
 /// A closed envelope whose tag is fixed by its payload type. CAPTURE remains the
 /// default; other implemented payloads select their own exact tags.
