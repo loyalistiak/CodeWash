@@ -1,6 +1,6 @@
-//! Immutable capture, finding, policy, and decision records bound to evidence.
+//! Immutable run, capture, plan, decision, grant, and transformation evidence.
 //!
-//! Envelopes hash validated CAPTURE, FINDING, POLICY, and DECISION payloads.
+//! Envelopes hash supported typed payloads after closed decoding and validation.
 //! Observations and confidence do not establish authorship or grant authority.
 //! Graph closure, authority, persistence, and live capture belong to adapters.
 
@@ -20,10 +20,11 @@ use super::{
     artifact::{ArtifactManifest, CaptureInventory, Entry},
     error::ReasonCode,
     identity::{
-        Digest, HashDomain, IdentityDocument, IdentityError, ProposalId, RecordId, RecordRef,
-        RelativePath, RunId, Timestamp, UInt, WireVersion, canonical_json, decode_json,
-        document_digest,
+        BlobRef, BlobRole, Digest, HashDomain, IdentityDocument, IdentityError, OperationId,
+        ProposalId, RecordId, RecordRef, RelativePath, RunId, Timestamp, UInt, WireVersion,
+        canonical_json, decode_json, document_digest,
     },
+    lifecycle::RunMode,
     policy::{Action, CONFIGURATION_SCHEMA, PolicyConfiguration},
 };
 
@@ -1002,6 +1003,273 @@ impl<'de> Deserialize<'de> for DecisionPayload {
     }
 }
 
+// Public construction values are validated at decoding and record/hash boundaries.
+macro_rules! flow_object {
+    ($name:ident { $($(#[$attr:meta])* $field:ident:$ty:ty),+ $(,)? })=>{
+        #[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+        pub struct $name { $($(#[$attr])* pub $field:$ty),+ }
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D:Deserializer<'de>>(d:D)->Result<Self,D::Error>{
+                #[derive(Deserialize)] #[serde(deny_unknown_fields)]
+                struct Fields { $($(#[$attr])* $field:$ty),+ }
+                let f:Fields=deserialize_object(d)?;
+                let value=Self{$($field:f.$field),+};value.validate().map_err(de::Error::custom)?;Ok(value)
+            }
+        }
+    };
+}
+string_tags!(ActorKind{Human=>"HUMAN",Application=>"APPLICATION"});
+string_tags!(ActorBasis{Declared=>"DECLARED",LocalSession=>"LOCAL_SESSION"});
+string_tags!(ProposalAction{Remove=>"REMOVE",Transform=>"TRANSFORM"});
+string_tags!(GrantKind{Run=>"RUN",Change=>"CHANGE",Export=>"EXPORT"});
+string_tags!(AuthorityAction{ReadSource=>"READ_SOURCE",SendModelContext=>"SEND_MODEL_CONTEXT",RunChecks=>"RUN_CHECKS",ApplyChanges=>"APPLY_CHANGES",Export=>"EXPORT"});
+string_tags!(TransformationOutcome{Applied=>"APPLIED",Rejected=>"REJECTED",Failed=>"FAILED",Uncertain=>"UNCERTAIN"});
+impl AuthorityAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadSource => "READ_SOURCE",
+            Self::SendModelContext => "SEND_MODEL_CONTEXT",
+            Self::RunChecks => "RUN_CHECKS",
+            Self::ApplyChanges => "APPLY_CHANGES",
+            Self::Export => "EXPORT",
+        }
+    }
+}
+
+flow_object!(Actor{kind:ActorKind,subject:String,identity_basis:ActorBasis,#[serde(deserialize_with="required_nullable")] session_label:Option<String>});
+flow_object!(PathSelector{include:Vec<String>,exclude:Vec<String>});
+flow_object!(RunLimits {
+    max_files: UInt,
+    max_input_bytes: UInt,
+    max_context_tokens: UInt,
+    max_model_calls: UInt,
+    max_repair_attempts: UInt,
+    max_tool_output_bytes: UInt,
+    max_tool_runtime_ms: UInt,
+    deadline_at: Timestamp
+});
+flow_object!(RunPayload{mode:RunMode,#[serde(deserialize_with="required_nullable")] predecessor_run_id:Option<RunId>,source_label:String,requested_scope:PathSelector,#[serde(deserialize_with="required_nullable")] requested_model_profile:Option<String>,policy_ref:RecordRef,limits:RunLimits,requested_by:Actor});
+flow_object!(Proposal{proposal_id:ProposalId,action:ProposalAction,path:RelativePath,before_blob_hash:Digest,replacement:BlobRef,after_blob_hash:Digest,finding_refs:Vec<RecordRef>,#[serde(deserialize_with="required_nullable")] refactor_request:Option<String>,#[serde(deserialize_with="required_nullable")] intended_behavior_change:Option<String>});
+flow_object!(PlanPayload{#[serde(deserialize_with="required_nullable")] previous_plan_ref:Option<RecordRef>,input_artifact_hash:Digest,expected_output_artifact_hash:Digest,policy_ref:RecordRef,proposals:Vec<Proposal>,model_call_refs:Vec<RecordRef>,limitations:Vec<String>});
+flow_object!(GrantBindings{#[serde(deserialize_with="required_nullable")] artifact_hash:Option<Digest>,#[serde(deserialize_with="required_nullable")] plan_ref:Option<RecordRef>,#[serde(deserialize_with="required_nullable")] review_ref:Option<RecordRef>,#[serde(deserialize_with="required_nullable")] export_profile:Option<String>,#[serde(deserialize_with="required_nullable")] destination_token:Option<String>});
+flow_object!(AuthorizationPayload{grant_kind:GrantKind,actor:Actor,run_request_ref:RecordRef,policy_ref:RecordRef,decision_refs:Vec<RecordRef>,bindings:GrantBindings,permitted_actions:Vec<AuthorityAction>,#[serde(deserialize_with="required_nullable")] valid_until:Option<Timestamp>});
+flow_object!(RevocationPayload {
+    authorization_ref: RecordRef,
+    actor: Actor,
+    reason_code: ReasonCode
+});
+flow_object!(TransformationPayload{operation_id:OperationId,plan_ref:RecordRef,authorization_ref:RecordRef,input_artifact_hash:Digest,expected_output_artifact_hash:Digest,#[serde(deserialize_with="required_nullable")] actual_output_artifact_hash:Option<Digest>,outcome:TransformationOutcome,proposal_ids:Vec<ProposalId>,applier:ComponentIdentity,#[serde(deserialize_with="required_nullable")] error_code:Option<ReasonCode>});
+
+fn flow_invalid(message: &'static str) -> IdentityError {
+    IdentityError::InvalidDocument(message)
+}
+fn unique_refs(refs: &[RecordRef]) -> Result<(), IdentityError> {
+    if refs.windows(2).any(|w| w[0].record_id >= w[1].record_id) {
+        return Err(flow_invalid("reference sets must be sorted and unique"));
+    }
+    Ok(())
+}
+fn consistent_refs<'a>(refs: impl Iterator<Item = &'a RecordRef>) -> Result<(), IdentityError> {
+    let mut seen = BTreeMap::new();
+    for r in refs {
+        if seen
+            .insert(r.record_id, r.record_hash)
+            .is_some_and(|h| h != r.record_hash)
+        {
+            return Err(flow_invalid("conflicting immutable record binding"));
+        }
+    }
+    Ok(())
+}
+impl Actor {
+    pub fn validate(&self) -> Result<(), IdentityError> {
+        if self.subject.trim().is_empty()
+            || self
+                .session_label
+                .as_ref()
+                .is_some_and(|s| s.trim().is_empty())
+        {
+            return Err(flow_invalid("actor identity must not be blank"));
+        }
+        if self.identity_basis == ActorBasis::LocalSession && self.session_label.is_none() {
+            return Err(flow_invalid("local actor requires a session label"));
+        }
+        Ok(())
+    }
+}
+impl PathSelector {
+    pub fn validate(&self) -> Result<(), IdentityError> {
+        for pattern in self.include.iter().chain(&self.exclude) {
+            Self::validate_pattern(pattern)?;
+        }
+        Ok(())
+    }
+    pub fn validate_pattern(pattern: &str) -> Result<(), IdentityError> {
+        if pattern.is_empty()
+            || pattern.starts_with('/')
+            || pattern.as_bytes().get(1) == Some(&b':')
+            || pattern
+                .chars()
+                .any(|c| matches!(c, '\0' | '\\' | '{' | '}' | '[' | ']' | '!'))
+            || pattern
+                .split('/')
+                .any(|s| s.is_empty() || s == "." || s == ".." || (s.contains("**") && s != "**"))
+        {
+            return Err(flow_invalid("invalid source selector pattern"));
+        }
+        Ok(())
+    }
+}
+impl RunLimits {
+    pub fn validate(&self) -> Result<(), IdentityError> {
+        Ok(())
+    }
+}
+impl RunPayload {
+    pub fn validate(&self) -> Result<(), IdentityError> {
+        self.requested_scope.validate()?;
+        self.requested_by.validate()?;
+        self.limits.validate()
+    }
+}
+impl Proposal {
+    pub fn validate(&self) -> Result<(), IdentityError> {
+        unique_refs(&self.finding_refs)?;
+        if self.replacement.role != BlobRole::Replacement
+            || self.after_blob_hash != self.replacement.digest
+        {
+            return Err(flow_invalid(
+                "proposal replacement identity or role is invalid",
+            ));
+        }
+        if self.finding_refs.is_empty()
+            && self
+                .refactor_request
+                .as_ref()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(flow_invalid(
+                "proposal requires finding evidence or explicit refactor request",
+            ));
+        }
+        if self
+            .refactor_request
+            .as_ref()
+            .is_some_and(|s| s.trim().is_empty())
+            || self.intended_behavior_change.is_some()
+        {
+            return Err(flow_invalid(
+                "v0.1 proposals cannot request behavior changes",
+            ));
+        }
+        Ok(())
+    }
+}
+impl PlanPayload {
+    pub fn validate(&self) -> Result<(), IdentityError> {
+        unique_refs(&self.model_call_refs)?;
+        let mut ids = std::collections::BTreeSet::new();
+        let mut paths = std::collections::BTreeSet::new();
+        for p in &self.proposals {
+            p.validate()?;
+            if !ids.insert(p.proposal_id) || !paths.insert(&p.path) {
+                return Err(flow_invalid("duplicate proposal ID or path"));
+            }
+        }
+        consistent_refs(self.references())
+    }
+}
+impl GrantBindings {
+    pub fn validate(&self) -> Result<(), IdentityError> {
+        if self
+            .export_profile
+            .as_ref()
+            .is_some_and(|s| s.trim().is_empty())
+            || self
+                .destination_token
+                .as_ref()
+                .is_some_and(|s| s.trim().is_empty())
+        {
+            return Err(flow_invalid("export bindings must not be blank"));
+        }
+        Ok(())
+    }
+}
+impl AuthorizationPayload {
+    pub fn validate(&self) -> Result<(), IdentityError> {
+        self.actor.validate()?;
+        self.bindings.validate()?;
+        unique_refs(&self.decision_refs)?;
+        if self.permitted_actions.is_empty()
+            || self
+                .permitted_actions
+                .windows(2)
+                .any(|w| w[0].as_str() >= w[1].as_str())
+        {
+            return Err(flow_invalid(
+                "grant actions must be sorted, unique, and nonempty",
+            ));
+        }
+        let b = &self.bindings;
+        let shape = match self.grant_kind {
+            GrantKind::Run => {
+                b.artifact_hash.is_none()
+                    && b.plan_ref.is_none()
+                    && b.review_ref.is_none()
+                    && b.export_profile.is_none()
+                    && b.destination_token.is_none()
+                    && !self.permitted_actions.contains(&AuthorityAction::Export)
+            }
+            GrantKind::Change => {
+                b.artifact_hash.is_some()
+                    && b.plan_ref.is_some()
+                    && b.review_ref.is_none()
+                    && b.export_profile.is_none()
+                    && b.destination_token.is_none()
+                    && self.permitted_actions == [AuthorityAction::ApplyChanges]
+            }
+            GrantKind::Export => {
+                b.artifact_hash.is_some()
+                    && b.plan_ref.is_none()
+                    && b.review_ref.is_some()
+                    && b.export_profile.is_some()
+                    && b.destination_token.is_some()
+                    && self.permitted_actions == [AuthorityAction::Export]
+                    && self.actor.kind == ActorKind::Human
+            }
+        };
+        if !shape {
+            return Err(flow_invalid(
+                "grant kind, bindings, or permitted actions disagree",
+            ));
+        }
+        consistent_refs(self.references())
+    }
+}
+impl RevocationPayload {
+    pub fn validate(&self) -> Result<(), IdentityError> {
+        self.actor.validate()
+    }
+}
+impl TransformationPayload {
+    pub fn validate(&self) -> Result<(), IdentityError> {
+        if self.proposal_ids.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(flow_invalid(
+                "transformation proposal IDs must be sorted and unique",
+            ));
+        }
+        if self.outcome == TransformationOutcome::Applied
+            && (self.actual_output_artifact_hash != Some(self.expected_output_artifact_hash)
+                || self.error_code.is_some())
+        {
+            return Err(flow_invalid(
+                "APPLIED requires exact expected output and no error",
+            ));
+        }
+        consistent_refs(self.references())
+    }
+}
+
 mod sealed {
     pub trait Sealed {}
 }
@@ -1145,6 +1413,55 @@ impl RecordPayload for DecisionPayload {
             .chain(std::iter::once(&self.policy_ref))
     }
 }
+
+macro_rules! flow_payload {
+    ($ty:ident,$tag:ident,$this:ident,$refs:expr) => {
+        impl sealed::Sealed for $ty {}
+        impl RecordPayload for $ty {
+            const RECORD_TYPE: RecordType = RecordType::$tag;
+            fn validate(&self) -> Result<(), IdentityError> {
+                $ty::validate(self)
+            }
+            fn references(&self) -> impl Iterator<Item = &RecordRef> {
+                let $this = self;
+                $refs
+            }
+        }
+    };
+}
+flow_payload!(RunPayload, Run, s, std::iter::once(&s.policy_ref));
+flow_payload!(
+    PlanPayload,
+    Plan,
+    s,
+    s.previous_plan_ref
+        .iter()
+        .chain(std::iter::once(&s.policy_ref))
+        .chain(s.proposals.iter().flat_map(|p| p.finding_refs.iter()))
+        .chain(s.model_call_refs.iter())
+);
+flow_payload!(
+    AuthorizationPayload,
+    Authorization,
+    s,
+    std::iter::once(&s.run_request_ref)
+        .chain(std::iter::once(&s.policy_ref))
+        .chain(s.decision_refs.iter())
+        .chain(s.bindings.plan_ref.iter())
+        .chain(s.bindings.review_ref.iter())
+);
+flow_payload!(
+    RevocationPayload,
+    Revocation,
+    s,
+    std::iter::once(&s.authorization_ref)
+);
+flow_payload!(
+    TransformationPayload,
+    Transformation,
+    s,
+    std::iter::once(&s.plan_ref).chain(std::iter::once(&s.authorization_ref))
+);
 
 /// A closed envelope whose tag is fixed by its payload type. CAPTURE remains the
 /// default; other implemented payloads select their own exact tags.
@@ -1389,6 +1706,190 @@ mod tests {
         RecordType::Recovery,
         RecordType::Retention,
     ];
+
+    fn flow_wire<P: RecordPayload + PartialEq + std::fmt::Debug>(stored: StoredRecord<P>) {
+        let bytes = serde_json::to_vec(&stored).unwrap();
+        assert_eq!(StoredRecord::<P>::from_json(&bytes).unwrap(), stored);
+        let original = serde_json::to_value(stored.record()).unwrap();
+        fn paths(v: &Value, p: &str, out: &mut Vec<String>) {
+            match v {
+                Value::Object(m) => {
+                    out.push(p.to_owned());
+                    for (k, v) in m {
+                        paths(v, &format!("{p}/{k}"), out);
+                    }
+                }
+                Value::Array(a) => {
+                    for (i, v) in a.iter().enumerate() {
+                        paths(v, &format!("{p}/{i}"), out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut pointers = vec![];
+        paths(&original, "", &mut pointers);
+        for path in pointers {
+            let object = original.pointer(&path).unwrap().as_object().unwrap();
+            for key in object.keys() {
+                let mut v = original.clone();
+                v.pointer_mut(&path)
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(key);
+                assert!(
+                    RecordEnvelope::<P>::from_json(&serde_json::to_vec(&v).unwrap()).is_err(),
+                    "missing {path}/{key}"
+                );
+            }
+            let mut v = original.clone();
+            v.pointer_mut(&path)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .insert("extra".into(), json!(true));
+            assert!(RecordEnvelope::<P>::from_json(&serde_json::to_vec(&v).unwrap()).is_err());
+            let mut v = original.clone();
+            *v.pointer_mut(&path).unwrap() = json!(object.values().collect::<Vec<_>>());
+            assert!(RecordEnvelope::<P>::from_json(&serde_json::to_vec(&v).unwrap()).is_err());
+        }
+    }
+    #[test]
+    fn run_plan_grant_revocation_and_transformation_have_closed_required_wire_contracts() {
+        use crate::wash::plan::tests::{Fixture, component, operation, record as r};
+        let f = Fixture::new(false);
+        flow_wire(f.run.clone());
+        flow_wire(f.plan.clone());
+        flow_wire(f.run_grant.clone());
+        flow_wire(f.change_grant.clone());
+        flow_wire(r(
+            12,
+            RevocationPayload {
+                authorization_ref: f.change_grant.reference(),
+                actor: f.session.clone(),
+                reason_code: "CW_AUTH_REVOKED".parse().unwrap(),
+            },
+        ));
+        flow_wire(r(
+            13,
+            TransformationPayload {
+                operation_id: operation(14),
+                plan_ref: f.plan.reference(),
+                authorization_ref: f.change_grant.reference(),
+                input_artifact_hash: f.input.digest().unwrap(),
+                expected_output_artifact_hash: f.expected.digest().unwrap(),
+                actual_output_artifact_hash: Some(f.expected.digest().unwrap()),
+                outcome: TransformationOutcome::Applied,
+                proposal_ids: vec![f.plan.record().payload().proposals[0].proposal_id],
+                applier: component(),
+                error_code: None,
+            },
+        ));
+    }
+    #[test]
+    fn run_identity_must_equal_its_run_id() {
+        use crate::wash::plan::tests::Fixture;
+        let f = Fixture::new(false);
+        assert!(
+            RecordEnvelope::new(
+                id(99),
+                run(),
+                timestamp(),
+                None,
+                f.run.record().payload().clone()
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn model_actor_cannot_enter_authorization_evidence() {
+        use crate::wash::plan::tests::Fixture;
+        let f = Fixture::new(false);
+        let mut v = json!(f.change_grant.record().payload());
+        v["actor"]["kind"] = json!("AI");
+        assert!(decode_json::<AuthorizationPayload>(&serde_json::to_vec(&v).unwrap()).is_err());
+        v["actor"]["kind"] = json!("HUMAN");
+        v["actor"]["identity_basis"] = json!("LOCAL_SESSION");
+        v["actor"]["session_label"] = json!(null);
+        assert!(decode_json::<AuthorizationPayload>(&serde_json::to_vec(&v).unwrap()).is_err());
+    }
+
+    #[test]
+    fn new_flow_records_reject_duplicate_json_properties() {
+        use crate::wash::plan::tests::Fixture;
+        let f = Fixture::new(false);
+        for value in [
+            json!(f.run),
+            json!(f.plan),
+            json!(f.run_grant),
+            json!(f.change_grant),
+        ] {
+            let text = value.to_string();
+            let hash = &value["record_hash"];
+            let needle = format!("\"record_hash\":{hash}");
+            let duplicate = text.replacen(&needle, &format!("{needle},{needle}"), 1);
+            assert_ne!(duplicate, text);
+            assert!(decode_json::<Value>(duplicate.as_bytes()).is_err());
+        }
+    }
+    #[test]
+    fn grant_shapes_do_not_mix_run_change_and_export_authority() {
+        use crate::wash::plan::tests::Fixture;
+        let f = Fixture::new(false);
+        let mut g = f.change_grant.record().payload().clone();
+        g.grant_kind = GrantKind::Run;
+        assert!(g.validate().is_err());
+        g = f.run_grant.record().payload().clone();
+        g.permitted_actions = vec![AuthorityAction::Export];
+        assert!(g.validate().is_err());
+        g = f.change_grant.record().payload().clone();
+        g.bindings.destination_token = Some("destination".into());
+        assert!(g.validate().is_err());
+        g = f.run_grant.record().payload().clone();
+        g.permitted_actions = vec![AuthorityAction::ReadSource, AuthorityAction::ReadSource];
+        assert!(g.validate().is_err());
+    }
+    #[test]
+    fn replacement_hash_role_and_proposal_evidence_are_semantic_constraints() {
+        use crate::wash::plan::tests::Fixture;
+        let f = Fixture::new(false);
+        for slot in 0..3 {
+            let mut p = f.plan.record().payload().proposals[0].clone();
+            match slot {
+                0 => p.after_blob_hash = Digest::of_bytes(b"other"),
+                1 => p.replacement.role = BlobRole::Source,
+                _ => p.finding_refs.clear(),
+            }
+            assert!(p.validate().is_err());
+        }
+    }
+    #[test]
+    fn applied_transformation_cannot_claim_an_unverified_or_different_output() {
+        use crate::wash::plan::tests::{Fixture, component, operation};
+        let f = Fixture::new(false);
+        let mut p = TransformationPayload {
+            operation_id: operation(14),
+            plan_ref: f.plan.reference(),
+            authorization_ref: f.change_grant.reference(),
+            input_artifact_hash: f.input.digest().unwrap(),
+            expected_output_artifact_hash: f.expected.digest().unwrap(),
+            actual_output_artifact_hash: None,
+            outcome: TransformationOutcome::Applied,
+            proposal_ids: vec![],
+            applier: component(),
+            error_code: None,
+        };
+        assert!(p.validate().is_err());
+        p.actual_output_artifact_hash = Some(Digest::of_bytes(b"wrong"));
+        assert!(p.validate().is_err());
+        p.actual_output_artifact_hash = Some(p.expected_output_artifact_hash);
+        p.validate().unwrap();
+        p.error_code = Some("CW_OPERATION_FAILED".parse().unwrap());
+        assert!(p.validate().is_err());
+        p.outcome = TransformationOutcome::Uncertain;
+        p.validate().unwrap();
+    }
 
     fn decision_data() -> DecisionData {
         DecisionData {
