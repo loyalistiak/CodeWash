@@ -1,28 +1,37 @@
-//! Expected artifact construction and proposal-to-plan mapping.
+//! Deterministic Rust cleanup planning and complete candidate verification.
 //!
 //! Verify the complete frozen plan, reproduce its policy decisions, verify every
 //! source/replacement blob, and construct one exact candidate. No filesystem or
-//! authority effect occurs here. Model-call plans await their typed adapter.
+//! authority effect occurs here. The builder replays pinned observations and
+//! retains held decisions without producing an executable candidate. Model-call
+//! plans and JSON editing await their typed adapters.
 #![cfg_attr(
     not(test),
     expect(dead_code, reason = "Coordinator consumers are under construction.")
 )]
-use super::proposal;
+use super::{cleanup, proposal};
 use crate::{
+    analysis::{self, AnalysisLimits, DetectorPack},
     domain::{
         artifact::{ArtifactManifest, Entry},
-        identity::{Digest, IdentityError, ProposalId, RecordRef, RunId},
+        identity::{
+            BlobRef, BlobRole, Digest, IdentityError, ProposalId, RecordId, RecordRef,
+            RelativePath, RunId, Timestamp, UInt,
+        },
         lifecycle::RunMode,
+        policy::Action,
         records::{
-            CapturePayload, DecisionPayload, FindingPayload, PlanPayload, PolicyPayload,
-            RunPayload, StoredRecord,
+            CapturePayload, DecisionPayload, FindingPayload, PlanPayload, PolicyPayload, Proposal,
+            ProposalAction, RecordEnvelope, RunPayload, StoredRecord,
         },
     },
     policy::{
         compile::CompiledPolicy,
-        evaluate::{ChangeAction, ChangeIntent, EligibilityFacts, Evaluator, Gate, Subject},
+        evaluate::{
+            ChangeAction, ChangeIntent, ContentStatus, EligibilityFacts, Evaluator, Gate, Subject,
+        },
     },
-    workspace::selector,
+    workspace::{capture::CapturedSource, selector},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -96,17 +105,407 @@ impl VerifiedPlan {
 fn invalid(s: &'static str) -> IdentityError {
     IdentityError::InvalidDocument(s)
 }
+
+fn source_context<'a>(
+    run: &StoredRecord<RunPayload>,
+    compiled: &CompiledPolicy,
+    policy: &'a StoredRecord<PolicyPayload>,
+    capture: &StoredRecord<CapturePayload>,
+    input: &'a ArtifactManifest,
+    blobs: &BTreeMap<Digest, Vec<u8>>,
+) -> Result<Evaluator<'a>, IdentityError> {
+    let run_id = run.record().run_id();
+    run.verify_reference(&run.reference(), run_id)?;
+    let request = run.record().payload();
+    if request.mode != RunMode::Wash {
+        return Err(invalid("INSPECT cannot construct an executable wash plan"));
+    }
+    policy.verify_reference(&request.policy_ref, run_id)?;
+    capture.verify_reference(&capture.reference(), run_id)?;
+    capture.record().payload().require_stable()?;
+    capture.record().payload().verify_manifest(input)?;
+    let evaluator = Evaluator::new(compiled, policy, request.policy_ref, run_id, input)?;
+    let caps = &policy.record().payload().configuration().budget_caps;
+    let limits = &request.limits;
+    for (requested, cap) in [
+        (limits.max_files, caps.max_files),
+        (limits.max_input_bytes, caps.max_input_bytes),
+        (limits.max_context_tokens, caps.max_context_tokens),
+        (limits.max_model_calls, caps.max_model_calls),
+        (limits.max_repair_attempts, caps.max_repair_attempts),
+        (limits.max_tool_output_bytes, caps.max_tool_output_bytes),
+        (limits.max_tool_runtime_ms, caps.max_tool_runtime_ms),
+    ] {
+        if requested > cap {
+            return Err(invalid("run budget exceeds effective policy"));
+        }
+    }
+    let duration = limits.deadline_at.unix_millis() - run.record().recorded_at().unix_millis();
+    if duration <= 0 || duration > i128::from(caps.max_run_runtime_ms.get()) {
+        return Err(invalid("run deadline exceeds policy runtime cap"));
+    }
+    if selector::select(&request.requested_scope, input)?.len() != input.entries().len() {
+        return Err(invalid(
+            "captured artifact exceeds authorized source selector",
+        ));
+    }
+    input.verify_blobs(|h| blobs.get(h))?;
+    let (mut count, mut bytes) = (0u64, 0u64);
+    for entry in input.entries() {
+        if let Entry::File { size_bytes, .. } = entry {
+            count = count.checked_add(1).ok_or(IdentityError::InvalidUInt)?;
+            bytes = bytes
+                .checked_add(size_bytes.get())
+                .ok_or(IdentityError::InvalidUInt)?;
+        }
+    }
+    if count > limits.max_files.get() || bytes > limits.max_input_bytes.get() {
+        return Err(invalid("captured source exceeds run budgets"));
+    }
+    Ok(evaluator)
+}
+
+/// Qualification, remaining budget and validation preservation are observations
+/// from their owning adapters. This builder never promotes unknown gates.
+#[derive(Clone, Copy)]
+pub struct CleanupRequest<'a> {
+    pub run: &'a StoredRecord<RunPayload>,
+    pub compiled: &'a CompiledPolicy,
+    pub policy: &'a StoredRecord<PolicyPayload>,
+    pub capture: &'a StoredRecord<CapturePayload>,
+    pub source: &'a CapturedSource,
+    pub findings: &'a [StoredRecord<FindingPayload>],
+    pub pack: &'a DetectorPack,
+    pub analysis_limits: &'a AnalysisLimits,
+    pub previous_plan: Option<&'a StoredRecord<PlanPayload>>,
+    pub profile_qualified: Gate,
+    pub budget_available: Gate,
+    pub validation_preserved: Gate,
+    pub recorded_at: Timestamp,
+}
+
+/// Proposed evidence is retained even when policy holds it. Only `verified`
+/// contains a candidate usable by the separate live authority/staging boundary.
+pub struct BuiltCleanupPlan {
+    plan: StoredRecord<PlanPayload>,
+    expected: ArtifactManifest,
+    blobs: BTreeMap<Digest, Vec<u8>>,
+    decisions: Vec<StoredRecord<DecisionPayload>>,
+    evaluations: Vec<EvaluationInput>,
+    verified: Option<VerifiedPlan>,
+}
+impl BuiltCleanupPlan {
+    pub fn plan(&self) -> &StoredRecord<PlanPayload> {
+        &self.plan
+    }
+    pub fn expected(&self) -> &ArtifactManifest {
+        &self.expected
+    }
+    pub fn blobs(&self) -> &BTreeMap<Digest, Vec<u8>> {
+        &self.blobs
+    }
+    pub fn decisions(&self) -> &[StoredRecord<DecisionPayload>] {
+        &self.decisions
+    }
+    pub fn evaluations(&self) -> &[EvaluationInput] {
+        &self.evaluations
+    }
+    pub fn verified(&self) -> Option<&VerifiedPlan> {
+        self.verified.as_ref()
+    }
+    pub fn into_verified(self) -> Result<VerifiedPlan, IdentityError> {
+        self.verified
+            .ok_or_else(|| invalid("cleanup plan is held by policy or unsupported operations"))
+    }
+}
+
+/// Construct one whole-file proposal per selected Rust path and bind decisions
+/// to the completed PLAN. Caller-supplied IDs/time are evidence identities, not
+/// authority. No source, journal, model or command effect occurs here.
+pub fn build_cleanup(
+    r: CleanupRequest<'_>,
+    mut new_id: impl FnMut() -> Result<[u8; 16], IdentityError>,
+    mut guard: impl FnMut() -> Result<(), IdentityError>,
+) -> Result<BuiltCleanupPlan, IdentityError> {
+    guard()?;
+    let input = r.source.manifest();
+    let input_hash = input.digest()?;
+    let run_id = r.run.record().run_id();
+    let evaluator = source_context(
+        r.run,
+        r.compiled,
+        r.policy,
+        r.capture,
+        input,
+        r.source.blobs(),
+    )?;
+    if r.capture.record().payload().inventory() != r.source.inventory() {
+        return Err(invalid(
+            "CAPTURE inventory differs from the supplied captured source",
+        ));
+    }
+    if r.recorded_at < r.run.record().recorded_at()
+        || r.recorded_at < r.policy.record().recorded_at()
+        || r.recorded_at < r.capture.record().recorded_at()
+        || r.recorded_at >= r.run.record().payload().limits.deadline_at
+        || r.findings.iter().any(|f| {
+            f.record().recorded_at() > r.recorded_at
+                || f.record().recorded_at() < r.capture.record().recorded_at()
+        })
+    {
+        return Err(invalid(
+            "cleanup evidence time precedes its inputs or reaches the deadline",
+        ));
+    }
+    if let Some(previous) = r.previous_plan {
+        previous.verify_reference(&previous.reference(), run_id)?;
+        if previous.record().payload().policy_ref != r.policy.reference()
+            || previous.record().recorded_at() > r.recorded_at
+        {
+            return Err(invalid(
+                "previous cleanup plan has a different policy or future timestamp",
+            ));
+        }
+    }
+    let analysis = analysis::analyze(r.source, r.pack, r.analysis_limits, &mut guard)?;
+    let bound = cleanup::bind_findings(&analysis, r.findings, run_id)?;
+    let mut used = BTreeSet::new();
+    for reference in [
+        r.run.reference(),
+        r.policy.reference(),
+        r.capture.reference(),
+    ]
+    .into_iter()
+    .chain(r.findings.iter().map(StoredRecord::reference))
+    .chain(r.previous_plan.map(StoredRecord::reference))
+    {
+        if !used.insert(reference.record_id) {
+            return Err(invalid("input records reuse an immutable record identity"));
+        }
+    }
+    used.extend(r.policy.record().references().map(|p| p.record_id));
+    used.extend(r.capture.record().references().map(|p| p.record_id));
+    used.extend(r.run.record().references().map(|p| p.record_id));
+    for finding in r.findings {
+        used.extend(finding.record().references().map(|p| p.record_id));
+    }
+    if let Some(previous) = r.previous_plan {
+        used.extend(previous.record().references().map(|p| p.record_id));
+    }
+    let mut next_id = || {
+        let bytes = new_id()?;
+        if !used.insert(RecordId::from_random_bytes(bytes)) {
+            return Err(invalid(
+                "generated cleanup identity is reused or collides with input evidence",
+            ));
+        }
+        Ok(bytes)
+    };
+    let plan_id = RecordId::from_random_bytes(next_id()?);
+    let cfg = r.policy.record().payload().configuration();
+    let mut groups: BTreeMap<RelativePath, BTreeMap<RecordId, RecordRef>> = BTreeMap::new();
+    let mut facts = vec![];
+    for f in &bound {
+        guard()?;
+        let mut fact = f.analyzed.facts(r.profile_qualified, r.budget_available);
+        if fact.content == ContentStatus::OptionalMetadata {
+            // JSON discovery is not a qualified whole-file field editor.
+            fact.adapter_supported = Gate::Fail;
+        }
+        let probe = evaluator.evaluate(
+            Subject::Finding {
+                reference: f.record.reference(),
+                record: f.record,
+            },
+            &fact,
+            None,
+        )?;
+        let supported = fact.content == ContentStatus::OptionalMarker
+            && fact.analysis_complete == Gate::Pass
+            && fact.protected_overlap_clear == Gate::Pass;
+        let allowed_remove = probe.decision().matched_rule_ids().iter().any(|id| {
+            cfg.rules
+                .iter()
+                .any(|rule| rule.rule_id == *id && rule.action == Action::Remove)
+        });
+        if supported
+            && allowed_remove
+            && matches!(
+                probe.decision().action(),
+                Action::Remove | Action::HumanReview
+            )
+        {
+            let path = fact
+                .location
+                .path()
+                .ok_or_else(|| invalid("marker path is missing"))?;
+            groups
+                .entry(path.clone())
+                .or_default()
+                .insert(f.record.reference().record_id, f.record.reference());
+        } else if probe.decision().action() == Action::Transform {
+            fact.adapter_supported = Gate::Fail;
+        }
+        facts.push(fact);
+    }
+    let mut entries = input.entries().to_vec();
+    let mut blobs = r.source.blobs().clone();
+    let mut proposals = vec![];
+    let mut replacement_bytes = 0u64;
+    for (path, selected) in groups {
+        guard()?;
+        let entry = entries
+            .iter_mut()
+            .find(|e| e.path() == &path)
+            .ok_or(IdentityError::MissingBlob)?;
+        let Entry::File {
+            blob_hash,
+            size_bytes,
+            ..
+        } = entry
+        else {
+            return Err(invalid("cleanup cannot replace a directory"));
+        };
+        let before = r
+            .source
+            .blobs()
+            .get(blob_hash)
+            .ok_or(IdentityError::MissingBlob)?;
+        let after = cleanup::rust_replacement(&path, before, &bound, &selected, &mut guard)?;
+        let after_hash = Digest::of_bytes(&after);
+        let size = UInt::new(u64::try_from(after.len()).map_err(|_| IdentityError::InvalidUInt)?);
+        replacement_bytes = replacement_bytes
+            .checked_add(size.get())
+            .ok_or(IdentityError::InvalidUInt)?;
+        let p = Proposal {
+            proposal_id: ProposalId::from_random_bytes(next_id()?),
+            action: ProposalAction::Remove,
+            path,
+            before_blob_hash: *blob_hash,
+            replacement: BlobRef {
+                digest: after_hash,
+                size_bytes: size,
+                media_type: "text/x-rust".into(),
+                role: BlobRole::Replacement,
+            },
+            after_blob_hash: after_hash,
+            finding_refs: selected.into_values().collect(),
+            refactor_request: None,
+            intended_behavior_change: None,
+        };
+        proposal::verify_bytes(&p, before, &after, r.findings)?;
+        *blob_hash = after_hash;
+        *size_bytes = size;
+        blobs.insert(after_hash, after);
+        proposals.push(p);
+    }
+    let expected = ArtifactManifest::new(entries)?;
+    let plan = StoredRecord::new(RecordEnvelope::new(plan_id, run_id, r.recorded_at, None, PlanPayload {
+        previous_plan_ref: r.previous_plan.map(StoredRecord::reference),
+        input_artifact_hash: input_hash,
+        expected_output_artifact_hash: expected.digest()?,
+        policy_ref: r.policy.reference(),
+        proposals,
+        model_call_refs: vec![],
+        limitations: vec!["Registered standalone Rust comment removal only; JSON editing and refactoring are unsupported by this builder.".into(),
+            "Lexical preservation is not build or behavioral validation; qualification, authority, validation, review and export remain separate gates.".into()],
+    })?)?;
+    let caps = &cfg.budget_caps;
+    let over_budget = plan.record().payload().proposals.len() as u64 > caps.max_changed_files.get()
+        || replacement_bytes > caps.max_replacement_bytes.get();
+    let mut decisions = vec![];
+    let mut evaluations = vec![];
+    let mut held = false;
+    for (f, mut fact) in bound.iter().zip(facts) {
+        guard()?;
+        let proposal = plan
+            .record()
+            .payload()
+            .proposals
+            .iter()
+            .find(|p| p.finding_refs.contains(&f.record.reference()));
+        if over_budget && proposal.is_some() {
+            fact.budget_available = Gate::Fail;
+        }
+        let intent = proposal.map(|p| ChangeIntent {
+            artifact_hash: input_hash,
+            location: fact.location.clone(),
+            plan_ref: plan.reference(),
+            proposal_id: p.proposal_id,
+            action: ChangeAction::Remove,
+            supported_replacement: Gate::Pass,
+            validation_preserved: r.validation_preserved,
+            replacement_bytes: p.replacement.size_bytes,
+        });
+        let result = evaluator.evaluate(
+            Subject::Finding {
+                reference: f.record.reference(),
+                record: f.record,
+            },
+            &fact,
+            intent.as_ref(),
+        )?;
+        held |= result.restrictions().block_export
+            || result.restrictions().block_project_execution
+            || matches!(
+                result.decision().action(),
+                Action::Block | Action::HumanReview
+            )
+            || proposal.is_none()
+                && matches!(
+                    result.decision().action(),
+                    Action::Remove | Action::Transform
+                );
+        evaluations.push(EvaluationInput {
+            proposal_id: proposal.map(|p| p.proposal_id),
+            finding_ref: Some(f.record.reference()),
+            facts: fact,
+            explicit_request: Gate::Unknown,
+            validation_preserved: r.validation_preserved,
+        });
+        decisions.push(StoredRecord::new(RecordEnvelope::new(
+            RecordId::from_random_bytes(next_id()?),
+            run_id,
+            r.recorded_at,
+            None,
+            result.into_decision(),
+        )?)?);
+    }
+    decisions.sort_by_key(|d| d.reference().record_id);
+    guard()?;
+    let verified = if held {
+        None
+    } else {
+        Some(verify(PlanEvidence {
+            run: r.run,
+            compiled: r.compiled,
+            policy: r.policy,
+            capture: r.capture,
+            plan: &plan,
+            previous_plan: r.previous_plan,
+            input,
+            expected: &expected,
+            blobs: &blobs,
+            findings: r.findings,
+            decisions: &decisions,
+            evaluations: &evaluations,
+        })?)
+    };
+    guard()?;
+    Ok(BuiltCleanupPlan {
+        plan,
+        expected,
+        blobs,
+        decisions,
+        evaluations,
+        verified,
+    })
+}
+
 pub fn verify(e: PlanEvidence<'_>) -> Result<VerifiedPlan, IdentityError> {
     let run_id = e.run.record().run_id();
-    e.run.verify_reference(&e.run.reference(), run_id)?;
     let run = e.run.record().payload();
-    if run.mode != RunMode::Wash {
-        return Err(invalid("INSPECT cannot mutate a source artifact"));
-    }
-    e.policy.verify_reference(&run.policy_ref, run_id)?;
-    e.capture.verify_reference(&e.capture.reference(), run_id)?;
-    e.capture.record().payload().require_stable()?;
-    e.capture.record().payload().verify_manifest(e.input)?;
+    let evaluator = source_context(e.run, e.compiled, e.policy, e.capture, e.input, e.blobs)?;
     e.plan.verify_reference(&e.plan.reference(), run_id)?;
     let plan = e.plan.record().payload();
     if plan.policy_ref != run.policy_ref
@@ -128,49 +527,13 @@ pub fn verify(e: PlanEvidence<'_>) -> Result<VerifiedPlan, IdentityError> {
     if !plan.model_call_refs.is_empty() {
         return Err(invalid("model-call plan verification is not supported yet"));
     }
-    let evaluator = Evaluator::new(e.compiled, e.policy, run.policy_ref, run_id, e.input)?;
-    let cfg = e.policy.record().payload().configuration();
-    let caps = &cfg.budget_caps;
-    let limits = &run.limits;
-    for (a, b) in [
-        (limits.max_files, caps.max_files),
-        (limits.max_input_bytes, caps.max_input_bytes),
-        (limits.max_context_tokens, caps.max_context_tokens),
-        (limits.max_model_calls, caps.max_model_calls),
-        (limits.max_repair_attempts, caps.max_repair_attempts),
-        (limits.max_tool_output_bytes, caps.max_tool_output_bytes),
-        (limits.max_tool_runtime_ms, caps.max_tool_runtime_ms),
-    ] {
-        if a > b {
-            return Err(invalid("run budget exceeds effective policy"));
-        }
-    }
-    let duration = limits.deadline_at.unix_millis() - e.run.record().recorded_at().unix_millis();
-    if duration <= 0 || duration > i128::from(caps.max_run_runtime_ms.get()) {
-        return Err(invalid("run deadline exceeds policy runtime cap"));
-    }
-    let scope = selector::select(&run.requested_scope, e.input)?;
-    if scope.len() != e.input.entries().len() {
-        return Err(invalid(
-            "captured artifact exceeds authorized source selector",
-        ));
-    }
-    e.input.verify_blobs(|h| e.blobs.get(h))?;
-    let mut total = 0u64;
-    let mut count = 0u64;
+    let caps = &e.policy.record().payload().configuration().budget_caps;
     let mut files = BTreeMap::new();
     for entry in e.input.entries() {
         if let Entry::File {
-            path,
-            blob_hash,
-            size_bytes,
-            ..
+            path, blob_hash, ..
         } = entry
         {
-            count = count.checked_add(1).ok_or(IdentityError::InvalidUInt)?;
-            total = total
-                .checked_add(size_bytes.get())
-                .ok_or(IdentityError::InvalidUInt)?;
             files.insert(
                 path.clone(),
                 e.blobs
@@ -180,9 +543,7 @@ pub fn verify(e: PlanEvidence<'_>) -> Result<VerifiedPlan, IdentityError> {
             );
         }
     }
-    if count > limits.max_files.get() || total > limits.max_input_bytes.get() {
-        return Err(invalid("captured source exceeds run budgets"));
-    }
+    let scope = selector::select(&run.requested_scope, e.input)?;
     let mut findings = BTreeMap::new();
     for f in e.findings {
         f.verify_reference(&f.reference(), run_id)?;
@@ -210,10 +571,7 @@ pub fn verify(e: PlanEvidence<'_>) -> Result<VerifiedPlan, IdentityError> {
             })
             .collect::<Result<_, _>>()?;
         data.verify_findings(&supplied, run_id)?;
-        if matches!(
-            data.action(),
-            crate::domain::policy::Action::Block | crate::domain::policy::Action::HumanReview
-        ) {
+        if matches!(data.action(), Action::Block | Action::HumanReview) {
             return Err(invalid("unresolved blocker or human review remains"));
         }
         if data.plan_ref().is_some_and(|r| r != e.plan.reference()) {
@@ -295,7 +653,7 @@ pub fn verify(e: PlanEvidence<'_>) -> Result<VerifiedPlan, IdentityError> {
                 plan_ref: e.plan.reference(),
                 proposal_id: p.proposal_id,
                 action: match p.action {
-                    crate::domain::records::ProposalAction::Remove => ChangeAction::Remove,
+                    ProposalAction::Remove => ChangeAction::Remove,
                     _ => ChangeAction::Transform,
                 },
                 supported_replacement: Gate::Pass,
@@ -361,7 +719,7 @@ pub fn verify(e: PlanEvidence<'_>) -> Result<VerifiedPlan, IdentityError> {
         )?;
         if matches!(
             result.decision().action(),
-            crate::domain::policy::Action::Block | crate::domain::policy::Action::HumanReview
+            Action::Block | Action::HumanReview
         ) || result.restrictions().block_export
             || result.restrictions().block_project_execution
         {
@@ -428,6 +786,643 @@ pub fn verify(e: PlanEvidence<'_>) -> Result<VerifiedPlan, IdentityError> {
         changed_files: changed,
         replacement_bytes: bytes,
     })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod cleanup_tests {
+    use super::tests::{Fixture, id, now, record, run_id};
+    use super::*;
+    use crate::{
+        analysis::tests as detector,
+        domain::{
+            policy::{Action, PolicyConfiguration, RuleCategory},
+            records::{FindingCategory, FindingPayload, RecordEnvelope, SourceKind},
+        },
+        policy::compile::{CompileLimits, compile},
+        workspace::capture::tests::Temp,
+    };
+    use std::{
+        cell::Cell,
+        fs,
+        os::unix::fs::{MetadataExt, PermissionsExt},
+    };
+
+    struct Real {
+        disk: Temp,
+        source: CapturedSource,
+        pack: DetectorPack,
+        limits: AnalysisLimits,
+        capture: StoredRecord<CapturePayload>,
+        findings: Vec<StoredRecord<FindingPayload>>,
+        base: Fixture,
+    }
+    fn ids() -> impl FnMut() -> Result<[u8; 16], IdentityError> {
+        let mut n = 99u8;
+        move || {
+            n = n.checked_add(1).ok_or(IdentityError::InvalidUInt)?;
+            Ok([n; 16])
+        }
+    }
+    impl Real {
+        fn new(files: &[(&str, &[u8])]) -> Self {
+            let disk = Temp::new();
+            for (p, b) in files {
+                disk.write(p, b);
+            }
+            let source = disk.capture();
+            let capture = source.record(run_id(), id(6), now(1)).unwrap();
+            let mut value = Self {
+                disk,
+                source,
+                capture,
+                pack: detector::pack(),
+                limits: detector::limits(),
+                findings: vec![],
+                base: Fixture::new(false),
+            };
+            value.refresh();
+            value
+        }
+        fn refresh(&mut self) {
+            self.source = self.disk.capture();
+            self.capture = self.source.record(run_id(), id(6), now(1)).unwrap();
+            self.findings = analysis::analyze(&self.source, &self.pack, &self.limits, || Ok(()))
+                .unwrap()
+                .findings()
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    StoredRecord::new(
+                        RecordEnvelope::new(
+                            id(30 + i as u8),
+                            run_id(),
+                            now(2),
+                            None,
+                            f.payload().clone(),
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap()
+                })
+                .collect();
+        }
+        fn configure(&mut self, update: impl FnOnce(&mut PolicyConfiguration)) {
+            let mut cfg = self.base.policy.record().payload().configuration().clone();
+            cfg.inherited_policy_refs.clear();
+            update(&mut cfg);
+            let root = record(
+                2,
+                PolicyPayload::new("root".into(), "1".into(), cfg).unwrap(),
+            );
+            self.base.compiled = compile(
+                root.reference(),
+                run_id(),
+                CompileLimits {
+                    max_records: 8,
+                    max_edges: 8,
+                },
+                |_| Ok(root.clone()),
+            )
+            .unwrap();
+            self.base.policy = StoredRecord::new(
+                self.base
+                    .compiled
+                    .clone()
+                    .into_record("effective".into(), "1".into(), id(3), now(0))
+                    .unwrap(),
+            )
+            .unwrap();
+            let mut run = self.base.run.record().payload().clone();
+            run.policy_ref = self.base.policy.reference();
+            self.base.run = record(1, run);
+        }
+        fn request(&self) -> CleanupRequest<'_> {
+            CleanupRequest {
+                run: &self.base.run,
+                compiled: &self.base.compiled,
+                policy: &self.base.policy,
+                capture: &self.capture,
+                source: &self.source,
+                findings: &self.findings,
+                pack: &self.pack,
+                analysis_limits: &self.limits,
+                previous_plan: None,
+                // Test-only observations; no production profile is qualified here.
+                profile_qualified: Gate::Pass,
+                budget_available: Gate::Pass,
+                validation_preserved: Gate::Pass,
+                recorded_at: now(10),
+            }
+        }
+        fn build(&self) -> BuiltCleanupPlan {
+            build_cleanup(self.request(), ids(), || Ok(())).unwrap()
+        }
+        fn one() -> Self {
+            Self::new(&[(
+                "a.rs",
+                b"// Generated by Sample\n// Copyright Example\nfn main() {}\n",
+            )])
+        }
+    }
+    fn actions(p: &BuiltCleanupPlan) -> Vec<Action> {
+        p.decisions()
+            .iter()
+            .map(|d| d.record().payload().action())
+            .collect()
+    }
+
+    #[test]
+    fn real_capture_produces_verified_multifile_cleanup_without_source_writes() {
+        let a = b"// Generated by Sample\r\n// Copyright Example\r\nfn main() {\r\n  // Generated by Sample\r\n  let text = \"// Generated by Sample\";\r\n}\r\n";
+        let b = b"/* Generated by Sample */\n/// Keep documentation\npub fn b() {}\n";
+        let mut f = Real::new(&[
+            ("a.rs", a),
+            ("nested/b.rs", b),
+            ("unchanged.rs", b"pub const N: u8 = 1;\n"),
+        ]);
+        fs::create_dir(f.disk.source.join("empty")).unwrap();
+        fs::set_permissions(
+            f.disk.source.join("a.rs"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        f.refresh();
+        f.configure(|c| {
+            c.rules[0].matcher.detector_rule_ids = vec!["known-block".into(), "known-marker".into()]
+        });
+        let inode = fs::metadata(f.disk.source.join("a.rs")).unwrap().ino();
+        let p = f.build();
+        let v = p.verified().unwrap();
+        assert_eq!(v.changed_files(), 2);
+        assert_eq!(v.files()[&"a.rs".parse().unwrap()], b"// Copyright Example\r\nfn main() {\r\n  let text = \"// Generated by Sample\";\r\n}\r\n");
+        assert_eq!(
+            v.files()[&"nested/b.rs".parse().unwrap()],
+            b"/// Keep documentation\npub fn b() {}\n"
+        );
+        assert!(matches!(
+            p.expected().entry(&"a.rs".parse().unwrap()),
+            Some(Entry::File {
+                executable: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            p.expected().entry(&"empty".parse().unwrap()),
+            Some(Entry::Directory { .. })
+        ));
+        assert_eq!(
+            p.plan()
+                .record()
+                .payload()
+                .proposals
+                .iter()
+                .map(|p| p.path.as_str())
+                .collect::<Vec<_>>(),
+            ["a.rs", "nested/b.rs"]
+        );
+        assert_eq!(
+            p.plan().record().payload().proposals[0].finding_refs.len(),
+            2
+        );
+        assert_eq!(p.decisions().len(), f.findings.len());
+        assert_eq!(p.evaluations().len(), f.findings.len());
+        assert_eq!(
+            f.capture.record().payload().source_kind(),
+            SourceKind::Unknown
+        );
+        assert_eq!(fs::read(f.disk.source.join("a.rs")).unwrap(), a);
+        assert_eq!(fs::read(f.disk.source.join("nested/b.rs")).unwrap(), b);
+        assert_eq!(
+            fs::metadata(f.disk.source.join("a.rs")).unwrap().ino(),
+            inode
+        );
+        assert_eq!(f.disk.capture().manifest(), f.source.manifest());
+        for proposal in &p.plan().record().payload().proposals {
+            proposal
+                .replacement
+                .verify(p.blobs().get(&proposal.after_blob_hash).map(Vec::as_slice))
+                .unwrap();
+        }
+        assert_eq!(p.into_verified().unwrap().changed_files(), 2);
+    }
+
+    #[test]
+    fn no_match_and_explicit_preserve_produce_truthful_no_change_plans() {
+        for mode in 0..4 {
+            let mut f = if mode == 0 {
+                Real::new(&[("a.rs", b"fn main() {}\n")])
+            } else {
+                Real::one()
+            };
+            match mode {
+                1 => f.configure(|c| c.rules.clear()),
+                2 => f.configure(|c| c.rules[0].action = Action::Preserve),
+                3 => f.configure(|c| c.protected_paths = vec!["a.rs".parse().unwrap()]),
+                _ => {}
+            }
+            let p = f.build();
+            assert!(p.plan().record().payload().proposals.is_empty());
+            assert_eq!(p.expected(), f.source.manifest());
+            assert_eq!(p.verified().unwrap().changed_files(), 0);
+            assert!(actions(&p).iter().all(|a| *a == Action::Preserve));
+            assert_eq!(p.decisions().len(), f.findings.len());
+        }
+    }
+
+    #[test]
+    fn unknown_or_failed_external_gates_block_removal_without_a_candidate() {
+        let f = Real::one();
+        for gate in [Gate::Unknown, Gate::Fail] {
+            for kind in 0..3 {
+                let mut r = f.request();
+                match kind {
+                    0 => r.profile_qualified = gate,
+                    1 => r.budget_available = gate,
+                    _ => r.validation_preserved = gate,
+                }
+                let p = build_cleanup(r, ids(), || Ok(())).unwrap();
+                assert_eq!(p.plan().record().payload().proposals.len(), 1);
+                assert!(actions(&p).contains(&Action::Block));
+                assert!(p.verified().is_none());
+                assert!(p.into_verified().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn aggregate_file_and_byte_budgets_block_the_whole_replacement_set() {
+        for mode in 0..3 {
+            let mut f = Real::new(&[
+                ("a.rs", b"// Generated by Sample\nfn a() {}\n"),
+                ("b.rs", b"// Generated by Sample\nfn b() {}\n"),
+            ]);
+            f.configure(|c| match mode {
+                0 => c.budget_caps.max_changed_files = UInt::new(1),
+                1 => c.budget_caps.max_replacement_bytes = UInt::new(19),
+                _ => c.budget_caps.max_replacement_bytes = UInt::new(9),
+            });
+            let p = f.build();
+            assert_eq!(p.plan().record().payload().proposals.len(), 2);
+            assert!(p.verified().is_none());
+            assert!(actions(&p).iter().all(|a| *a == Action::Block));
+            assert!(p.decisions().iter().all(|d| {
+                d.record()
+                    .payload()
+                    .reason_codes()
+                    .iter()
+                    .any(|r| r.as_str() == "CW_BUDGET_EXCEEDED")
+            }));
+        }
+    }
+
+    #[test]
+    fn block_and_review_rules_override_marker_allows() {
+        for mode in 0..3 {
+            let mut f = Real::one();
+            f.configure(|c| match mode {
+                0 => c.rules[0].action = Action::Block,
+                1 => c.rules[0].action = Action::HumanReview,
+                _ => {
+                    let mut rule = c.rules[0].clone();
+                    rule.rule_id = "review-marker".into();
+                    rule.action = Action::HumanReview;
+                    c.rules.push(rule);
+                }
+            });
+            let p = f.build();
+            assert!(p.verified().is_none());
+            assert!(
+                actions(&p)
+                    .iter()
+                    .any(|a| matches!(a, Action::Block | Action::HumanReview))
+            );
+        }
+    }
+
+    #[test]
+    fn secret_ambiguous_telemetry_and_incomplete_findings_cannot_disappear() {
+        for suffix in [
+            &b"let api_key = \"TEST_VALUE\";\n"[..],
+            &b"// Generated by Unregistered\n"[..],
+            &b"let endpoint = \"https://example.invalid\";\n"[..],
+            &b"let broken = \"unterminated"[..],
+            &[0xff][..],
+        ] {
+            let bytes = [b"// Generated by Sample\n".as_slice(), suffix].concat();
+            let f = Real::new(&[("a.rs", &bytes)]);
+            let p = f.build();
+            assert!(p.verified().is_none());
+            assert_eq!(p.decisions().len(), f.findings.len());
+            assert!(actions(&p).contains(&Action::HumanReview));
+            assert!(
+                p.decisions()
+                    .iter()
+                    .all(|d| !serde_json::to_string(d).unwrap().contains("TEST_VALUE"))
+            );
+            assert_eq!(fs::read(f.disk.source.join("a.rs")).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn metadata_removal_and_transform_are_held_by_the_missing_editor_boundary() {
+        for action in [Action::Remove, Action::Transform] {
+            let mut f = Real::new(&[("meta.json", br#"{"generator":"Sample","keep":true}"#)]);
+            f.configure(|c| {
+                c.rules[0].matcher.category = RuleCategory::Finding(FindingCategory::Metadata);
+                c.rules[0].matcher.detector_rule_ids = vec!["generator-field".into()];
+                c.rules[0].action = action;
+            });
+            let p = f.build();
+            assert!(p.verified().is_none());
+            assert!(p.plan().record().payload().proposals.is_empty());
+            assert_eq!(p.expected(), f.source.manifest());
+            assert!(actions(&p).contains(&Action::HumanReview));
+        }
+    }
+
+    #[test]
+    fn incomplete_duplicate_cross_run_or_relabelled_finding_sets_are_rejected() {
+        for mode in 0..6 {
+            let mut f = Real::one();
+            match mode {
+                0 => {
+                    f.findings.pop();
+                }
+                1 => f.findings.push(f.findings[0].clone()),
+                2 => f.findings.push(
+                    StoredRecord::new(
+                        RecordEnvelope::new(
+                            id(80),
+                            run_id(),
+                            now(2),
+                            None,
+                            f.findings[0].record().payload().clone(),
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap(),
+                ),
+                3 => {
+                    let mut v = serde_json::to_value(f.findings[0].record().payload()).unwrap();
+                    v["summary"] = "Different observation".into();
+                    let payload: FindingPayload = serde_json::from_value(v).unwrap();
+                    f.findings[0] = StoredRecord::new(
+                        RecordEnvelope::new(id(30), run_id(), now(2), None, payload).unwrap(),
+                    )
+                    .unwrap();
+                }
+                4 => {
+                    f.findings[0] = StoredRecord::new(
+                        RecordEnvelope::new(
+                            id(30),
+                            RunId::from_random_bytes([9; 16]),
+                            now(2),
+                            None,
+                            f.findings[0].record().payload().clone(),
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                }
+                _ => {
+                    let mut v = detector::pack_value();
+                    v["pack_version"] = "2".into();
+                    f.pack = detector::load(v).unwrap();
+                }
+            }
+            assert!(
+                build_cleanup(f.request(), ids(), || Ok(())).is_err(),
+                "case {mode}"
+            );
+        }
+    }
+
+    #[test]
+    fn artifact_path_binding_is_checked_even_when_files_share_blob_bytes() {
+        let bytes = b"// Generated by Sample\nfn main() {}\n";
+        let mut f = Real::new(&[("a.rs", bytes), ("b.rs", bytes)]);
+        let mut v = serde_json::to_value(f.findings[0].record().payload()).unwrap();
+        v["location"]["path"] = "b.rs".into();
+        f.findings[0] = StoredRecord::new(
+            RecordEnvelope::new(
+                id(30),
+                run_id(),
+                now(2),
+                None,
+                serde_json::from_value(v).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(build_cleanup(f.request(), ids(), || Ok(())).is_err());
+    }
+
+    #[test]
+    fn policy_scope_changes_only_the_selected_path_when_blobs_are_identical() {
+        use crate::domain::policy::{Scope, ScopeKind};
+        let bytes = b"// Generated by Sample\nfn main() {}\n";
+        let mut f = Real::new(&[("a.rs", bytes), ("b.rs", bytes)]);
+        f.configure(|c| {
+            c.rules[0].matcher.scope = Scope {
+                kind: ScopeKind::ExactPaths,
+                paths: vec!["a.rs".parse().unwrap()],
+            }
+        });
+        let p = f.build();
+        let v = p.verified().unwrap();
+        assert_eq!(v.changed_files(), 1);
+        assert_eq!(v.files()[&"a.rs".parse().unwrap()], b"fn main() {}\n");
+        assert_eq!(v.files()[&"b.rs".parse().unwrap()], bytes);
+        assert_eq!(
+            p.plan().record().payload().proposals[0].path.as_str(),
+            "a.rs"
+        );
+        assert_eq!(
+            actions(&p).iter().filter(|a| **a == Action::Remove).count(),
+            1
+        );
+        assert_eq!(
+            actions(&p)
+                .iter()
+                .filter(|a| **a == Action::Preserve)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn matching_artifact_hash_does_not_substitute_a_different_capture_inventory() {
+        use crate::domain::{
+            artifact::{CaptureInventory, InventoryDisposition, InventoryItem},
+            error::BuiltinReason,
+            records::{SourceKindBasis, SourceStability},
+        };
+        let f = Real::one();
+        let mut items = f.source.inventory().items().to_vec();
+        items.push(
+            InventoryItem::new(
+                "other.rs".parse().unwrap(),
+                InventoryDisposition::Excluded,
+                Some(BuiltinReason::ScopeDenied.into()),
+            )
+            .unwrap(),
+        );
+        let different = CapturePayload::new(
+            f.source.manifest().digest().unwrap(),
+            SourceKind::Unknown,
+            SourceKindBasis::Unknown,
+            vec![],
+            CaptureInventory::new(items).unwrap(),
+            None,
+            SourceStability::Stable,
+        )
+        .unwrap();
+        different.verify_manifest(f.source.manifest()).unwrap();
+        let capture = StoredRecord::new(
+            RecordEnvelope::new(id(6), run_id(), now(1), None, different).unwrap(),
+        )
+        .unwrap();
+        let mut r = f.request();
+        r.capture = &capture;
+        assert!(build_cleanup(r, ids(), || Ok(())).is_err());
+    }
+
+    #[test]
+    fn shuffled_findings_reproduce_exact_plan_hashes_and_decisions() {
+        let mut f = Real::one();
+        let first = f.build();
+        f.findings.reverse();
+        let second = f.build();
+        assert_eq!(first.plan(), second.plan());
+        assert_eq!(first.decisions(), second.decisions());
+        assert_eq!(first.expected(), second.expected());
+        assert_eq!(first.blobs(), second.blobs());
+        for d in first.decisions() {
+            let roundtrip =
+                StoredRecord::<DecisionPayload>::from_json(&serde_json::to_vec(d).unwrap())
+                    .unwrap();
+            assert_eq!(roundtrip, *d);
+        }
+        assert_eq!(
+            StoredRecord::<PlanPayload>::from_json(&serde_json::to_vec(first.plan()).unwrap())
+                .unwrap(),
+            *first.plan()
+        );
+    }
+
+    #[test]
+    fn invalid_mode_scope_capture_budget_and_time_stop_plan_construction() {
+        let different_capture = Real::new(&[("other.rs", b"fn other() {}\n")]);
+        for mode in 0..8 {
+            let f = Real::one();
+            let mut run = f.base.run.record().payload().clone();
+            match mode {
+                0 => run.mode = RunMode::Inspect,
+                1 => run.requested_scope.include = vec!["other.rs".into()],
+                2 => run.limits.max_files = UInt::new(0),
+                3 => run.limits.max_input_bytes = UInt::new(1),
+                _ => {}
+            }
+            let run = record(1, run);
+            let mut r = f.request();
+            r.run = &run;
+            match mode {
+                4 => r.recorded_at = now(60000),
+                5 => r.recorded_at = now(0),
+                6 => r.capture = &different_capture.capture,
+                7 => {
+                    r.analysis_limits = &AnalysisLimits {
+                        max_file_bytes: 65536,
+                        max_findings: 0,
+                    }
+                }
+                _ => {}
+            }
+            assert!(build_cleanup(r, ids(), || Ok(())).is_err(), "case {mode}");
+        }
+    }
+
+    #[test]
+    fn cancellation_and_identity_failures_leave_the_original_tree_unchanged() {
+        let f = Real::one();
+        let calls = Cell::new(0usize);
+        build_cleanup(f.request(), ids(), || {
+            calls.set(calls.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+        for stop in [0, 1, 8, calls.get() - 1] {
+            let n = Cell::new(0usize);
+            assert!(
+                build_cleanup(f.request(), ids(), || {
+                    let current = n.get();
+                    n.set(current + 1);
+                    if current == stop {
+                        Err(invalid("cancelled fixture"))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .is_err()
+            );
+        }
+        for n in [2, 3, 6, 30, 100] {
+            assert!(build_cleanup(f.request(), || Ok([n; 16]), || Ok(())).is_err());
+        }
+        assert!(
+            build_cleanup(
+                f.request(),
+                || Err(invalid("identity source unavailable")),
+                || Ok(())
+            )
+            .is_err()
+        );
+        assert_eq!(f.disk.capture().manifest(), f.source.manifest());
+        assert_eq!(fs::read_dir(&f.disk.state).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn removing_an_eof_marker_can_produce_an_empty_regular_file() {
+        let f = Real::new(&[("a.rs", b"// Generated by Sample")]);
+        let p = f.build();
+        assert!(p.verified().unwrap().files()[&"a.rs".parse().unwrap()].is_empty());
+        assert!(
+            matches!(p.expected().entry(&"a.rs".parse().unwrap()), Some(Entry::File { size_bytes, .. }) if size_bytes.get() == 0)
+        );
+    }
+
+    #[test]
+    fn removal_cannot_expose_a_new_shebang_or_change_lexical_identity() {
+        let f = Real::new(&[(
+            "a.rs",
+            b"// Generated by Sample\n#!/bin/example\nfn main() {}\n",
+        )]);
+        assert!(build_cleanup(f.request(), ids(), || Ok(())).is_err());
+        assert_eq!(f.disk.capture().manifest(), f.source.manifest());
+    }
+
+    #[test]
+    fn rework_keeps_the_previous_plan_reference_and_fixed_policy() {
+        let f = Real::one();
+        let previous = f.build();
+        let mut request = f.request();
+        request.previous_plan = Some(previous.plan());
+        let mut n = 149u8;
+        let next = build_cleanup(
+            request,
+            || {
+                n += 1;
+                Ok([n; 16])
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            next.plan().record().payload().previous_plan_ref,
+            Some(previous.plan().reference())
+        );
+        assert!(next.verified().is_some());
+    }
 }
 
 #[cfg(test)]
@@ -683,7 +1678,7 @@ pub(crate) mod tests {
                     finding_ref: Some(findings[0].reference()),
                     facts: facts(
                         findings[0].record().payload().location().clone(),
-                        crate::policy::evaluate::ContentStatus::OptionalMarker,
+                        ContentStatus::OptionalMarker,
                     ),
                     explicit_request: Gate::Unknown,
                     validation_preserved: Gate::Pass,
@@ -693,7 +1688,7 @@ pub(crate) mod tests {
                     finding_ref: Some(findings[1].reference()),
                     facts: facts(
                         findings[1].record().payload().location().clone(),
-                        crate::policy::evaluate::ContentStatus::Protected,
+                        ContentStatus::Protected,
                     ),
                     explicit_request: Gate::Unknown,
                     validation_preserved: Gate::Pass,
