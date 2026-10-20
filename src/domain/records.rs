@@ -1024,6 +1024,8 @@ string_tags!(ProposalAction{Remove=>"REMOVE",Transform=>"TRANSFORM"});
 string_tags!(GrantKind{Run=>"RUN",Change=>"CHANGE",Export=>"EXPORT"});
 string_tags!(AuthorityAction{ReadSource=>"READ_SOURCE",SendModelContext=>"SEND_MODEL_CONTEXT",RunChecks=>"RUN_CHECKS",ApplyChanges=>"APPLY_CHANGES",Export=>"EXPORT"});
 string_tags!(TransformationOutcome{Applied=>"APPLIED",Rejected=>"REJECTED",Failed=>"FAILED",Uncertain=>"UNCERTAIN"});
+string_tags!(RecoveryDisposition{NoEffect=>"NO_EFFECT",OrphanStaging=>"ORPHAN_STAGING",PublishedConfirmed=>"PUBLISHED_CONFIRMED",Unknown=>"UNKNOWN"});
+string_tags!(RecoveryAction{RestartRequired=>"RESTART_REQUIRED",ReconciledExport=>"RECONCILED_EXPORT"});
 impl AuthorityAction {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -1059,6 +1061,37 @@ flow_object!(RevocationPayload {
     reason_code: ReasonCode
 });
 flow_object!(TransformationPayload{operation_id:OperationId,plan_ref:RecordRef,authorization_ref:RecordRef,input_artifact_hash:Digest,expected_output_artifact_hash:Digest,#[serde(deserialize_with="required_nullable")] actual_output_artifact_hash:Option<Digest>,outcome:TransformationOutcome,proposal_ids:Vec<ProposalId>,applier:ComponentIdentity,#[serde(deserialize_with="required_nullable")] error_code:Option<ReasonCode>});
+
+// Recovery records observations only; they never authorize replay of an effect.
+flow_object!(RecoveryPayload {
+    interrupted_operation_id: OperationId,
+    intent_event_hash: Digest,
+    #[serde(deserialize_with="required_nullable")] observed_artifact_hash: Option<Digest>,
+    #[serde(deserialize_with="required_nullable")] receipt_ref: Option<RecordRef>,
+    disposition: RecoveryDisposition,
+    action: RecoveryAction,
+    reason_code: ReasonCode
+});
+impl RecoveryPayload {
+    pub fn validate(&self) -> Result<(), IdentityError> {
+        match (self.disposition, self.action) {
+            (RecoveryDisposition::PublishedConfirmed, RecoveryAction::ReconciledExport)
+                if self.observed_artifact_hash.is_some() && self.receipt_ref.is_some() =>
+            {
+                Ok(())
+            }
+            (
+                RecoveryDisposition::NoEffect
+                | RecoveryDisposition::OrphanStaging
+                | RecoveryDisposition::Unknown,
+                RecoveryAction::RestartRequired,
+            ) if self.receipt_ref.is_none() => Ok(()),
+            _ => Err(flow_invalid(
+                "recovery disposition, action and receipt disagree",
+            )),
+        }
+    }
+}
 
 fn flow_invalid(message: &'static str) -> IdentityError {
     IdentityError::InvalidDocument(message)
@@ -1462,6 +1495,7 @@ flow_payload!(
     s,
     std::iter::once(&s.plan_ref).chain(std::iter::once(&s.authorization_ref))
 );
+flow_payload!(RecoveryPayload, Recovery, s, s.receipt_ref.iter());
 
 /// A closed envelope whose tag is fixed by its payload type. CAPTURE remains the
 /// default; other implemented payloads select their own exact tags.

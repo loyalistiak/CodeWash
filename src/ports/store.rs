@@ -4,7 +4,10 @@
 //! intent and prerequisite records/manifests durable before returning, and commit
 //! APPLIED + MUTATION_COMPLETED + candidate projection atomically. Method names
 //! are obligations, not proof of SQLite/filesystem qualification.
-#![expect(dead_code, reason = "Durable store adapters are pending.")]
+#![cfg_attr(
+    not(test),
+    expect(dead_code, reason = "Foreground store composition is pending.")
+)]
 use crate::{
     domain::{
         identity::{Digest, IdentityError, OperationId, RecordRef, RunId, UInt},
@@ -14,6 +17,8 @@ use crate::{
     workspace::staging::Candidate,
 };
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MutationIntent {
     pub operation_id: OperationId,
     pub run_id: RunId,
@@ -28,6 +33,8 @@ pub struct MutationIntent {
     pub changed_files: UInt,
     pub replacement_bytes: UInt,
 }
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WriterCheckpoint {
     pub run_id: RunId,
     pub stage: Stage,

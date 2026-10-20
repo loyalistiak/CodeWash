@@ -23,6 +23,7 @@ name = "codewash-model-bridge"
 path = "src/bin/codewash-model-bridge.rs"
 
 [dependencies]
+rusqlite = { version = "=0.40.2", default-features = false, features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 serde_json_canonicalizer = "0.4.1"
