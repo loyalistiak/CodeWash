@@ -90,7 +90,8 @@ assets() {
   sudo install -m 0700 "$CW_HOST_TEST_EXECUTABLE" "$CW_RUNNER_ROOT/backend-tests"
   sudo cp /usr/share/containers/seccomp.json "$CW_RUNNER_ROOT/config/seccomp.json"
   sudo install -m 0400 /dev/null "$CW_RUNNER_ROOT/config/resolv.conf"
-  sudo chown -R cwrunner:cwrunner "$CW_RUNNER_ROOT"
+  sudo chown -R cwrunner:cwrunner "$context" "$CW_RUNNER_ROOT/backend-tests" \
+    "$CW_RUNNER_ROOT/dependencies" "$CW_RUNNER_ROOT/config" "$CW_RUNNER_ROOT/evidence"
   as_runner /usr/bin/podman --remote=false pull docker.io/library/ubuntu:24.04
   base=$(as_runner /usr/bin/podman --remote=false image inspect docker.io/library/ubuntu:24.04 --format '{{index .RepoDigests 0}}')
   test -n "$base"
@@ -137,12 +138,27 @@ pathlib.Path('runner-evidence/setup.json').write_text(json.dumps({'scope':'expli
  'base_image':os.environ['CW_BASE'],'bundle':bundle,
  'advisory_origin':'https://github.com/RustSec/advisory-db','advisory_commit':os.environ['CW_ADVISORY_REV']},sort_keys=True,separators=(',',':'))+'\n')
 PY
-  sudo chown -R cwrunner:cwrunner "$CW_RUNNER_ROOT"
+  # Preserve image-layer ownership and setuid fixture metadata in runtime-home.
+  sudo chown -R cwrunner:cwrunner "$CW_RUNNER_ROOT/dependencies" "$CW_RUNNER_ROOT/config"
+  sudo chown cwrunner:cwrunner "$CW_RUNNER_ROOT/bundle.json"
   for snapshot in dependencies config; do
     sudo find "$CW_RUNNER_ROOT/$snapshot" -type d -exec chmod 0500 {} +
     sudo find "$CW_RUNNER_ROOT/$snapshot" -type f -exec chmod 0400 {} +
   done
   sudo chmod 0400 "$CW_RUNNER_ROOT/bundle.json"
+  local fixture
+  fixture=$(as_runner /usr/bin/podman --remote=false run --rm --pull=never --network=none --read-only \
+    --userns=keep-id:uid=1000,gid=1000 --user=1000:1000 --cap-drop=ALL \
+    --security-opt=no-new-privileges --entrypoint=/usr/bin/stat "$image" \
+    --format='%a %u' /opt/cw/bin/codewash-probe)
+  test "$fixture" = '4755 0'
+  CW_FIXTURE="$fixture" CW_IMAGE="$image" python3 - <<'PYMETA'
+import json,os,pathlib
+mode,uid=os.environ['CW_FIXTURE'].split()
+pathlib.Path('runner-evidence/fixture-metadata.json').write_text(json.dumps({
+ 'scope':'fixture-setup','image_digest':os.environ['CW_IMAGE'],'mode':mode,'owner_uid':int(uid),
+ 'workflow_qualified':False},sort_keys=True,separators=(',',':'))+'\n')
+PYMETA
 }
 
 qualify() {
