@@ -52,6 +52,12 @@ A WASH request and its effective policy are durable in PREPARING before the RUN 
 
 Local control distinguishes `CW_OPERATION_PENDING` admission from `CW_OPERATION_COMMITTED` results. Retries retain the same operation ID and exact request binding; completed results are saved privately before reply and can be read after owner shutdown. An unconfirmed effect is reported as `CW_EFFECT_UNCERTAIN`, never automatically replayed. These local control receipts are separate from portable provenance and are not authority grants.
 
+Use `--predecessor TERMINAL_RUN_ID` on a new `inspect` or `wash` to link a verified retained terminal attempt. This creates fresh run identity and authority; recovery never resumes the old attempt. Invalid export destinations leave a live reviewed candidate available for a new destination. Bounded rework creates a fresh application CHANGE grant under the existing RUN delegation; per-plan mode still waits for explicit review.
+
+`doctor --profile PROFILE` rejects unknown/unprovisioned selectors and reports read-only capacity prerequisites with exit 0 when those checks pass, or 3 when they do not. Effective memory and CPU checks include visible ancestor cgroup limits; these checks never replace measured runtime/model qualification.
+
+Current review controls act on whole plans and candidates. Per-suggestion preservation and finding-clarification controls are not available in this development version; unresolved required holds need corrected input or policy in a new run. Registry policy variants are self-contained configurations; the internal inheritance compiler is not a cross-run policy-template registry.
+
 Telemetry is reported for review; automatic telemetry removal is outside this version. Detection covers registered explicit markers and metadata, not every possible statistical watermark. No model is guaranteed to be watermark-free. Passing checks establish their stated coverage, not general behavioral equivalence.
 
 `schemas/0.1.0/` contains generated closed JSON Schemas; semantic checks such as hashes, authority and graph closure also run in Rust. `packaging/release.sh NEW_DIRECTORY` assembles a checksum-verified development distribution after building the release binaries. It never publishes a GitHub Release or labels the package qualified. Both real-model fixture matrices, three cold-start workflow repetitions for each of the deterministic and two model configurations (nine runs total), and independent interactive review/export evidence remain release gates.

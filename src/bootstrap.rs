@@ -54,7 +54,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const HELP: &str = "CodeWash 0.1.0-dev\n\n  profiles list | profiles show PROFILE\n  setup --profile PROFILE --from BUNDLE\n  doctor --profile PROFILE | qualify --profile PROFILE\n  policy show POLICY\n  policy derive --from POLICY --model PROFILE_OR_NONE --name NAME\n  inspect SOURCE --policy POLICY [--include PATTERN] [--exclude PATTERN] [--json]\n  wash SOURCE --policy POLICY [--refactor TEXT] [--approval each|bounded] [--headless|--json]\n  runs list | runs show RUN_ID [--json]\n  review RUN_ID | export RUN_ID --to NEW_DIRECTORY\n  cancel RUN_ID | revoke RUN_ID --grant GRANT_ID | recover RUN_ID\n  retention RUN_ID --orphan SHA256_DIGEST\n  verify BUNDLE [--json]\n\nModel files: --target FILE (repeatable), --context FILE (read-only, repeatable)\nGlobal: --state-dir DIRECTORY, --no-color, --plain\nSetup and qualification precede a wash. Source is never modified. Export requires an interactive local owner decision.";
+pub const HELP: &str = "CodeWash 0.1.0-dev\n\n  profiles list | profiles show PROFILE\n  setup --profile PROFILE --from BUNDLE\n  doctor --profile PROFILE | qualify --profile PROFILE\n  policy show POLICY\n  policy derive --from POLICY --model PROFILE_OR_NONE --name NAME\n  inspect SOURCE --policy POLICY [--include PATTERN] [--exclude PATTERN] [--json]\n  wash SOURCE --policy POLICY [--refactor TEXT] [--approval each|bounded] [--headless|--json]\n  runs list | runs show RUN_ID [--json]\n  review RUN_ID | export RUN_ID --to NEW_DIRECTORY\n  cancel RUN_ID | revoke RUN_ID --grant GRANT_ID | recover RUN_ID\n  retention RUN_ID --orphan SHA256_DIGEST\n  verify BUNDLE [--json]\n\nRetry trace: --predecessor TERMINAL_RUN_ID on inspect/wash\nModel files: --target FILE (repeatable), --context FILE (read-only, repeatable)\nGlobal: --state-dir DIRECTORY, --no-color, --plain\nSetup and qualification precede a wash. Source is never modified. Export requires an interactive local owner decision.";
 fn ioerr<T>(r: std::io::Result<T>) -> Result<T, IdentityError> {
     r.map_err(|_| invalid("local application filesystem operation failed"))
 }
@@ -445,7 +445,7 @@ fn request(
         None,
         RunPayload {
             mode,
-            predecessor_run_id: None,
+            predecessor_run_id: args.predecessor,
             source_label: label,
             requested_scope: PathSelector {
                 include: args.include.clone(),
@@ -908,9 +908,30 @@ fn wait_gate(
         let pending = server.borrow().poll();
         if let Ok(Some(p)) = pending {
             let req = p.request.clone();
-            if let Some(previous) = server.borrow().previous(&req)? {
-                p.reply(&previous)?;
-                continue;
+            let previous = { server.borrow().previous(&req) };
+            match previous {
+                Ok(Some(previous)) => {
+                    let _ = p.reply(&previous);
+                    continue;
+                }
+                Err(_) => {
+                    let mut m = message(
+                        v,
+                        None,
+                        None,
+                        "Operation ID conflicts with recorded input or the decision budget is exhausted. Refresh the view; cancellation remains available.",
+                    );
+                    m.kind = MessageKind::Error;
+                    m.code = Some("CW_CONTROL_REJECTED".into());
+                    let _ = p.reply(&Response {
+                        schema_version: WireVersion::V0_1_0,
+                        accepted: false,
+                        view: v.clone(),
+                        message: m,
+                    });
+                    continue;
+                }
+                Ok(None) => {}
             }
             let allowed = matches!(
                 (&req.command, gate),
@@ -939,21 +960,21 @@ fn wait_gate(
                 );
                 m.kind = MessageKind::Error;
                 m.code = Some("CW_STALE_VIEW".into());
-                p.reply(&Response {
+                let _ = p.reply(&Response {
                     schema_version: WireVersion::V0_1_0,
                     accepted: false,
                     view: v.clone(),
                     message: m,
-                })?;
+                });
                 continue;
             }
             if matches!(req.command, ControlAction::Show {}) {
-                p.reply(&Response {
+                let _ = p.reply(&Response {
                     schema_version: WireVersion::V0_1_0,
                     accepted: true,
                     view: v.clone(),
                     message: message(v, None, Some(gate), v.summary.clone()),
-                })?;
+                });
                 continue;
             }
             let mut response = Response {
@@ -970,7 +991,9 @@ fn wait_gate(
             response.message.code = Some("CW_OPERATION_PENDING".into());
             response.message.next_action = Some(format!("codewash runs show {}", v.run_id));
             server.borrow_mut().admit(&req, &response)?;
-            p.reply(&response)?;
+            // Admission is durable. A secondary viewer disconnect cannot cancel
+            // the owner or make the exact authorized decision disappear.
+            let _ = p.reply(&response);
             return Ok(req.command);
         }
         if Instant::now() >= next_notice {
@@ -1462,8 +1485,11 @@ fn run_wash_owner(
                         })?)
                     };
                     let current = view(&wash.journal().history()?)?;
-                    let command =
-                        wait_gate(args, &server, &current, GateKind::Change, deadline, flag)?;
+                    let command = if bounded {
+                        ControlAction::ApproveChange {}
+                    } else {
+                        wait_gate(args, &server, &current, GateKind::Change, deadline, flag)?
+                    };
                     if command != (ControlAction::ApproveChange {}) {
                         revoke_at_gate(&mut wash, ctx, &command)?;
                         stop(&mut wash, deadline, flag)?;
@@ -1477,7 +1503,11 @@ fn run_wash_owner(
                     let change = grant(
                         ctx,
                         GrantKind::Change,
-                        ctx.actor.clone(),
+                        if bounded {
+                            app_actor(&ctx.actor)
+                        } else {
+                            ctx.actor.clone()
+                        },
                         GrantBindings {
                             artifact_hash: Some(
                                 wash.plan().plan().record().payload().input_artifact_hash,
@@ -1534,7 +1564,29 @@ fn run_wash_owner(
             }
             ControlAction::Export { destination } => {
                 let review = v.review_ref.ok_or(invalid("candidate approval required"))?;
-                let token = wash.destination_token(Path::new(&destination))?;
+                let token = match wash.destination_token(Path::new(&destination)) {
+                    Ok(token) => token,
+                    Err(_) => {
+                        let mut m = message(
+                            &v,
+                            None,
+                            None,
+                            "Destination is unavailable, already exists or conflicts with source/private state. Choose a new directory; the reviewed candidate remains available.",
+                        );
+                        m.kind = MessageKind::Error;
+                        m.code = Some("CW_DESTINATION_INVALID".into());
+                        m.next_action =
+                            Some(format!("codewash export {} --to NEW_DIRECTORY", v.run_id));
+                        server.borrow_mut().complete(&Response {
+                            schema_version: WireVersion::V0_1_0,
+                            accepted: false,
+                            view: v.clone(),
+                            message: m.clone(),
+                        })?;
+                        emit(args, &m)?;
+                        continue;
+                    }
+                };
                 let dispositions = wash
                     .journal()
                     .record::<ReviewPayload>(review)?
@@ -1556,7 +1608,7 @@ fn run_wash_owner(
                     dispositions,
                     vec![AuthorityAction::Export],
                 )?;
-                wash.export(
+                let exported = wash.export(
                     coordinator::ExportRequest {
                         expected: v.checkpoint.ok_or(invalid("checkpoint missing"))?,
                         session: &ctx.actor,
@@ -1566,7 +1618,30 @@ fn run_wash_owner(
                     },
                     &mut clock,
                     || busy(&server, &v, &root, flag),
-                )?;
+                );
+                if let Err(error) = exported {
+                    if Some(wash.journal().view()?.journal) != v.checkpoint {
+                        return Err(error);
+                    }
+                    let mut m = message(
+                        &v,
+                        None,
+                        None,
+                        "Export preconditions changed before any publication intent was committed. Refresh the destination and retry while authority remains valid.",
+                    );
+                    m.kind = MessageKind::Error;
+                    m.code = Some("CW_EXPORT_PRECONDITION".into());
+                    m.next_action =
+                        Some(format!("codewash export {} --to NEW_DIRECTORY", v.run_id));
+                    server.borrow_mut().complete(&Response {
+                        schema_version: WireVersion::V0_1_0,
+                        accepted: false,
+                        view: v.clone(),
+                        message: m.clone(),
+                    })?;
+                    emit(args, &m)?;
+                    continue;
+                }
                 complete_control(
                     &server,
                     &wash.journal().history()?,
@@ -1895,6 +1970,54 @@ fn model_dispatch<'a>(
         },
         intents,
     ))
+}
+fn validate_predecessor(state: &Path, run: RunId) -> Result<(), IdentityError> {
+    let h = SqliteJournal::snapshot(&state.join("runs").join(run.to_string()))?;
+    if h.run_id != run || h.replay()?.writer.stage != Stage::Terminal {
+        return Err(invalid(
+            "predecessor must be a verified retained terminal run; active runs cannot be resumed",
+        ));
+    }
+    Ok(())
+}
+fn doctor_report(setup: &Setup, selected: &str, failures: Vec<String>) -> (CliMessage, u8) {
+    let model = setup
+        .models
+        .iter()
+        .find(|(_, b)| b.profile.profile_id == selected);
+    if selected != setup.runner.profile_id && model.is_none() {
+        return (
+            error_message(
+                "CW_PROFILE_UNQUALIFIED",
+                "Selected profile is not provisioned. Run profiles list, then explicit setup for that profile.",
+            ),
+            3,
+        );
+    }
+    let ready = failures.is_empty();
+    let mut m = CliMessage::utility(
+        if ready {
+            MessageKind::Result
+        } else {
+            MessageKind::Error
+        },
+        if ready {
+            None
+        } else {
+            Some("CW_PROFILE_UNQUALIFIED")
+        },
+        format!(
+            "Provisioned profile {selected}. {}",
+            if ready {
+                "Host capacity preflight passed."
+            } else {
+                "Host capacity preflight did not pass."
+            }
+        ),
+    );
+    m.limitations = failures;
+    m.limitations.push("Read-only capacity checks do not qualify a runtime or model; run qualify for measured interface tests. Full workflow/release qualification remains separate.".into());
+    (m, if ready { 0 } else { 3 })
 }
 fn utility(args: &Args, text: impl Into<String>) -> Result<u8, IdentityError> {
     emit(args, &CliMessage::utility(MessageKind::Result, None, text))?;
@@ -2307,35 +2430,25 @@ pub fn execute(args: &Args) -> Result<u8, IdentityError> {
             {
                 return qualify_model(args, &state, &setup, &b.profile);
             }
-            let failures = crate::profiles::qualify::release_prerequisites();
-            let mut m = CliMessage::utility(
-                MessageKind::Result,
-                None,
-                format!(
-                    "Provisioned runner {}. {}",
-                    setup.runner.profile_id,
-                    if failures.is_empty() {
-                        "Host design capacity is available."
-                    } else {
-                        "Host design capacity is insufficient for full release qualification."
-                    }
-                ),
-            );
-            m.limitations = failures;
-            if matches!(args.command, Command::Qualify(_)) {
-                m.kind = MessageKind::Error;
-                m.code = Some("CW_PROFILE_UNQUALIFIED".into());
-                m.message="Full release fixture evidence is required; this command does not promote an unmeasured profile.".into();
-                m.limitations.push(
-                    "The full two-model matrix and independent operator evidence are not present."
-                        .into(),
-                );
-            } else {
-                m.limitations.push("Run-specific project preflight still measures all required controls; complete model/release qualification is separate.".into());
+            if !matches!(args.command, Command::Doctor(_)) {
+                emit(
+                    args,
+                    &error_message(
+                        "CW_PROFILE_UNQUALIFIED",
+                        "Selected profile is not provisioned; run profiles list and explicit setup.",
+                    ),
+                )?;
+                return Ok(3);
             }
+            let (m, code) = doctor_report(
+                &setup,
+                profile,
+                crate::profiles::qualify::release_prerequisites(),
+            );
             emit(args, &m)?;
-            Ok(3)
+            Ok(code)
         }
+
         Command::PolicyShow(name) => {
             let setup = load(&state)?;
             let c = policy(&state, &setup, name)?;
@@ -2419,6 +2532,9 @@ pub fn execute(args: &Args) -> Result<u8, IdentityError> {
                 .and_then(|s| s.to_str())
                 .unwrap_or("selected-source")
                 .to_owned();
+            if let Some(predecessor) = args.predecessor {
+                validate_predecessor(&state, predecessor)?;
+            }
             let ctx = request(&setup, cfg, mode, args, label, approval)?;
             let flag = Arc::new(AtomicBool::new(false));
             let _signals = Signals::install(flag.clone())?;
@@ -2678,6 +2794,7 @@ pub(crate) fn ci_qualify_runner() {
         targets: vec![],
         contexts: vec![],
         state: Some(disk.state.clone()),
+        predecessor: None,
     };
     assert_eq!(qualify_runner(&args, &disk.state, &mut setup).unwrap(), 0);
     let reports = fs::read_dir(&disk.state)
@@ -3218,6 +3335,193 @@ fn read_installation_root(state: &Path) -> Result<PathBuf, IdentityError> {
 #[cfg(test)]
 mod fixture_tests {
     use super::*;
+    fn audit_setup(f: crate::validation::plan::tests::Fixture) -> Setup {
+        let mut policy = f.policy.record().payload().configuration().clone();
+        policy.inherited_policy_refs.clear();
+        Setup {
+            runner: f
+                .policy
+                .record()
+                .payload()
+                .configuration()
+                .execution
+                .profile
+                .clone(),
+            policy,
+            registry: f.registry,
+            profiles: f.profiles,
+            pack: f.pack,
+            locations: f.locations,
+            models: vec![],
+        }
+    }
+    #[test]
+    fn doctor_reports_the_selected_profile_and_uses_readiness_exit_semantics() {
+        let setup = audit_setup(crate::validation::plan::tests::Fixture::new());
+        let (message, code) = doctor_report(&setup, &setup.runner.profile_id, vec![]);
+        assert_eq!(code, 0);
+        assert_eq!(message.kind, MessageKind::Result);
+        message.validate().unwrap();
+        let (message, code) = doctor_report(
+            &setup,
+            &setup.runner.profile_id,
+            vec!["insufficient effective memory".into()],
+        );
+        assert_eq!(code, 3);
+        assert_eq!(message.kind, MessageKind::Error);
+        assert!(message.limitations.iter().any(|v| v.contains("memory")));
+        assert_eq!(doctor_report(&setup, "missing-profile", vec![]).1, 3);
+    }
+    #[test]
+    fn retry_links_a_verified_terminal_predecessor_without_resuming_it() {
+        let f = crate::validation::plan::tests::Fixture::new();
+        let state = f.disk.state.clone();
+        let previous = f.run.record().run_id();
+        let root = state.join("runs").join(previous.to_string());
+        mkdir(&root).unwrap();
+        let mut source = f.source_request();
+        source.evidence_root = &root;
+        let mut store = coordinator::prepare_source(&source).unwrap();
+        assert!(validate_predecessor(&state, previous).is_err());
+        store
+            .stop_source(
+                Outcome::Cancelled,
+                BuiltinReason::Cancelled.into(),
+                crate::wash::plan::tests::now(1),
+            )
+            .unwrap();
+        let original = store.view().unwrap();
+        validate_predecessor(&state, previous).unwrap();
+        let setup = audit_setup(crate::validation::plan::tests::Fixture::new());
+        let args = crate::cli::args::parse(
+            [
+                "wash",
+                "project",
+                "--policy",
+                "approved-cleanup",
+                "--predecessor",
+                &previous.to_string(),
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap();
+        let next = request(
+            &setup,
+            setup.policy.clone(),
+            RunMode::Wash,
+            &args,
+            "retry-source".into(),
+            None,
+        )
+        .unwrap();
+        assert_ne!(next.run.record().run_id(), previous);
+        assert_eq!(
+            next.run.record().payload().predecessor_run_id,
+            Some(previous)
+        );
+        assert_eq!(store.view().unwrap(), original);
+    }
+    #[test]
+    #[ignore = "Requires local Unix socket syscalls; exercised separately in CI"]
+    fn ci_local_control_rejected_duplicate_does_not_stop_the_owner() {
+        use crate::app::control::Request;
+        let f = crate::validation::plan::tests::Fixture::new();
+        let mut preparing = coordinator::prepare_source(&f.source_request()).unwrap();
+        let server = RefCell::new(Server::bind(&f.disk.state).unwrap());
+        let v = view(&preparing.history().unwrap()).unwrap();
+        let token = fs::read_to_string(f.disk.state.join("session.token")).unwrap();
+        let original = Request {
+            schema_version: WireVersion::V0_1_0,
+            run_id: v.run_id,
+            operation_id: OperationId::from_random_bytes([33; 16]),
+            token: token.clone(),
+            expected: Some(v.clone()),
+            command: ControlAction::Cancel {},
+        };
+        let rejected = Response {
+            schema_version: WireVersion::V0_1_0,
+            accepted: false,
+            view: v.clone(),
+            message: message(&v, None, None, "Previously rejected request"),
+        };
+        server.borrow_mut().remember(&original, &rejected).unwrap();
+        let root = f.disk.state.clone();
+        let expected = v.clone();
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(move || {
+                let exchange = |request: &Request| {
+                    let mut stream =
+                        std::os::unix::net::UnixStream::connect(root.join("control.sock")).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    crate::bridge::frame::write(request, &mut stream).unwrap();
+                    stream.shutdown(std::net::Shutdown::Write).unwrap();
+                    crate::bridge::frame::read::<Response>(&mut stream).unwrap()
+                };
+                let mut conflict = original;
+                conflict.command = ControlAction::ApproveChange {};
+                assert_eq!(
+                    exchange(&conflict).message.code.as_deref(),
+                    Some("CW_CONTROL_REJECTED")
+                );
+                let show = Request {
+                    schema_version: WireVersion::V0_1_0,
+                    run_id: expected.run_id,
+                    operation_id: OperationId::from_random_bytes([34; 16]),
+                    token: token.clone(),
+                    expected: None,
+                    command: ControlAction::Show {},
+                };
+                assert_eq!(exchange(&show).view, expected);
+                let cancel = Request {
+                    operation_id: OperationId::from_random_bytes([35; 16]),
+                    command: ControlAction::Cancel {},
+                    ..show
+                };
+                assert_eq!(
+                    exchange(&cancel).message.code.as_deref(),
+                    Some("CW_OPERATION_PENDING")
+                );
+            });
+            let args = crate::cli::args::parse(
+                ["wash", "project", "--policy", "p", "--json"]
+                    .into_iter()
+                    .map(str::to_owned),
+            )
+            .unwrap();
+            assert_eq!(
+                wait_gate(
+                    &args,
+                    &server,
+                    &v,
+                    GateKind::Run,
+                    Timestamp::from_unix_millis(
+                        i64::try_from(wall().unwrap().unix_millis() + 60_000).unwrap()
+                    )
+                    .unwrap(),
+                    &AtomicBool::new(false)
+                )
+                .unwrap(),
+                ControlAction::Cancel {}
+            );
+            preparing
+                .stop_source(
+                    Outcome::Cancelled,
+                    BuiltinReason::Cancelled.into(),
+                    wall().unwrap(),
+                )
+                .unwrap();
+            complete_control(
+                &server,
+                &preparing.history().unwrap(),
+                "Cancellation recorded",
+            )
+            .unwrap();
+            handle.join().unwrap();
+        });
+    }
     #[test]
     fn stopped_revocation_is_recorded_without_reopening_processing_or_changing_outcome() {
         let f = crate::validation::plan::tests::Fixture::new();

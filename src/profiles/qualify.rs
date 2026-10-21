@@ -550,25 +550,202 @@ pub fn release_prerequisites() -> Vec<String> {
                 .into(),
         );
     }
-    let memory = std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|s| {
-            s.lines().find_map(|l| {
-                l.strip_prefix("MemTotal:")
+    let observed = (|| {
+        let meminfo =
+            std::fs::read_to_string("/proc/meminfo").map_err(|_| "memory inventory unavailable")?;
+        let physical = meminfo
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("MemTotal:")
                     .and_then(|v| v.split_whitespace().next())
                     .and_then(|v| v.parse::<u64>().ok())
             })
-        })
-        .unwrap_or(0)
-        .saturating_mul(1024);
-    if memory < 16 * 1024 * 1024 * 1024 {
-        missing.push("16 GiB RAM is required by the full-release qualification target.".into());
-    }
-    if !std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").is_file() {
-        missing.push("Delegated cgroup v2 CPU, memory and PID controls are required.".into());
+            .and_then(|n| n.checked_mul(1024))
+            .filter(|n| *n > 0)
+            .ok_or("invalid memory inventory")?;
+        let membership = std::fs::read_to_string("/proc/self/cgroup")
+            .map_err(|_| "cgroup membership unavailable")?;
+        let mounts = std::fs::read_to_string("/proc/self/mountinfo")
+            .map_err(|_| "cgroup mount inventory unavailable")?;
+        let (mount, current) = cgroup_location(&membership, &mounts)?;
+        let mut limits = vec![];
+        let mut at = current.as_path();
+        loop {
+            let read_limit = |name, unlimited: &str| match std::fs::read_to_string(at.join(name)) {
+                Ok(value) => Ok(value),
+                Err(error) if at == mount && error.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(unlimited.to_owned())
+                }
+                Err(_) => Err("cgroup control unavailable"),
+            };
+            limits.push((
+                read_limit("memory.max", "max")?,
+                read_limit("cpu.max", "max 100000")?,
+            ));
+            if at == mount {
+                break;
+            }
+            at = at.parent().ok_or("cgroup ancestry is invalid")?;
+        }
+        let controls = std::fs::read_to_string(mount.join("cgroup.controllers"))
+            .map_err(|_| "cgroup controllers unavailable")?;
+        if ["cpu", "memory", "pids"]
+            .iter()
+            .any(|required| !controls.split_whitespace().any(|c| c == *required))
+        {
+            return Err("required cgroup controllers unavailable");
+        }
+        effective_capacity(physical, cpus as u64, &limits)
+    })();
+    match observed {
+        Ok((memory, effective_cpus)) => {
+            if memory < 16 * 1024 * 1024 * 1024 {
+                missing.push("16 GiB effective RAM is required by the full-release qualification target; ancestor cgroup limits are included.".into());
+            }
+            if cpus >= 4 && effective_cpus < 4 {
+                missing.push("Four effective CPU cores are required; ancestor cgroup quotas reduce available capacity.".into());
+            }
+        }
+        Err(reason) => missing.push(format!(
+            "Effective cgroup v2 capacity cannot be verified: {reason}."
+        )),
     }
     missing
 }
+fn cgroup_location(
+    membership: &str,
+    mounts: &str,
+) -> Result<(std::path::PathBuf, std::path::PathBuf), &'static str> {
+    use std::path::{Component, Path};
+    let group = membership
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .ok_or("unified cgroup membership missing")?;
+    let valid = |s: &str| {
+        s.starts_with('/')
+            && !s.contains('\\')
+            && Path::new(s)
+                .components()
+                .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+    };
+    if !valid(group) {
+        return Err("unsupported cgroup membership path");
+    }
+    let mut matches = vec![];
+    for line in mounts.lines() {
+        let Some((before, _)) = line.split_once(" - cgroup2 ") else {
+            continue;
+        };
+        let fields = before.split_whitespace().collect::<Vec<_>>();
+        if fields.len() < 6 || !valid(fields[3]) || !valid(fields[4]) {
+            continue;
+        }
+        if let Ok(relative) = Path::new(group).strip_prefix(fields[3]) {
+            let mount = Path::new(fields[4]).to_path_buf();
+            matches.push((mount.clone(), mount.join(relative)));
+        }
+    }
+    if matches.len() != 1 {
+        return Err("unified cgroup mount is missing or ambiguous");
+    }
+    Ok(matches.remove(0))
+}
+fn effective_capacity(
+    physical: u64,
+    cpus: u64,
+    limits: &[(String, String)],
+) -> Result<(u64, u64), &'static str> {
+    if physical == 0 || cpus == 0 || limits.is_empty() {
+        return Err("capacity inventory missing");
+    }
+    let mut memory = physical;
+    let mut cpu = cpus;
+    for (mem, quota) in limits {
+        let mem = mem.trim();
+        if mem != "max" {
+            memory = memory.min(
+                mem.parse::<u64>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or("invalid memory limit")?,
+            );
+        }
+        let fields = quota.split_whitespace().collect::<Vec<_>>();
+        if fields.len() != 2 {
+            return Err("invalid CPU quota");
+        }
+        let period = fields[1]
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or("invalid CPU period")?;
+        if fields[0] != "max" {
+            let quota = fields[0]
+                .parse::<u64>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or("invalid CPU quota")?;
+            cpu = cpu.min(quota / period);
+        }
+    }
+    Ok((memory, cpu))
+}
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+    #[test]
+    fn effective_capacity_includes_all_ancestor_limits_and_fractional_cpu() {
+        let gib = 1024 * 1024 * 1024;
+        assert_eq!(
+            effective_capacity(
+                64 * gib,
+                16,
+                &[
+                    ("max".into(), "max 100000".into()),
+                    ((8 * gib).to_string(), "250000 100000".into())
+                ]
+            )
+            .unwrap(),
+            (8 * gib, 2)
+        );
+        assert_eq!(
+            effective_capacity(16 * gib, 4, &[("max".into(), "max 100000".into())]).unwrap(),
+            (16 * gib, 4)
+        );
+        assert_eq!(
+            effective_capacity(16 * gib, 4, &[("max".into(), "50000 100000".into())]).unwrap(),
+            (16 * gib, 0)
+        );
+    }
+    #[test]
+    fn malformed_capacity_cannot_pass_as_unlimited() {
+        for (memory, cpu) in [
+            ("", "max 100000"),
+            ("-1", "max 100000"),
+            ("0", "max 100000"),
+            ("max", "max 0"),
+            ("max", "max"),
+            ("max", "100 100 extra"),
+            ("max", "0 100"),
+        ] {
+            assert!(effective_capacity(32 << 30, 8, &[(memory.into(), cpu.into())]).is_err());
+        }
+        assert!(effective_capacity(32 << 30, 8, &[]).is_err());
+    }
+    #[test]
+    fn cgroup_mount_mapping_rejects_ambiguous_escaping_and_missing_membership() {
+        let mount = "1 0 0:1 /delegated /sys/fs/cgroup rw - cgroup2 cgroup rw";
+        assert_eq!(
+            cgroup_location("0::/delegated/task", mount).unwrap().1,
+            std::path::Path::new("/sys/fs/cgroup/task")
+        );
+        assert!(cgroup_location("0::/other", mount).is_err());
+        assert!(cgroup_location("0::/delegated/../outside", mount).is_err());
+        assert!(cgroup_location("1:cpu:/delegated", mount).is_err());
+        assert!(cgroup_location("0::/delegated", &format!("{mount}\n{mount}")).is_err());
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelQualification {

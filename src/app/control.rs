@@ -199,13 +199,24 @@ impl Server {
             }
             return Ok(Some(response.clone()));
         }
-        if self.cache.len() >= 128 && !matches!(r.command, Action::Show {}) {
+        if self.cache.len() >= 128
+            && !matches!(
+                r.command,
+                Action::Show {} | Action::Cancel {} | Action::Revoke { .. }
+            )
+        {
             return Err(invalid("control operation budget exhausted"));
         }
         Ok(None)
     }
     pub fn remember(&mut self, r: &Request, response: &Response) -> Result<(), IdentityError> {
-        if self.cache.len() >= 128 && !self.cache.contains_key(&r.operation_id) {
+        if self.cache.len() >= 128
+            && !self.cache.contains_key(&r.operation_id)
+            && !matches!(
+                r.command,
+                Action::Show {} | Action::Cancel {} | Action::Revoke { .. }
+            )
+        {
             return Err(invalid("control operation budget exhausted"));
         }
         if r.run_id != response.view.run_id {
@@ -660,6 +671,33 @@ mod tests {
             )
             .is_err()
         );
+    }
+    #[test]
+    #[ignore = "Requires local Unix socket syscalls; exercised separately in CI"]
+    fn ci_local_control_decision_budget_cannot_disable_cancellation() {
+        let d = crate::workspace::capture::tests::Temp::new();
+        let mut server = Server::bind(&d.state).unwrap();
+        let request = operation_request();
+        for n in 0..128u8 {
+            server.cache.insert(
+                OperationId::from_random_bytes([n; 16]),
+                (
+                    Digest::of_bytes(b"other-request"),
+                    operation_response("CW_OPERATION_COMMITTED"),
+                ),
+            );
+        }
+        let mut next = request.clone();
+        next.operation_id = OperationId::from_random_bytes([200; 16]);
+        assert!(server.previous(&next).is_err());
+        next.command = Action::Cancel {};
+        assert!(server.previous(&next).unwrap().is_none());
+        server
+            .remember(&next, &operation_response("CW_OPERATION_COMMITTED"))
+            .unwrap();
+        assert!(server.previous(&next).unwrap().unwrap().accepted);
+        next.command = Action::ApproveChange {};
+        assert!(server.previous(&next).is_err());
     }
     #[test]
     #[ignore = "Requires local Unix socket syscalls; exercised separately in CI"]

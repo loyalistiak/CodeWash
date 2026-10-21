@@ -2631,6 +2631,54 @@ mod validation_tests {
         }
     }
     #[test]
+    fn invalid_destination_preserves_current_review_for_a_fresh_export_attempt() {
+        let (f, mut wash, mut clock) = reviewed();
+        let original = std::fs::read(f.disk.source.join("src/lib.rs")).unwrap();
+        let review = wash
+            .review(
+                wash.journal().view().unwrap().journal,
+                &actor(),
+                crate::domain::records::ReviewDecision::ApproveExport,
+                vec![],
+                &mut clock,
+                || false,
+            )
+            .unwrap();
+        let checkpoint = wash.journal().view().unwrap();
+        let existing = f.disk.root.join("existing");
+        std::fs::create_dir(&existing).unwrap();
+        for path in [
+            existing,
+            f.disk.source.join("output"),
+            f.disk.state.join("output"),
+        ] {
+            assert!(wash.destination_token(&path).is_err());
+            assert_eq!(wash.journal().view().unwrap(), checkpoint);
+        }
+        let path = f.disk.root.join("fresh-export");
+        let grant = export_grant(&f, &review, wash.destination_token(&path).unwrap());
+        wash.export(
+            ExportRequest {
+                expected: checkpoint.journal,
+                session: &actor(),
+                grant: &grant,
+                destination: &path,
+                registry: &f.registry,
+            },
+            &mut clock,
+            || false,
+        )
+        .unwrap();
+        assert_eq!(
+            wash.journal().view().unwrap().outcome,
+            Some(Outcome::Exported)
+        );
+        assert_eq!(
+            std::fs::read(f.disk.source.join("src/lib.rs")).unwrap(),
+            original
+        );
+    }
+    #[test]
     fn export_cancellation_after_preparation_is_incomplete_and_never_accepted() {
         use crate::domain::records::ReviewDecision;
         let (f, mut wash, mut clock) = reviewed();

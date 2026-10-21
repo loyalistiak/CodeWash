@@ -60,6 +60,7 @@ pub struct Args {
     pub targets: Vec<String>,
     pub contexts: Vec<String>,
     pub state: Option<PathBuf>,
+    pub predecessor: Option<crate::domain::identity::RunId>,
 }
 pub fn parse(input: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut pos = vec![];
@@ -102,6 +103,7 @@ pub fn parse(input: impl IntoIterator<Item = String>) -> Result<Args, String> {
                         targets,
                         contexts,
                         state: None,
+                        predecessor: None,
                     });
                 }
                 "--version" | "-V" => {
@@ -114,6 +116,7 @@ pub fn parse(input: impl IntoIterator<Item = String>) -> Result<Args, String> {
                         targets,
                         contexts,
                         state: None,
+                        predecessor: None,
                     });
                 }
                 "--download" => {
@@ -141,7 +144,8 @@ pub fn parse(input: impl IntoIterator<Item = String>) -> Result<Args, String> {
                     }
                 }
                 "--orphan" | "--policy" | "--from" | "--profile" | "--model" | "--name"
-                | "--to" | "--grant" | "--refactor" | "--approval" | "--state-dir" => {
+                | "--to" | "--grant" | "--refactor" | "--approval" | "--state-dir"
+                | "--predecessor" => {
                     let v = it.next().ok_or("option value missing")?;
                     if v.starts_with("--") || v.is_empty() {
                         return Err("option value missing".into());
@@ -157,6 +161,10 @@ pub fn parse(input: impl IntoIterator<Item = String>) -> Result<Args, String> {
         }
     }
     let state = opts.remove("--state-dir").map(PathBuf::from);
+    let predecessor = opts
+        .remove("--predecessor")
+        .map(|value| value.parse().map_err(|_| "invalid predecessor run ID"))
+        .transpose()?;
     fn take(o: &mut BTreeMap<String, String>, key: &str) -> Result<String, String> {
         o.remove(key).ok_or_else(|| format!("{key} required"))
     }
@@ -230,6 +238,9 @@ pub fn parse(input: impl IntoIterator<Item = String>) -> Result<Args, String> {
         ["verify", path] => Command::Verify(path.into()),
         _ => return Err("invalid command; run codewash --help".into()),
     };
+    if predecessor.is_some() && !matches!(command, Command::Inspect { .. } | Command::Wash { .. }) {
+        return Err("--predecessor is only supported for inspect/wash".into());
+    }
     if !opts.is_empty() {
         return Err("option is not supported for this command".into());
     }
@@ -258,6 +269,7 @@ pub fn parse(input: impl IntoIterator<Item = String>) -> Result<Args, String> {
         targets,
         contexts,
         state,
+        predecessor,
     })
 }
 #[cfg(test)]
@@ -265,6 +277,21 @@ mod tests {
     use super::*;
     fn p(s: &[&str]) -> Result<Args, String> {
         parse(s.iter().map(|s| s.to_string()))
+    }
+    #[test]
+    fn predecessor_is_explicit_validated_and_only_supported_for_new_runs() {
+        let id = crate::domain::identity::RunId::from_random_bytes([7; 16]).to_string();
+        let args = p(&["wash", "src", "--policy", "p", "--predecessor", &id]).unwrap();
+        assert_eq!(args.predecessor.unwrap().to_string(), id);
+        assert!(p(&["wash", "src", "--policy", "p", "--predecessor", "invalid"]).is_err());
+        assert!(p(&["doctor", "--profile", "p", "--predecessor", &id]).is_err());
+        assert!(p(&["recover", &id, "--predecessor", &id]).is_err());
+        assert!(
+            p(&["inspect", "src", "--policy", "p"])
+                .unwrap()
+                .predecessor
+                .is_none()
+        );
     }
     #[test]
     fn strict_modes_never_authorize_or_download_implicitly() {
