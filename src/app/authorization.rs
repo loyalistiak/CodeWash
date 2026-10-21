@@ -238,7 +238,7 @@ impl MutationCoordinator {
             changed_files: UInt::new(plan.changed_files()),
             replacement_bytes: UInt::new(plan.replacement_bytes()),
         };
-        if journal.begin(&intent).is_err() {
+        if journal.begin(&intent, state.last_wall).is_err() {
             state.quarantined = true;
             return Err(MutationError::Incomplete);
         }
@@ -493,7 +493,7 @@ mod tests {
             }
             Ok(v)
         }
-        fn begin(&mut self, i: &MutationIntent) -> Result<(), IdentityError> {
+        fn begin(&mut self, i: &MutationIntent, _at: Timestamp) -> Result<(), IdentityError> {
             if self.fail_begin {
                 return Err(IdentityError::InvalidDocument(
                     "injected intent uncertainty",
@@ -1083,13 +1083,32 @@ mod tests {
         }
     }
     #[test]
+    fn sqlite_intent_uses_checked_coordinator_time_and_rejects_expired_authority() {
+        let f = Fixture::new(false);
+        let temp = Temp::new(&f);
+        let mut store = sqlite_create(&temp.state, &f);
+        let intent = sqlite_intent(&f, operation(30));
+        let before = store.view().unwrap();
+        for at in [now(-1), f.run.record().payload().limits.deadline_at] {
+            assert!(store.begin(&intent, at).is_err());
+            assert_eq!(store.view().unwrap(), before);
+        }
+        store.begin(&intent, now(1)).unwrap();
+        let events = store.events().unwrap();
+        let event = events
+            .iter()
+            .find(|e| e.event().event_type() == crate::domain::event::EventType::MutationIntent)
+            .unwrap();
+        assert_eq!(event.event().recorded_at(), now(1));
+    }
+    #[test]
     fn sqlite_confirmed_abort_keeps_prior_candidate_and_zero_usage() {
         use crate::evidence::sqlite::SqliteJournal;
         let f = Fixture::new(false);
         let temp = Temp::new(&f);
         let mut store = sqlite_create(&temp.state, &f);
         let intent = sqlite_intent(&f, operation(30));
-        store.begin(&intent).unwrap();
+        store.begin(&intent, now(1)).unwrap();
         assert_eq!(
             store.checkpoint().unwrap().unfinished_operation,
             Some(intent.operation_id)
@@ -1235,12 +1254,12 @@ mod tests {
         let mut store = sqlite_create(&temp.state, &f);
         let mut i = sqlite_intent(&f, operation(30));
         i.changed_files = UInt::new(0);
-        assert!(store.begin(&i).is_err());
+        assert!(store.begin(&i, now(1)).is_err());
         i.changed_files = UInt::new(1);
-        store.begin(&i).unwrap();
-        assert!(store.begin(&i).is_err());
+        store.begin(&i, now(1)).unwrap();
+        assert!(store.begin(&i, now(1)).is_err());
         store.abort(i.operation_id).unwrap();
-        assert!(store.begin(&i).is_err());
+        assert!(store.begin(&i, now(1)).is_err());
     }
     #[test]
     fn sqlite_refuses_immutable_rebinding_and_unresolved_prerequisites() {
@@ -1369,7 +1388,9 @@ mod tests {
             let f = Fixture::new(false);
             let temp = Temp::new(&f);
             let mut store = sqlite_create(&temp.state, &f);
-            store.begin(&sqlite_intent(&f, operation(30))).unwrap();
+            store
+                .begin(&sqlite_intent(&f, operation(30)), now(1))
+                .unwrap();
             drop(store);
             let db = rusqlite::Connection::open(temp.state.join("journal.sqlite")).unwrap();
             if target == "intent" {
@@ -1413,7 +1434,11 @@ mod tests {
         let temp = Temp::new(&f);
         let mut store = sqlite_create(&temp.state, &f);
         store.append_revocation(&revoke(&f)).unwrap();
-        assert!(store.begin(&sqlite_intent(&f, operation(30))).is_err());
+        assert!(
+            store
+                .begin(&sqlite_intent(&f, operation(30)), now(1))
+                .is_err()
+        );
         let batch = sqlite_batch(&f);
         let mut h = History {
             run_id: f.run.record().run_id(),
@@ -1497,7 +1522,9 @@ mod tests {
         let mut store = sqlite_create(&root, &f);
         if mode == "intent" {
             store.inject(Fault::ExitAfterIntent);
-            store.begin(&sqlite_intent(&f, operation(30))).unwrap();
+            store
+                .begin(&sqlite_intent(&f, operation(30)), now(1))
+                .unwrap();
             unreachable!();
         }
         store.inject(if mode == "uncommitted" {
@@ -1548,7 +1575,11 @@ mod tests {
                 }
             );
             assert_eq!(view.writer.applied_files.get(), u64::from(committed));
-            assert!(reopened.begin(&sqlite_intent(&f, operation(40))).is_err());
+            assert!(
+                reopened
+                    .begin(&sqlite_intent(&f, operation(40)), now(1))
+                    .is_err()
+            );
             let events = reopened.events().unwrap();
             assert_eq!(
                 events

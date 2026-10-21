@@ -245,6 +245,75 @@ mod tests {
                 .unwrap(),
             report
         );
+        // The fixture actor exercises the authority contract; it does not
+        // certify an interactive user's identity or full workflow qualification.
+        let review = wash
+            .review(
+                wash.journal().view().unwrap().journal,
+                &actor(),
+                crate::domain::records::ReviewDecision::ApproveExport,
+                vec!["CI contract actor; interactive review is not qualified.".into()],
+                &mut clock,
+                || false,
+            )
+            .unwrap();
+        let destination = f.disk.root.join("published");
+        let token = wash.destination_token(&destination).unwrap();
+        let export_grant = StoredRecord::new(
+            RecordEnvelope::new(
+                id(93),
+                run_id(),
+                wall(),
+                None,
+                AuthorizationPayload {
+                    grant_kind: GrantKind::Export,
+                    actor: actor(),
+                    run_request_ref: f.run.reference(),
+                    policy_ref: f.policy.reference(),
+                    decision_refs: review.record().payload().disposition_refs.clone(),
+                    bindings: GrantBindings {
+                        artifact_hash: Some(review.record().payload().artifact_hash),
+                        plan_ref: None,
+                        review_ref: Some(review.reference()),
+                        export_profile: Some("cw-source-evidence-v1".into()),
+                        destination_token: Some(token),
+                    },
+                    permitted_actions: vec![AuthorityAction::Export],
+                    valid_until: None,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let published = wash
+            .export(
+                ExportRequest {
+                    expected: wash.journal().view().unwrap().journal,
+                    session: &actor(),
+                    grant: &export_grant,
+                    destination: &destination,
+                    registry: &f.registry,
+                },
+                &mut clock,
+                || false,
+            )
+            .unwrap();
+        let proof = crate::export::verify::inspect(published.path(), true).unwrap();
+        assert!(proof.record_consistency && proof.source_verified && proof.receipt_verified);
+        assert_eq!(
+            wash.journal().view().unwrap().outcome,
+            Some(Outcome::Exported)
+        );
+        let original_unchanged =
+            unchanged && fs::read(f.disk.source.join("src/lib.rs")).unwrap() == original;
+        let result = json!({"schema_version":"0.1.0","scope":"ci-deterministic-reviewed-export-contract","workflow_qualified":false,"interactive_human_review_qualified":false,"original_unchanged":original_unchanged,"verification":proof,"receipt":published.receipt(),"journal":wash.journal().view().unwrap()});
+        let dir = std::env::var_os("CW_EVIDENCE_DIR").unwrap();
+        fs::write(
+            Path::new(&dir).join("export-positive.json"),
+            serde_json::to_vec(&result).unwrap(),
+        )
+        .unwrap();
+        assert!(original_unchanged);
     }
     #[test]
     #[ignore = "Requires explicitly provisioned rootless CI assets and delegated cgroup v2"]

@@ -1305,6 +1305,177 @@ impl TransformationPayload {
     }
 }
 
+// Model observations and final review/publication records remain separate from grants.
+string_tags!(ModelCallResult{ValidProposal=>"VALID_PROPOSAL",RejectedResponse=>"REJECTED_RESPONSE",Unavailable=>"UNAVAILABLE",Timeout=>"TIMEOUT",Error=>"ERROR"});
+string_tags!(ReviewDecision{ApproveExport=>"APPROVE_EXPORT",Rework=>"REWORK",Reject=>"REJECT"});
+string_tags!(AttachmentAvailability{Included=>"INCLUDED",LocalOnly=>"LOCAL_ONLY",Pruned=>"PRUNED"});
+string_tags!(ExportStatus{ApprovedForExport=>"APPROVED_FOR_EXPORT"});
+string_tags!(ExportDisposition{AcceptedUnderPolicy=>"ACCEPTED_UNDER_POLICY"});
+string_tags!(RetentionReason{UserPurge=>"USER_PURGE",Expired=>"EXPIRED",OrphanCleanup=>"ORPHAN_CLEANUP"});
+string_tags!(RetentionStatus{Planned=>"PLANNED",Completed=>"COMPLETED",Failed=>"FAILED"});
+flow_object!(ModelCallPayload {
+    call_id:OperationId, adapter:ComponentIdentity, model_name:String,
+    #[serde(deserialize_with="required_nullable")] model_revision:Option<String>,
+    #[serde(deserialize_with="required_nullable")] model_digest:Option<Digest>,
+    identity_status:IdentityStatus, serving_profile:String, context_artifact_hash:Digest,
+    context_paths:Vec<RelativePath>, request_template_version:String, started_at:Timestamp,
+    duration_ms:UInt, result:ModelCallResult
+});
+flow_object!(ReviewPayload {
+    artifact_hash:Digest, plan_ref:RecordRef, transformation_refs:Vec<RecordRef>,
+    validation_refs:Vec<RecordRef>, disposition_refs:Vec<RecordRef>, policy_ref:RecordRef,
+    reviewer:Actor, decision:ReviewDecision, limitations:Vec<String>
+});
+flow_object!(AttachmentEntry {
+    blob: BlobRef,
+    availability: AttachmentAvailability,
+    required_for_verification: bool
+});
+flow_object!(ExportManifestPayload {
+    run_ref:RecordRef, input_artifact_hash:Digest, output_artifact_hash:Digest,
+    review_ref:RecordRef, export_authorization_ref:RecordRef,
+    evidence_checkpoint:super::event::Checkpoint, records:Vec<RecordRef>, artifacts:Vec<Digest>,
+    attachments:Vec<AttachmentEntry>, coverage:super::validation::Coverage,
+    limitations:Vec<String>, status:ExportStatus
+});
+flow_object!(ExportReceiptPayload {
+    operation_id: OperationId,
+    manifest_ref: RecordRef,
+    output_artifact_hash: Digest,
+    destination_token: String,
+    verified_at: Timestamp,
+    publisher: Actor,
+    disposition: ExportDisposition
+});
+flow_object!(RetentionPayload {
+    operation_id:OperationId, actor:Actor, affected_record_refs:Vec<RecordRef>,
+    affected_blob_hashes:Vec<Digest>, reason:RetentionReason, status:RetentionStatus,
+    #[serde(deserialize_with="required_nullable")] effective_at:Option<Timestamp>
+});
+fn nonblank(value: &str) -> Result<(), IdentityError> {
+    super::validation::nonblank(value)
+}
+impl ModelCallPayload {
+    pub fn validate(&self) -> Result<(), IdentityError> {
+        for v in [
+            &self.model_name,
+            &self.serving_profile,
+            &self.request_template_version,
+        ] {
+            nonblank(v)?;
+        }
+        if let Some(revision) = &self.model_revision {
+            nonblank(revision)?;
+        }
+        if self.context_paths.windows(2).any(|w| w[0] >= w[1])
+            || self.context_paths.len() > 4
+            || self.identity_status == IdentityStatus::Observed && self.model_digest.is_none()
+        {
+            return Err(flow_invalid(
+                "invalid model observation identity or context inventory",
+            ));
+        }
+        Ok(())
+    }
+}
+impl ReviewPayload {
+    pub fn validate(&self) -> Result<(), IdentityError> {
+        self.reviewer.validate()?;
+        if self.reviewer.kind != ActorKind::Human
+            || self.reviewer.identity_basis != ActorBasis::LocalSession
+        {
+            return Err(flow_invalid(
+                "review requires an explicit local human actor",
+            ));
+        }
+        for refs in [
+            &self.transformation_refs,
+            &self.validation_refs,
+            &self.disposition_refs,
+        ] {
+            unique_refs(refs)?;
+        }
+        if self.decision == ReviewDecision::ApproveExport
+            && (self.transformation_refs.is_empty() || self.validation_refs.is_empty())
+        {
+            return Err(flow_invalid(
+                "export approval requires transformation and validation evidence",
+            ));
+        }
+        for l in &self.limitations {
+            nonblank(l)?;
+        }
+        consistent_refs(self.references())
+    }
+}
+impl AttachmentEntry {
+    pub fn validate(&self) -> Result<(), IdentityError> {
+        nonblank(&self.blob.media_type)?;
+        if self.required_for_verification && self.availability != AttachmentAvailability::Included {
+            return Err(flow_invalid(
+                "required verification attachment must be included",
+            ));
+        }
+        Ok(())
+    }
+}
+impl ExportManifestPayload {
+    pub fn validate(&self) -> Result<(), IdentityError> {
+        unique_refs(&self.records)?;
+        self.coverage.validate()?;
+        if self.evidence_checkpoint.sequence().get() == 0
+            || self.records.is_empty()
+            || self.artifacts.windows(2).any(|w| w[0] >= w[1])
+            || !self.artifacts.contains(&self.input_artifact_hash)
+            || !self.artifacts.contains(&self.output_artifact_hash)
+            || self.coverage.scope_artifact_hash != Some(self.output_artifact_hash)
+            || [
+                &self.run_ref,
+                &self.review_ref,
+                &self.export_authorization_ref,
+            ]
+            .iter()
+            .any(|r| !self.records.contains(r))
+            || self
+                .attachments
+                .windows(2)
+                .any(|w| w[0].blob.digest >= w[1].blob.digest)
+        {
+            return Err(flow_invalid(
+                "invalid export inventory, coverage or checkpoint",
+            ));
+        }
+        for a in &self.attachments {
+            a.validate()?;
+        }
+        for l in &self.limitations {
+            nonblank(l)?;
+        }
+        consistent_refs(self.references())
+    }
+}
+impl ExportReceiptPayload {
+    pub fn validate(&self) -> Result<(), IdentityError> {
+        self.publisher.validate()?;
+        nonblank(&self.destination_token)
+    }
+}
+impl RetentionPayload {
+    pub fn validate(&self) -> Result<(), IdentityError> {
+        self.actor.validate()?;
+        unique_refs(&self.affected_record_refs)?;
+        if self.affected_blob_hashes.is_empty()
+            || self.affected_blob_hashes.windows(2).any(|w| w[0] >= w[1])
+            || (self.status == RetentionStatus::Completed) != self.effective_at.is_some()
+        {
+            return Err(flow_invalid(
+                "invalid retention inventory or completion time",
+            ));
+        }
+        Ok(())
+    }
+}
+
 mod sealed {
     pub trait Sealed {}
 }
@@ -1521,6 +1692,44 @@ impl RecordPayload for ValidationReportPayload {
             .chain(self.checks.iter().flat_map(|c| c.evidence_refs.iter()))
     }
 }
+
+flow_payload!(
+    ModelCallPayload,
+    ModelCall,
+    _s,
+    std::iter::empty::<&RecordRef>()
+);
+flow_payload!(
+    ReviewPayload,
+    Review,
+    s,
+    std::iter::once(&s.plan_ref)
+        .chain(s.transformation_refs.iter())
+        .chain(s.validation_refs.iter())
+        .chain(s.disposition_refs.iter())
+        .chain(std::iter::once(&s.policy_ref))
+);
+flow_payload!(
+    ExportManifestPayload,
+    ExportManifest,
+    s,
+    std::iter::once(&s.run_ref)
+        .chain(std::iter::once(&s.review_ref))
+        .chain(std::iter::once(&s.export_authorization_ref))
+        .chain(s.records.iter())
+);
+flow_payload!(
+    ExportReceiptPayload,
+    ExportReceipt,
+    s,
+    std::iter::once(&s.manifest_ref)
+);
+flow_payload!(
+    RetentionPayload,
+    Retention,
+    s,
+    s.affected_record_refs.iter()
+);
 
 /// A closed envelope whose tag is fixed by its payload type. CAPTURE remains the
 /// default; other implemented payloads select their own exact tags.
@@ -3618,5 +3827,135 @@ mod tests {
         correction.verify_supersedes(Some(&previous)).unwrap();
         assert_ne!(correction.digest().unwrap(), previous.record_hash());
         assert_eq!(previous.record().payload().summary(), "Observed marker.");
+    }
+    #[test]
+    fn remaining_five_payloads_have_closed_required_wire_and_canonical_envelopes() {
+        use crate::wash::plan::tests::{actor, component, operation, record as r};
+        let hash = manifest().digest().unwrap();
+        flow_wire(r(
+            40,
+            ModelCallPayload {
+                call_id: operation(41),
+                adapter: component(),
+                model_name: "local".into(),
+                model_revision: None,
+                model_digest: Some(Digest::of_bytes(b"weights")),
+                identity_status: IdentityStatus::Observed,
+                serving_profile: "model@1".into(),
+                context_artifact_hash: hash,
+                context_paths: vec![],
+                request_template_version: "0.1.0".into(),
+                started_at: timestamp(),
+                duration_ms: UInt::new(1),
+                result: ModelCallResult::RejectedResponse,
+            },
+        ));
+        flow_wire(r(
+            42,
+            ReviewPayload {
+                artifact_hash: hash,
+                plan_ref: reference(1),
+                transformation_refs: vec![reference(2)],
+                validation_refs: vec![reference(3)],
+                disposition_refs: vec![],
+                policy_ref: reference(4),
+                reviewer: actor(),
+                decision: ReviewDecision::ApproveExport,
+                limitations: vec![],
+            },
+        ));
+        let mut refs = vec![reference(1), reference(2), reference(3)];
+        refs.sort_by_key(|r| r.record_id);
+        flow_wire(r(
+            43,
+            ExportManifestPayload {
+                run_ref: reference(1),
+                input_artifact_hash: hash,
+                output_artifact_hash: hash,
+                review_ref: reference(2),
+                export_authorization_ref: reference(3),
+                evidence_checkpoint: super::super::event::Checkpoint::new(
+                    UInt::new(1),
+                    Digest::of_bytes(b"event"),
+                )
+                .unwrap(),
+                records: refs,
+                artifacts: vec![hash],
+                attachments: vec![AttachmentEntry {
+                    blob: BlobRef {
+                        digest: Digest::of_bytes(b"data"),
+                        size_bytes: UInt::new(4),
+                        media_type: "application/json".into(),
+                        role: BlobRole::Diagnostic,
+                    },
+                    availability: AttachmentAvailability::Included,
+                    required_for_verification: true,
+                }],
+                coverage: super::super::validation::Coverage {
+                    scope_artifact_hash: Some(hash),
+                    included_paths: vec![],
+                    excluded_items: vec![],
+                    unsupported_items: vec![],
+                    limitations: vec![],
+                },
+                limitations: vec![],
+                status: ExportStatus::ApprovedForExport,
+            },
+        ));
+        flow_wire(r(
+            44,
+            ExportReceiptPayload {
+                operation_id: operation(45),
+                manifest_ref: reference(1),
+                output_artifact_hash: hash,
+                destination_token: "opaque".into(),
+                verified_at: timestamp(),
+                publisher: actor(),
+                disposition: ExportDisposition::AcceptedUnderPolicy,
+            },
+        ));
+        flow_wire(r(
+            46,
+            RetentionPayload {
+                operation_id: operation(47),
+                actor: actor(),
+                affected_record_refs: vec![reference(1)],
+                affected_blob_hashes: vec![hash],
+                reason: RetentionReason::Expired,
+                status: RetentionStatus::Planned,
+                effective_at: None,
+            },
+        ));
+    }
+    #[test]
+    fn required_attachments_cannot_be_pruned_and_retention_completion_needs_effective_time() {
+        use crate::wash::plan::tests::{actor, operation};
+        let mut a = AttachmentEntry {
+            blob: BlobRef {
+                digest: Digest::of_bytes(b"x"),
+                size_bytes: UInt::new(1),
+                media_type: "application/json".into(),
+                role: BlobRole::Diagnostic,
+            },
+            availability: AttachmentAvailability::Pruned,
+            required_for_verification: true,
+        };
+        assert!(a.validate().is_err());
+        a.required_for_verification = false;
+        a.validate().unwrap();
+        let mut p = RetentionPayload {
+            operation_id: operation(1),
+            actor: actor(),
+            affected_record_refs: vec![],
+            affected_blob_hashes: vec![Digest::of_bytes(b"x")],
+            reason: RetentionReason::Expired,
+            status: RetentionStatus::Completed,
+            effective_at: None,
+        };
+        assert!(p.validate().is_err());
+        p.effective_at = Some(timestamp());
+        p.validate().unwrap();
+        p.status = RetentionStatus::Planned;
+        assert!(p.validate().is_err());
     }
 }

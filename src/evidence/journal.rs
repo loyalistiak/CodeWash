@@ -40,6 +40,7 @@ macro_rules! record_objects {
             }
             pub fn reference(&self)->RecordRef {match self {$(Self::$variant(r)=>r.reference()),+}}
             pub fn run_id(&self)->RunId {match self {$(Self::$variant(r)=>r.record().run_id()),+}}
+            pub fn recorded_at(&self)->Timestamp {match self {$(Self::$variant(r)=>r.record().recorded_at()),+}}
             pub fn record_type(&self)->RecordType {match self {$(Self::$variant(r)=>r.record().record_type()),+}}
             pub fn references(&self)->Vec<RecordRef> {match self {$(Self::$variant(r)=>r.record().references().copied().collect()),+}}
             pub fn supersedes(&self)->Option<RecordRef> {match self {$(Self::$variant(r)=>r.record().supersedes()),+}}
@@ -51,7 +52,8 @@ macro_rules! record_objects {
 record_objects! {Run:"RUN"=>RunPayload,Capture:"CAPTURE"=>CapturePayload,Finding:"FINDING"=>FindingPayload,Policy:"POLICY"=>PolicyPayload,
 Plan:"PLAN"=>PlanPayload,Decision:"DECISION"=>DecisionPayload,Authorization:"AUTHORIZATION"=>AuthorizationPayload,Revocation:"REVOCATION"=>RevocationPayload,
 Transformation:"TRANSFORMATION"=>TransformationPayload,Recovery:"RECOVERY"=>RecoveryPayload,
-ValidationPlan:"VALIDATION_PLAN"=>ValidationPlanPayload,ValidationReport:"VALIDATION_REPORT"=>ValidationReportPayload}
+ValidationPlan:"VALIDATION_PLAN"=>ValidationPlanPayload,ValidationReport:"VALIDATION_REPORT"=>ValidationReportPayload,
+ModelCall:"MODEL_CALL"=>ModelCallPayload,Review:"REVIEW"=>ReviewPayload,ExportManifest:"EXPORT_MANIFEST"=>ExportManifestPayload,ExportReceipt:"EXPORT_RECEIPT"=>ExportReceiptPayload,Retention:"RETENTION"=>RetentionPayload}
 impl RecordObject {
     pub fn new<P: RecordPayload>(record: &StoredRecord<P>) -> Result<Self, IdentityError> {
         Self::from_json(&serde_json::to_vec(record)?)
@@ -119,7 +121,7 @@ impl History {
             _ => Err(invalid("reference must resolve to POLICY")),
         }
     }
-    pub fn verify_objects(&self, blobs: &BlobStore) -> Result<(), IdentityError> {
+    pub fn verify_graph(&self) -> Result<(), IdentityError> {
         let mut edges = 0usize;
         for (id, r) in &self.records {
             r.verify()?;
@@ -171,6 +173,10 @@ impl History {
                 }
             }
         }
+        Ok(())
+    }
+    pub fn verify_objects(&self, blobs: &BlobStore) -> Result<(), IdentityError> {
+        self.verify_graph()?;
         for (hash, m) in &self.manifests {
             if m.digest()? != *hash {
                 return Err(IdentityError::DigestMismatch);
@@ -201,8 +207,19 @@ impl History {
                     if let Some(previous) = p.previous_plan_ref {
                         self.plan(previous)?;
                     }
-                    if !p.model_call_refs.is_empty() {
-                        return Err(invalid("model-call plan persistence is not supported yet"));
+                    for reference in &p.model_call_refs {
+                        match self.resolve(*reference)? {
+                            RecordObject::ModelCall(call)
+                                if call.record().payload().context_artifact_hash
+                                    == p.input_artifact_hash
+                                    && call.record().payload().result
+                                        == ModelCallResult::ValidProposal => {}
+                            _ => {
+                                return Err(invalid(
+                                    "plan requires a valid proposal call on the exact input artifact",
+                                ));
+                            }
+                        }
                     }
                     let input = self.manifest(p.input_artifact_hash)?;
                     let expected = self.manifest(p.expected_output_artifact_hash)?;
@@ -369,6 +386,39 @@ impl History {
                         }
                     }
                 }
+                RecordObject::ModelCall(r) => {
+                    let p = r.record().payload();
+                    if p.started_at > r.record().recorded_at() {
+                        return Err(invalid("model call predates its observation"));
+                    }
+                    let manifest = self.manifest(p.context_artifact_hash)?;
+                    if p.context_paths
+                        .iter()
+                        .any(|path| !matches!(manifest.entry(path), Some(Entry::File { .. })))
+                    {
+                        return Err(invalid("model context path is not in captured artifact"));
+                    }
+                }
+                RecordObject::Review(r) => {
+                    crate::review::binding::verify(self, r)?;
+                }
+                RecordObject::ExportManifest(r) => {
+                    crate::evidence::closure::verify_manifest(self, r)?;
+                }
+                RecordObject::ExportReceipt(r) => {
+                    let p = r.record().payload();
+                    match self.resolve(p.manifest_ref)? {
+                        RecordObject::ExportManifest(m)
+                            if m.record().payload().output_artifact_hash
+                                == p.output_artifact_hash => {}
+                        _ => return Err(invalid("receipt does not bind its manifest output")),
+                    }
+                }
+                RecordObject::Retention(r) => {
+                    for reference in &r.record().payload().affected_record_refs {
+                        self.resolve(*reference)?;
+                    }
+                }
                 RecordObject::Recovery(_) => {}
             }
         }
@@ -428,6 +478,82 @@ impl History {
         }
         Ok(())
     }
+    pub fn verify_intent_authority(
+        &self,
+        i: &MutationIntent,
+        at: Timestamp,
+    ) -> Result<(), IdentityError> {
+        let RecordObject::Run(run) = self.resolve(i.run_ref)? else {
+            return Err(invalid("mutation RUN missing"));
+        };
+        let request = run.record().payload();
+        let owner = &request.requested_by;
+        if at < run.record().recorded_at()
+            || at >= request.limits.deadline_at
+            || owner.kind != ActorKind::Human
+            || owner.identity_basis != ActorBasis::LocalSession
+        {
+            return Err(invalid("mutation is outside owning RUN authority"));
+        }
+        let parent = self.authorization(i.parent_authorization_ref)?;
+        let change = self.authorization(i.authorization_ref)?;
+        for grant in [parent, change] {
+            if grant.record().recorded_at() > at
+                || grant
+                    .record()
+                    .payload()
+                    .valid_until
+                    .is_some_and(|until| at >= until)
+            {
+                return Err(invalid("historical mutation grant is premature or expired"));
+            }
+        }
+        let p = parent.record().payload();
+        let c = change.record().payload();
+        if p.actor != *owner
+            || !p.permitted_actions.contains(&AuthorityAction::ReadSource)
+            || parent.record().recorded_at() > change.record().recorded_at()
+        {
+            return Err(invalid("mutation parent actor or issuance order differs"));
+        }
+        let cfg = self
+            .policy(c.policy_ref)?
+            .record()
+            .payload()
+            .configuration();
+        if c.actor.kind == ActorKind::Human {
+            if c.actor != *owner {
+                return Err(invalid("mutation human CHANGE owner differs"));
+            }
+        } else if cfg.automation.mode != crate::domain::policy::AutomationMode::Bounded
+            || c.actor.identity_basis != ActorBasis::LocalSession
+            || c.actor.session_label != owner.session_label
+            || !p.permitted_actions.contains(&AuthorityAction::ApplyChanges)
+        {
+            return Err(invalid("mutation lacks bounded human delegation"));
+        }
+        for r in &i.decision_refs {
+            let RecordObject::Decision(d) = self.resolve(*r)? else {
+                return Err(invalid("mutation disposition unresolved"));
+            };
+            let d = d.record().payload();
+            if matches!(
+                d.action(),
+                crate::domain::policy::Action::Block | crate::domain::policy::Action::HumanReview
+            ) {
+                return Err(invalid("mutation has an unresolved governing disposition"));
+            }
+            if c.actor.kind == ActorKind::Application
+                && !d.proposal_ids().is_empty()
+                && d.matched_rule_ids()
+                    .iter()
+                    .any(|id| !cfg.automation.automatic_rule_ids.contains(id))
+            {
+                return Err(invalid("mutation rule falls outside bounded delegation"));
+            }
+        }
+        Ok(())
+    }
     pub fn replay(&self) -> Result<ReplayedView, IdentityError> {
         let mut projection = JournalProjection::new(self.run_id, self.mode);
         let mut active = None;
@@ -439,11 +565,28 @@ impl History {
         let mut recovered = BTreeSet::new();
         let mut revoked = BTreeSet::new();
         let mut validation_transition = None;
+        let mut published_transition = None;
+        let mut export_manifest = None;
         for event in &self.events {
             projection.push(event).map_err(|_| {
                 invalid("journal sequence, hash, lifecycle or operation pair is invalid")
             })?;
             let e = event.event();
+            if let Some(reference) = published_transition.take() {
+                if e.event_type() != EventType::StateChanged
+                    || e.transition().is_none_or(|t| {
+                        t.to() != Stage::Terminal || t.outcome() != Some(Outcome::Exported)
+                    })
+                    || e.record_refs() != [reference]
+                {
+                    return Err(invalid("publication must atomically finish EXPORTED"));
+                }
+            } else if e
+                .transition()
+                .is_some_and(|t| t.outcome() == Some(Outcome::Exported))
+            {
+                return Err(invalid("EXPORTED lacks confirmed publication"));
+            }
             if let Some(reference) = validation_transition.take() {
                 if e.event_type() != EventType::StateChanged
                     || e.transition().is_none_or(|t| t.to() != Stage::Validating)
@@ -498,6 +641,7 @@ impl History {
                         .get(&op)
                         .ok_or(invalid("intent body is missing"))?;
                     self.verify_intent(i)?;
+                    self.verify_intent_authority(i, e.recorded_at())?;
                     if revoked.contains(&i.authorization_ref.record_id)
                         || revoked.contains(&i.parent_authorization_ref.record_id)
                     {
@@ -551,6 +695,7 @@ impl History {
                     {
                         return Err(invalid("mutation completion uses revoked authority"));
                     }
+                    self.verify_intent_authority(i, e.recorded_at())?;
                     let plan = self.plan(i.plan_ref)?.record().payload();
                     let mut ids = plan
                         .proposals
@@ -597,6 +742,60 @@ impl History {
                     }
                     pending = None;
                 }
+                EventType::ExportPrepared => {
+                    let op = e
+                        .operation_id()
+                        .ok_or(invalid("export operation is missing"))?;
+                    let [reference] = e.record_refs() else {
+                        return Err(invalid("export preparation requires one manifest"));
+                    };
+                    let RecordObject::ExportManifest(m) = self.resolve(*reference)? else {
+                        return Err(invalid("export preparation has wrong record type"));
+                    };
+                    crate::evidence::closure::verify_manifest(self, m)?;
+                    if pending.is_some()
+                        || active != Some(m.record().payload().output_artifact_hash)
+                        || !announced.contains(&reference.record_id)
+                    {
+                        return Err(invalid(
+                            "export preparation does not bind current announced candidate",
+                        ));
+                    }
+                    pending = Some(op);
+                    export_manifest = Some(*reference);
+                }
+                EventType::ExportPublished => {
+                    let op = e
+                        .operation_id()
+                        .ok_or(invalid("publication operation missing"))?;
+                    let [reference] = e.record_refs() else {
+                        return Err(invalid("publication requires one receipt"));
+                    };
+                    let RecordObject::ExportReceipt(r) = self.resolve(*reference)? else {
+                        return Err(invalid("publication reference is not receipt"));
+                    };
+                    let p = r.record().payload();
+                    if pending != Some(op)
+                        || p.operation_id != op
+                        || export_manifest != Some(p.manifest_ref)
+                        || active != Some(p.output_artifact_hash)
+                    {
+                        return Err(invalid("receipt does not match prepared publication"));
+                    }
+                    let RecordObject::ExportManifest(m) = self.resolve(p.manifest_ref)? else {
+                        return Err(invalid("publication manifest missing"));
+                    };
+                    crate::review::binding::export_authority(
+                        self,
+                        m.record().payload().review_ref,
+                        m.record().payload().export_authorization_ref,
+                        &p.publisher,
+                        &p.destination_token,
+                        p.verified_at,
+                    )?;
+                    pending = None;
+                    published_transition = Some(*reference);
+                }
                 EventType::RecoveryRecorded => {
                     let [r] = e.record_refs() else {
                         return Err(invalid("recovery requires one observation"));
@@ -610,8 +809,10 @@ impl History {
                         .events
                         .iter()
                         .find(|v| {
-                            v.event().event_type() == EventType::MutationIntent
-                                && v.event().operation_id() == Some(op)
+                            matches!(
+                                v.event().event_type(),
+                                EventType::MutationIntent | EventType::ExportPrepared
+                            ) && v.event().operation_id() == Some(op)
                         })
                         .ok_or(invalid("recovery lacks mutation intent"))?;
                     if pending != Some(op)
@@ -631,6 +832,9 @@ impl History {
                     ));
                 }
             }
+        }
+        if published_transition.is_some() {
+            return Err(invalid("publication lacks terminal completion"));
         }
         if validation_transition.is_some() {
             return Err(invalid(

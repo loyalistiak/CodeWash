@@ -1,9 +1,9 @@
-//! Source inspection and guarded deterministic WASH orchestration.
+//! Capture, deterministic WASH, exact review and explicit verified export.
 //!
 //! Capture immutable source, persist a proposed plan, then require current
-//! CHANGE authority before private staging. The backend stops at VALIDATING;
-//! measured qualification, check execution, models, review/export and CLI wiring
-//! remain separate consumers. Gate observations come from trusted adapters.
+//! CHANGE authority before private staging. Passing isolated checks lead to an
+//! explicit human review and separately authorized source/evidence publication.
+//! Model dispatch and foreground CLI wiring remain separate consumers.
 #![cfg_attr(
     not(test),
     expect(dead_code, reason = "Foreground inspection commands are pending.")
@@ -362,6 +362,8 @@ pub struct PreparedWash {
     journal: SqliteJournal,
     mutation: MutationCoordinator,
     staging: StagingRoot,
+    source_root: std::path::PathBuf,
+    state_root: std::path::PathBuf,
 }
 
 pub fn prepare_wash(
@@ -557,6 +559,14 @@ fn finish_wash(
         journal: captured.journal,
         mutation: MutationCoordinator::new(input.run, input.session.clone())?,
         staging,
+        source_root: input
+            .source
+            .canonicalize()
+            .map_err(|_| invalid("source locator unavailable"))?,
+        state_root: input
+            .evidence_root
+            .canonicalize()
+            .map_err(|_| invalid("state locator unavailable"))?,
     })
 }
 
@@ -1292,9 +1302,164 @@ impl PreparedWash {
     }
 }
 
+/// A separate explicit human review never grants publication by itself.
+impl PreparedWash {
+    pub fn review(
+        &mut self,
+        expected: crate::domain::event::Checkpoint,
+        session: &Actor,
+        decision: crate::domain::records::ReviewDecision,
+        limitations: Vec<String>,
+        mut clock: impl FnMut() -> TimeObservation,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<StoredRecord<crate::domain::records::ReviewPayload>, IdentityError> {
+        if session != &self.session {
+            return Err(invalid("review session does not own this run"));
+        }
+        self.budget
+            .borrow_mut()
+            .observe(clock(), cancelled())
+            .map_err(|s| s.error())?;
+        let h = self.journal.history()?;
+        let payload = crate::review::summary::build(&h, session.clone(), decision, limitations)?;
+        let record = StoredRecord::new(RecordEnvelope::new(
+            RecordId::from_random_bytes(journal::random_bytes()?),
+            self.run.record().run_id(),
+            self.budget.borrow().at(),
+            None,
+            payload,
+        )?)?;
+        self.journal
+            .record_review(expected, &record, session, self.budget.borrow().at())?;
+        Ok(record)
+    }
+    pub fn destination_token(&self, path: &Path) -> Result<String, IdentityError> {
+        Ok(
+            crate::export::publish::Destination::new(&self.source_root, &self.state_root, path)?
+                .token()
+                .to_owned(),
+        )
+    }
+    pub fn export(
+        &mut self,
+        r: ExportRequest<'_>,
+        mut clock: impl FnMut() -> TimeObservation,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<crate::export::publish::PublishedExport, IdentityError> {
+        self.budget
+            .borrow_mut()
+            .observe(clock(), cancelled())
+            .map_err(|s| s.error())?;
+        let destination = crate::export::publish::Destination::new(
+            &self.source_root,
+            &self.state_root,
+            r.destination,
+        )?;
+        if r.grant
+            .record()
+            .payload()
+            .bindings
+            .destination_token
+            .as_deref()
+            != Some(destination.token())
+            || r.session != &self.session
+        {
+            return Err(invalid(
+                "export destination/session differs from explicit grant",
+            ));
+        }
+        let checkpoint = self.journal.authorize_export(
+            r.expected,
+            r.grant,
+            r.session,
+            self.budget.borrow().at(),
+        )?;
+        let history = self.journal.history()?;
+        let review_ref = r
+            .grant
+            .record()
+            .payload()
+            .bindings
+            .review_ref
+            .ok_or(invalid("export grant has no review"))?;
+        let bundle = crate::export::bundle::build(
+            &history,
+            r.registry,
+            review_ref,
+            r.grant.reference(),
+            RecordId::from_random_bytes(journal::random_bytes()?),
+            self.budget.borrow().at(),
+            |hash| self.journal.blob(hash),
+        )?;
+        let operation = OperationId::from_random_bytes(journal::random_bytes()?);
+        self.journal.prepare_export(
+            checkpoint,
+            &bundle.manifest,
+            operation,
+            self.budget.borrow().at(),
+        )?;
+        let token = destination.token().to_owned();
+        let live_history = self.journal.history()?;
+        let live_checkpoint = self.journal.view()?.journal;
+        let mut guard = || {
+            self.budget
+                .borrow_mut()
+                .observe(clock(), cancelled())
+                .map_err(|s| s.error())?;
+            let at = self.budget.borrow().at();
+            self.journal.unchanged(live_checkpoint)?;
+            crate::review::binding::export_authority(
+                &live_history,
+                review_ref,
+                r.grant.reference(),
+                r.session,
+                &token,
+                at,
+            )?;
+            Ok(at)
+        };
+        let published = crate::export::publish::publish(
+            &bundle,
+            destination,
+            operation,
+            RecordId::from_random_bytes(journal::random_bytes()?),
+            r.session.clone(),
+            &mut guard,
+        );
+        match published {
+            Ok(published) => {
+                guard()?;
+                self.journal
+                    .complete_export(&published, self.budget.borrow().at())?;
+                Ok(published)
+            }
+            Err(e) => {
+                // An interrupted directory publication is never relabelled as a
+                // safe retry, even if it occurred before the final rename.
+                let view = self.journal.view()?;
+                self.journal.stop_wash(
+                    view.journal,
+                    Outcome::Incomplete,
+                    BuiltinReason::EffectUncertain.into(),
+                    self.budget.borrow().at(),
+                )?;
+                Err(e)
+            }
+        }
+    }
+}
+pub struct ExportRequest<'a> {
+    pub expected: crate::domain::event::Checkpoint,
+    pub session: &'a Actor,
+    pub grant: &'a StoredRecord<AuthorizationPayload>,
+    pub destination: &'a Path,
+    pub registry: &'a crate::profiles::registry::Registry,
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod validation_tests {
     use super::*;
+    use crate::wash::plan::tests::actor;
     use crate::{
         domain::{
             records::GrantBindings,
@@ -1604,6 +1769,484 @@ mod validation_tests {
             wash.journal().view().unwrap().outcome,
             Some(Outcome::Blocked)
         );
+    }
+    fn reviewed() -> (Fixture, Box<PreparedWash>, impl FnMut() -> TimeObservation) {
+        let f = Fixture::new();
+        let mut runner = ScriptedRunner::default();
+        let mut clock = clock();
+        let CheckedWash::Ready {
+            mut wash,
+            validation,
+        } = prepare(&f, &mut runner, &mut clock)
+        else {
+            panic!("fixture blocked");
+        };
+        let grant = approval(&wash);
+        let applied = wash
+            .apply(Some(&grant), component(), &mut clock, || false)
+            .unwrap();
+        wash.validate_candidate(
+            CandidateValidationRequest {
+                validation: &validation,
+                applied: &applied,
+                registry: &f.registry,
+                pack: &f.pack,
+                limits: &crate::analysis::tests::limits(),
+            },
+            &mut runner,
+            &mut clock,
+            || false,
+        )
+        .unwrap();
+        (f, wash, clock)
+    }
+    fn export_grant(
+        f: &Fixture,
+        review: &StoredRecord<crate::domain::records::ReviewPayload>,
+        token: String,
+    ) -> StoredRecord<AuthorizationPayload> {
+        use crate::domain::records::GrantBindings;
+        StoredRecord::new(
+            RecordEnvelope::new(
+                id(93),
+                run_id(),
+                review.record().recorded_at(),
+                None,
+                AuthorizationPayload {
+                    grant_kind: GrantKind::Export,
+                    actor: actor(),
+                    run_request_ref: f.run.reference(),
+                    policy_ref: f.policy.reference(),
+                    decision_refs: review.record().payload().disposition_refs.clone(),
+                    bindings: GrantBindings {
+                        artifact_hash: Some(review.record().payload().artifact_hash),
+                        plan_ref: None,
+                        review_ref: Some(review.reference()),
+                        export_profile: Some("cw-source-evidence-v1".into()),
+                        destination_token: Some(token),
+                    },
+                    permitted_actions: vec![AuthorityAction::Export],
+                    valid_until: None,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    }
+    #[test]
+    fn reviewed_candidate_exports_to_fresh_bundle_with_separate_receipt_and_offline_verification() {
+        use crate::domain::records::ReviewDecision;
+        let (f, mut wash, mut clock) = reviewed();
+        let original = std::fs::read(f.disk.source.join("src/lib.rs")).unwrap();
+        let cp = wash.journal().view().unwrap().journal;
+        let review = wash
+            .review(
+                cp,
+                &actor(),
+                ReviewDecision::ApproveExport,
+                vec![],
+                &mut clock,
+                || false,
+            )
+            .unwrap();
+        assert_eq!(
+            wash.journal().view().unwrap().writer.stage,
+            Stage::AwaitingReview
+        );
+        let path = f.disk.root.join("exported");
+        let token = wash.destination_token(&path).unwrap();
+        let grant = export_grant(&f, &review, token);
+        let cp = wash.journal().view().unwrap().journal;
+        let published = wash
+            .export(
+                ExportRequest {
+                    expected: cp,
+                    session: &actor(),
+                    grant: &grant,
+                    destination: &path,
+                    registry: &f.registry,
+                },
+                &mut clock,
+                || false,
+            )
+            .unwrap();
+        let proof = crate::export::verify::inspect(published.path(), true).unwrap();
+        assert!(proof.source_verified && proof.record_consistency && proof.receipt_verified);
+        assert!(!proof.full_history_replayable);
+        assert_eq!(proof.receipt_ref, Some(published.receipt().reference()));
+        assert_eq!(
+            wash.journal().view().unwrap().outcome,
+            Some(Outcome::Exported)
+        );
+        assert_eq!(
+            std::fs::read(f.disk.source.join("src/lib.rs")).unwrap(),
+            original
+        );
+        let output = std::fs::read_to_string(path.join("source/src/lib.rs")).unwrap();
+        assert!(!output.contains("Generated by Sample"));
+        assert!(output.contains("Copyright Example"));
+        let manifest: StoredRecord<crate::domain::records::ExportManifestPayload> =
+            crate::domain::identity::decode_json(
+                &std::fs::read(path.join("evidence/export-manifest.json")).unwrap(),
+            )
+            .unwrap();
+        assert!(
+            !manifest
+                .record()
+                .payload()
+                .records
+                .contains(&manifest.reference())
+        );
+        assert!(
+            !manifest
+                .record()
+                .payload()
+                .records
+                .contains(&published.receipt().reference())
+        );
+        let original_hash = crate::domain::identity::Digest::of_bytes(&original);
+        assert!(
+            !path
+                .join(format!(
+                    "evidence/blobs/sha256/{}",
+                    crate::export::bundle::hex(original_hash)
+                ))
+                .exists()
+        );
+        let view = wash.journal().view().unwrap();
+        drop(wash);
+        let reopened = SqliteJournal::open(&f.disk.state, Some(view.journal)).unwrap();
+        assert_eq!(reopened.view().unwrap().outcome, Some(Outcome::Exported));
+        std::fs::set_permissions(
+            path.join("source/src/lib.rs"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .unwrap();
+        std::fs::write(path.join("source/src/lib.rs"), b"tampered").unwrap();
+        assert!(crate::export::verify::inspect(&path, true).is_err());
+    }
+    #[test]
+    fn review_reject_and_rework_have_distinct_lifecycle_and_never_publish() {
+        use crate::domain::records::ReviewDecision;
+        for decision in [ReviewDecision::Reject, ReviewDecision::Rework] {
+            let (f, mut wash, mut clock) = reviewed();
+            let cp = wash.journal().view().unwrap().journal;
+            let mut other = actor();
+            other.subject = "other".into();
+            assert!(
+                wash.review(cp, &other, decision, vec![], &mut clock, || false)
+                    .is_err()
+            );
+            wash.review(cp, &actor(), decision, vec![], &mut clock, || false)
+                .unwrap();
+            let view = wash.journal().view().unwrap();
+            if decision == ReviewDecision::Reject {
+                assert_eq!(view.outcome, Some(Outcome::Cancelled));
+            } else {
+                assert_eq!(view.writer.stage, Stage::Planning);
+                assert_eq!(view.outcome, None);
+            }
+            assert!(!f.disk.root.join("exported").exists());
+        }
+    }
+    #[test]
+    fn export_rejects_stale_checkpoint_wrong_destination_missing_review_and_revocation() {
+        use crate::domain::records::{ReviewDecision, RevocationPayload};
+        use crate::ports::store::MutationJournal;
+        for mode in 0..5 {
+            let (f, mut wash, mut clock) = reviewed();
+            let stale = wash.journal().view().unwrap().journal;
+            let review = wash
+                .review(
+                    stale,
+                    &actor(),
+                    ReviewDecision::ApproveExport,
+                    vec![],
+                    &mut clock,
+                    || false,
+                )
+                .unwrap();
+            let path = f.disk.root.join("exported");
+            let grant = export_grant(&f, &review, wash.destination_token(&path).unwrap());
+            if mode == 4 {
+                wash.review(
+                    wash.journal().view().unwrap().journal,
+                    &actor(),
+                    ReviewDecision::ApproveExport,
+                    vec!["Revised approval".into()],
+                    &mut clock,
+                    || false,
+                )
+                .unwrap();
+            }
+            if mode == 2 {
+                let rev = StoredRecord::new(
+                    RecordEnvelope::new(
+                        id(94),
+                        run_id(),
+                        clock().wall,
+                        None,
+                        RevocationPayload {
+                            authorization_ref: f.grant.reference(),
+                            actor: actor(),
+                            reason_code: BuiltinReason::Cancelled.into(),
+                        },
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+                wash.journal.append_revocation(&rev).unwrap();
+            }
+            let cp = if mode == 0 {
+                stale
+            } else {
+                wash.journal().view().unwrap().journal
+            };
+            let target = if mode == 1 {
+                f.disk.root.join("elsewhere")
+            } else {
+                path.clone()
+            };
+            if mode == 3 {
+                std::fs::create_dir(&path).unwrap();
+            }
+            assert!(
+                wash.export(
+                    ExportRequest {
+                        expected: cp,
+                        session: &actor(),
+                        grant: &grant,
+                        destination: &target,
+                        registry: &f.registry
+                    },
+                    &mut clock,
+                    || false
+                )
+                .is_err(),
+                "case {mode}"
+            );
+            assert!(!path.join("source").exists());
+            assert_ne!(
+                wash.journal().view().unwrap().outcome,
+                Some(Outcome::Exported)
+            );
+        }
+    }
+    #[test]
+    fn export_cancellation_after_preparation_is_incomplete_and_never_accepted() {
+        use crate::domain::records::ReviewDecision;
+        let (f, mut wash, mut clock) = reviewed();
+        let review = wash
+            .review(
+                wash.journal().view().unwrap().journal,
+                &actor(),
+                ReviewDecision::ApproveExport,
+                vec![],
+                &mut clock,
+                || false,
+            )
+            .unwrap();
+        let path = f.disk.root.join("exported");
+        let grant = export_grant(&f, &review, wash.destination_token(&path).unwrap());
+        let mut n = 0;
+        let result = wash.export(
+            ExportRequest {
+                expected: wash.journal().view().unwrap().journal,
+                session: &actor(),
+                grant: &grant,
+                destination: &path,
+                registry: &f.registry,
+            },
+            &mut clock,
+            || {
+                n += 1;
+                n >= 4
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            wash.journal().view().unwrap().outcome,
+            Some(Outcome::Incomplete)
+        );
+        assert!(!path.exists());
+    }
+    fn exported() -> (
+        Fixture,
+        Box<PreparedWash>,
+        crate::export::publish::PublishedExport,
+    ) {
+        let (f, mut wash, mut clock) = reviewed();
+        let review = wash
+            .review(
+                wash.journal().view().unwrap().journal,
+                &actor(),
+                crate::domain::records::ReviewDecision::ApproveExport,
+                vec![],
+                &mut clock,
+                || false,
+            )
+            .unwrap();
+        let path = f.disk.root.join("exported");
+        let grant = export_grant(&f, &review, wash.destination_token(&path).unwrap());
+        let published = wash
+            .export(
+                ExportRequest {
+                    expected: wash.journal().view().unwrap().journal,
+                    session: &actor(),
+                    grant: &grant,
+                    destination: &path,
+                    registry: &f.registry,
+                },
+                &mut clock,
+                || false,
+            )
+            .unwrap();
+        (f, wash, published)
+    }
+    #[test]
+    fn offline_verifier_rejects_missing_receipt_required_blob_extra_file_directory_and_exec_bit() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_f, _wash, published) = exported();
+        let path = published.path();
+        let receipt_path = path.join("evidence/export-receipt.json");
+        let bytes = std::fs::read(&receipt_path).unwrap();
+        std::fs::remove_file(&receipt_path).unwrap();
+        assert!(crate::export::verify::inspect(path, true).is_err());
+        assert!(
+            !crate::export::verify::inspect(path, false)
+                .unwrap()
+                .receipt_verified
+        );
+        std::fs::write(&receipt_path, &bytes).unwrap();
+        let manifest: StoredRecord<crate::domain::records::ExportManifestPayload> =
+            crate::domain::identity::decode_json(
+                &std::fs::read(path.join("evidence/export-manifest.json")).unwrap(),
+            )
+            .unwrap();
+        let a = &manifest.record().payload().attachments[0];
+        let member = path.join(format!(
+            "evidence/blobs/sha256/{}",
+            crate::export::bundle::hex(a.blob.digest)
+        ));
+        let data = std::fs::read(&member).unwrap();
+        std::fs::remove_file(&member).unwrap();
+        assert!(crate::export::verify::inspect(path, true).is_err());
+        std::fs::write(&member, data).unwrap();
+        std::fs::write(path.join("extra"), b"unlisted").unwrap();
+        assert!(crate::export::verify::inspect(path, true).is_err());
+        std::fs::remove_file(path.join("extra")).unwrap();
+        std::fs::create_dir(path.join("extra")).unwrap();
+        assert!(crate::export::verify::inspect(path, true).is_err());
+        std::fs::remove_dir(path.join("extra")).unwrap();
+        let source = path.join("source/src/lib.rs");
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(crate::export::verify::inspect(path, true).is_err());
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let record = path.join(format!(
+            "evidence/records/{}.json",
+            manifest.record().payload().records[0].record_id
+        ));
+        let data = std::fs::read(&record).unwrap();
+        std::fs::remove_file(&record).unwrap();
+        assert!(crate::export::verify::inspect(path, true).is_err());
+        std::fs::write(record, data).unwrap();
+        assert!(crate::export::verify::inspect(path, true).is_ok());
+    }
+    #[test]
+    fn publication_interrupted_after_rename_never_creates_an_accepted_export() {
+        let (f, mut wash, mut clock) = reviewed();
+        let review = wash
+            .review(
+                wash.journal().view().unwrap().journal,
+                &actor(),
+                crate::domain::records::ReviewDecision::ApproveExport,
+                vec![],
+                &mut clock,
+                || false,
+            )
+            .unwrap();
+        let path = f.disk.root.join("exported");
+        let grant = export_grant(&f, &review, wash.destination_token(&path).unwrap());
+        let result = wash.export(
+            ExportRequest {
+                expected: wash.journal().view().unwrap().journal,
+                session: &actor(),
+                grant: &grant,
+                destination: &path,
+                registry: &f.registry,
+            },
+            &mut clock,
+            || path.exists(),
+        );
+        assert!(result.is_err());
+        assert!(path.join("source").is_dir());
+        assert!(!path.join("evidence/export-receipt.json").exists());
+        assert!(crate::export::verify::inspect(&path, true).is_err());
+        assert_eq!(
+            wash.journal().view().unwrap().outcome,
+            Some(Outcome::Incomplete)
+        );
+        let cp = wash.journal().view().unwrap().journal;
+        drop(wash);
+        assert_eq!(
+            SqliteJournal::open(&f.disk.state, Some(cp))
+                .unwrap()
+                .view()
+                .unwrap()
+                .outcome,
+            Some(Outcome::Incomplete)
+        );
+    }
+    #[test]
+    fn reopening_prepared_export_quarantines_without_repeating_publication() {
+        use crate::domain::identity::{OperationId, RecordId};
+        let (f, mut wash, mut clock) = reviewed();
+        let review = wash
+            .review(
+                wash.journal().view().unwrap().journal,
+                &actor(),
+                crate::domain::records::ReviewDecision::ApproveExport,
+                vec![],
+                &mut clock,
+                || false,
+            )
+            .unwrap();
+        let path = f.disk.root.join("exported");
+        let grant = export_grant(&f, &review, wash.destination_token(&path).unwrap());
+        let cp = wash
+            .journal
+            .authorize_export(
+                wash.journal().view().unwrap().journal,
+                &grant,
+                &actor(),
+                clock().wall,
+            )
+            .unwrap();
+        let h = wash.journal.history().unwrap();
+        let bundle = crate::export::bundle::build(
+            &h,
+            &f.registry,
+            review.reference(),
+            grant.reference(),
+            RecordId::from_random_bytes([130; 16]),
+            clock().wall,
+            |d| wash.journal.blob(d),
+        )
+        .unwrap();
+        wash.journal
+            .prepare_export(
+                cp,
+                &bundle.manifest,
+                OperationId::from_random_bytes([131; 16]),
+                clock().wall,
+            )
+            .unwrap();
+        let cp = wash.journal().view().unwrap().journal;
+        drop(wash);
+        let reopened = SqliteJournal::open(&f.disk.state, Some(cp)).unwrap();
+        assert_eq!(reopened.view().unwrap().outcome, Some(Outcome::Incomplete));
+        assert!(reopened.view().unwrap().quarantined);
+        assert!(!path.exists());
     }
 }
 

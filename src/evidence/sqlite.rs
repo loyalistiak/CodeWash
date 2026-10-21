@@ -3,7 +3,8 @@
 //! DELETE/EXTRA and foreign keys are verified at startup. Blobs precede database
 //! references; records, event completion, usage and candidate projection commit
 //! together. A reopened nonterminal run is closed INCOMPLETE, never resumed.
-//! Host/filesystem qualification and accepted export remain separate work.
+//! Accepted export additionally requires verified publication and its durable
+//! receipt. Interrupted processing is quarantined rather than replayed.
 #![cfg_attr(
     not(test),
     expect(dead_code, reason = "Foreground storage wiring is pending.")
@@ -1005,6 +1006,218 @@ impl SqliteJournal {
         self.validate()?;
         Ok(self.view.clone())
     }
+    pub fn history(&self) -> Result<History, IdentityError> {
+        self.validate()
+    }
+    /// A serialized effect holds this sole writer immutably. Recheck its lease
+    /// and persisted checkpoint without rehashing every immutable blob per file.
+    pub fn unchanged(&self, expected: Checkpoint) -> Result<(), IdentityError> {
+        self.check_files()?;
+        if self.view.journal != expected || Self::saved_view(&self.db)? != self.view {
+            return Err(invalid(
+                "writer checkpoint changed during serialized export",
+            ));
+        }
+        Ok(())
+    }
+    pub fn blob(&self, hash: crate::domain::identity::Digest) -> Result<Vec<u8>, IdentityError> {
+        self.check_files()?;
+        self.blobs.read(hash)
+    }
+    pub fn record_review(
+        &mut self,
+        expected: Checkpoint,
+        review: &StoredRecord<crate::domain::records::ReviewPayload>,
+        session: &crate::domain::records::Actor,
+        at: Timestamp,
+    ) -> Result<(), IdentityError> {
+        use crate::domain::records::ReviewDecision;
+        let mut h = self.wash_checkpoint(expected, Stage::AwaitingReview)?;
+        let p = review.record().payload();
+        if p.reviewer != *session
+            || p.artifact_hash != self.view.writer.active_artifact
+            || review.record().recorded_at() != at
+        {
+            return Err(invalid("stale review or session binding"));
+        }
+        let expected_payload =
+            crate::review::summary::build(&h, session.clone(), p.decision, p.limitations.clone())?;
+        if *p != expected_payload {
+            return Err(invalid(
+                "review bindings differ from the displayed current candidate",
+            ));
+        }
+        Self::merge(
+            &mut h,
+            EvidenceBatch {
+                records: vec![RecordObject::new(review)?],
+                ..Default::default()
+            },
+        )?;
+        Self::add_at(&mut h, vec![review.reference()], at)?;
+        match p.decision {
+            ReviewDecision::ApproveExport => {}
+            ReviewDecision::Rework => Self::transition_at(
+                &mut h,
+                Transition::new(Some(Stage::AwaitingReview), Stage::Planning, None, None)
+                    .map_err(|_| invalid("invalid rework transition"))?,
+                vec![review.reference()],
+                at,
+            )?,
+            ReviewDecision::Reject => Self::transition_at(
+                &mut h,
+                Transition::new(
+                    Some(Stage::AwaitingReview),
+                    Stage::Terminal,
+                    Some(Outcome::Cancelled),
+                    Some(crate::domain::error::BuiltinReason::Cancelled.into()),
+                )
+                .map_err(|_| invalid("invalid rejected review transition"))?,
+                vec![review.reference()],
+                at,
+            )?,
+        }
+        self.commit(h, WriteKind::Other)
+    }
+    pub fn authorize_export(
+        &mut self,
+        expected: Checkpoint,
+        grant: &StoredRecord<AuthorizationPayload>,
+        session: &crate::domain::records::Actor,
+        at: Timestamp,
+    ) -> Result<Checkpoint, IdentityError> {
+        let mut h = self.wash_checkpoint(expected, Stage::AwaitingReview)?;
+        let p = grant.record().payload();
+        let review_ref = p
+            .bindings
+            .review_ref
+            .ok_or(invalid("export grant omits review"))?;
+        let latest = h
+            .events
+            .iter()
+            .rev()
+            .flat_map(|e| e.event().record_refs().iter())
+            .find(|r| matches!(h.resolve(**r), Ok(RecordObject::Review(_))))
+            .copied();
+        if latest != Some(review_ref)
+            || p.bindings.artifact_hash != Some(self.view.writer.active_artifact)
+            || grant.record().recorded_at() > at
+        {
+            return Err(invalid("export grant targets stale approval"));
+        }
+        Self::merge(
+            &mut h,
+            EvidenceBatch {
+                records: vec![RecordObject::new(grant)?],
+                ..Default::default()
+            },
+        )?;
+        let token = p
+            .bindings
+            .destination_token
+            .as_deref()
+            .ok_or(invalid("export grant omits destination"))?;
+        crate::review::binding::export_authority(
+            &h,
+            review_ref,
+            grant.reference(),
+            session,
+            token,
+            at,
+        )?;
+        Self::add_at(&mut h, vec![grant.reference()], at)?;
+        let mut refs = vec![review_ref, grant.reference()];
+        refs.sort_by_key(|r| r.record_id);
+        Self::transition_at(
+            &mut h,
+            Transition::new(Some(Stage::AwaitingReview), Stage::Exporting, None, None)
+                .map_err(|_| invalid("invalid export transition"))?,
+            refs,
+            at,
+        )?;
+        self.commit(h, WriteKind::Other)?;
+        Ok(self.view.journal)
+    }
+    pub fn prepare_export(
+        &mut self,
+        expected: Checkpoint,
+        manifest: &StoredRecord<crate::domain::records::ExportManifestPayload>,
+        operation: OperationId,
+        at: Timestamp,
+    ) -> Result<(), IdentityError> {
+        let mut h = self.wash_checkpoint(expected, Stage::Exporting)?;
+        if manifest.record().payload().evidence_checkpoint != expected
+            || manifest.record().recorded_at() > at
+        {
+            return Err(invalid("export manifest checkpoint is stale"));
+        }
+        Self::merge(
+            &mut h,
+            EvidenceBatch {
+                records: vec![RecordObject::new(manifest)?],
+                ..Default::default()
+            },
+        )?;
+        Self::add_at(&mut h, vec![manifest.reference()], at)?;
+        journal::append(
+            &mut h,
+            EventData {
+                event_type: EventType::ExportPrepared,
+                operation_id: Some(operation),
+                record_refs: vec![manifest.reference()],
+                transition: None,
+            },
+            at,
+        )?;
+        self.commit(h, WriteKind::Other)
+    }
+    pub fn complete_export(
+        &mut self,
+        published: &crate::export::publish::PublishedExport,
+        at: Timestamp,
+    ) -> Result<(), IdentityError> {
+        self.writable()?;
+        let mut h = self.validate()?;
+        let receipt = published.receipt();
+        let p = receipt.record().payload();
+        if self.view.writer.stage != Stage::Exporting
+            || self.view.writer.unfinished_operation != Some(p.operation_id)
+            || p.verified_at > at
+        {
+            return Err(invalid("publication does not match the pending export"));
+        }
+        published.verify()?;
+        Self::merge(
+            &mut h,
+            EvidenceBatch {
+                records: vec![RecordObject::new(receipt)?],
+                ..Default::default()
+            },
+        )?;
+        journal::append(
+            &mut h,
+            EventData {
+                event_type: EventType::ExportPublished,
+                operation_id: Some(p.operation_id),
+                record_refs: vec![receipt.reference()],
+                transition: None,
+            },
+            at,
+        )?;
+        Self::transition_at(
+            &mut h,
+            Transition::new(
+                Some(Stage::Exporting),
+                Stage::Terminal,
+                Some(Outcome::Exported),
+                None,
+            )
+            .map_err(|_| invalid("invalid completed export transition"))?,
+            vec![receipt.reference()],
+            at,
+        )?;
+        self.commit(h, WriteKind::Other)
+    }
     pub fn events(&self) -> Result<Vec<StoredEvent>, IdentityError> {
         Ok(self.validate()?.events)
     }
@@ -1038,8 +1251,10 @@ impl SqliteJournal {
                 .events
                 .iter()
                 .find(|e| {
-                    e.event().event_type() == EventType::MutationIntent
-                        && e.event().operation_id() == Some(op)
+                    matches!(
+                        e.event().event_type(),
+                        EventType::MutationIntent | EventType::ExportPrepared
+                    ) && e.event().operation_id() == Some(op)
                 })
                 .ok_or(invalid("unfinished operation has no intent"))?
                 .event_hash();
@@ -1114,7 +1329,7 @@ impl MutationJournal for SqliteJournal {
             })
             .collect())
     }
-    fn begin(&mut self, intent: &MutationIntent) -> Result<(), IdentityError> {
+    fn begin(&mut self, intent: &MutationIntent, at: Timestamp) -> Result<(), IdentityError> {
         self.writable()?;
         let mut h = self.validate()?;
         h.verify_intent(intent)?;
@@ -1134,7 +1349,7 @@ impl MutationJournal for SqliteJournal {
                 record_refs: journal::intent_refs(intent),
                 transition: None,
             },
-            journal::now()?,
+            at,
         )?;
         self.commit(h, WriteKind::Intent)
     }

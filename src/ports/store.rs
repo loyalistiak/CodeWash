@@ -10,7 +10,7 @@
 )]
 use crate::{
     domain::{
-        identity::{Digest, IdentityError, OperationId, RecordRef, RunId, UInt},
+        identity::{Digest, IdentityError, OperationId, RecordRef, RunId, Timestamp, UInt},
         lifecycle::Stage,
         records::{RevocationPayload, StoredRecord, TransformationPayload},
     },
@@ -47,8 +47,9 @@ pub trait MutationJournal {
     fn checkpoint(&self) -> Result<WriterCheckpoint, IdentityError>;
     fn revocations(&self) -> Result<Vec<StoredRecord<RevocationPayload>>, IdentityError>;
     /// Commit the immutable grant, plan, decisions, and their dependency closure;
+    /// The supplied time is the Coordinator's checked clock observation.
     /// delegated CHANGE also records its exact parent RUN grant in RECORDS_ADDED.
-    fn begin(&mut self, intent: &MutationIntent) -> Result<(), IdentityError>;
+    fn begin(&mut self, intent: &MutationIntent, at: Timestamp) -> Result<(), IdentityError>;
     /// Atomically close the intent, account applied usage, promote the candidate,
     /// and journal the transition to VALIDATING with its bound evidence.
     fn promote(

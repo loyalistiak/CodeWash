@@ -1,6 +1,10 @@
-//! Entry point for the isolated model transport.
-
+//! One-request transport inside the managed inference namespace.
 fn main() -> std::process::ExitCode {
-    eprintln!("The CodeWash model bridge is not available in this development build.");
-    std::process::ExitCode::from(2)
+    match codewash::bridge::run_stdio() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("CodeWash model bridge: {error}");
+            std::process::ExitCode::from(2)
+        }
+    }
 }
