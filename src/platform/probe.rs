@@ -143,7 +143,15 @@ pub fn inventory() -> Result<Vec<Component>, String> {
     TOOLS
         .into_iter()
         .map(|name| {
-            let path = PathBuf::from(format!("/opt/cw/bin/{name}"));
+            // GCC finds its support files relative to its installed location.
+            // Resolve the image's compiler tools without relocating them.
+            let path = if matches!(name, "ar" | "as" | "cc" | "ld") {
+                PathBuf::from(format!("/usr/bin/{name}"))
+                    .canonicalize()
+                    .map_err(|_| "compiler tool unavailable")?
+            } else {
+                PathBuf::from(format!("/opt/cw/bin/{name}"))
+            };
             let metadata = fs::symlink_metadata(&path).map_err(|_| "tool unavailable")?;
             if !metadata.is_file()
                 || metadata.file_type().is_symlink()

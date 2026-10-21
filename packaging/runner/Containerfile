@@ -6,7 +6,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY toolchain/ /opt/cw/
 COPY cargo-deny /opt/cw/bin/cargo-deny
 COPY codewash-probe /opt/cw/bin/codewash-probe
-RUN for tool in ar as cc ld cp env sleep; do \
+RUN for tool in cp env sleep; do \
       cp -L "$(command -v "$tool")" "/opt/cw/bin/$tool"; \
     done \
     && chown root:root /opt/cw/bin/codewash-probe \

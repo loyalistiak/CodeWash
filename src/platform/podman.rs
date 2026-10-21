@@ -704,7 +704,7 @@ impl<'a> PodmanRunner<'a> {
                     id.clone(),
                     "/opt/cw/bin/env".into(),
                     "-i".into(),
-                    "PATH=/opt/cw/bin".into(),
+                    "PATH=/opt/cw/bin:/usr/bin:/bin".into(),
                     "HOME=/cw/scratch".into(),
                     "TMPDIR=/cw/scratch".into(),
                     "CARGO_HOME=/cw/scratch/cargo".into(),
