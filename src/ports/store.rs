@@ -34,7 +34,8 @@ pub struct MutationIntent {
 pub struct WriterCheckpoint {
     pub run_id: RunId,
     pub stage: Stage,
-    pub active_artifact: Digest,
+    #[serde(deserialize_with = "crate::domain::validation::nullable")]
+    pub active_artifact: Option<Digest>,
     pub unfinished_operation: Option<OperationId>,
     pub applied_files: UInt,
     pub applied_replacement_bytes: UInt,

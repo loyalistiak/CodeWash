@@ -656,6 +656,151 @@ impl SqliteJournal {
         )?;
         self.commit(h, WriteKind::Other)
     }
+    /// Persist source admission before reading bytes. The writer lease is kept
+    /// by the same foreground owner from PREPARING through capture completion.
+    pub fn begin_capture(
+        &mut self,
+        grant: Option<&StoredRecord<AuthorizationPayload>>,
+        at: Timestamp,
+    ) -> Result<(), IdentityError> {
+        self.writable()?;
+        let mut h = self.validate()?;
+        if self.view.writer.stage != Stage::Preparing || self.view.writer.active_artifact.is_some()
+        {
+            return Err(invalid("capture requires the original preparing owner"));
+        }
+        if let Some(grant) = grant {
+            Self::merge(
+                &mut h,
+                EvidenceBatch {
+                    records: vec![RecordObject::new(grant)?],
+                    ..Default::default()
+                },
+            )?;
+            Self::add_at(&mut h, vec![grant.reference()], at)?;
+        }
+        Self::transition_at(
+            &mut h,
+            Transition::new(Some(Stage::Preparing), Stage::Capturing, None, None)
+                .map_err(|_| invalid("capture transition failed"))?,
+            vec![],
+            at,
+        )?;
+        self.commit(h, WriteKind::Other)
+    }
+    pub fn complete_capture(
+        &mut self,
+        batch: EvidenceBatch,
+        at: Timestamp,
+    ) -> Result<(), IdentityError> {
+        self.writable()?;
+        let mut h = self.validate()?;
+        if self.view.writer.stage != Stage::Capturing
+            || self.view.writer.active_artifact.is_some()
+            || batch
+                .records
+                .iter()
+                .filter(|r| matches!(r, RecordObject::Capture(_)))
+                .count()
+                != 1
+        {
+            return Err(invalid("capture completion requires one stable source"));
+        }
+        for (hash, bytes) in &batch.blobs {
+            self.blobs.put(*hash, bytes)?;
+        }
+        let refs = batch.records.iter().map(RecordObject::reference).collect();
+        Self::merge(&mut h, batch)?;
+        Self::add_at(&mut h, refs, at)?;
+        Self::transition_at(
+            &mut h,
+            Transition::new(Some(Stage::Capturing), Stage::Analyzing, None, None)
+                .map_err(|_| invalid("analysis transition failed"))?,
+            vec![],
+            at,
+        )?;
+        self.commit(h, WriteKind::Other)
+    }
+    /// A controlled stop can finish before a secondary revocation client gets
+    /// the writer lease. Retain that observation without resuming the run or
+    /// changing its already recorded terminal outcome.
+    pub fn record_stopped_revocation(
+        &mut self,
+        revocation: &StoredRecord<RevocationPayload>,
+    ) -> Result<(), IdentityError> {
+        let mut h = self.validate()?;
+        if self.view.writer.stage != Stage::Terminal
+            || matches!(
+                self.view.outcome,
+                Some(Outcome::Exported | Outcome::Inspected)
+            )
+            || self.view.writer.unfinished_operation.is_some()
+        {
+            return Err(invalid("revocation observation requires a stopped run"));
+        }
+        revocation.verify_reference(&revocation.reference(), h.run_id)?;
+        let p = revocation.record().payload();
+        let owner = h
+            .records
+            .values()
+            .find_map(|r| {
+                if let RecordObject::Run(r) = r {
+                    Some(&r.record().payload().requested_by)
+                } else {
+                    None
+                }
+            })
+            .ok_or(invalid("run owner missing"))?;
+        if &p.actor != owner
+            || !matches!(
+                h.resolve(p.authorization_ref),
+                Ok(RecordObject::Authorization(_))
+            )
+        {
+            return Err(invalid("stopped revocation owner or grant differs"));
+        }
+        Self::merge(
+            &mut h,
+            EvidenceBatch {
+                records: vec![RecordObject::new(revocation)?],
+                ..Default::default()
+            },
+        )?;
+        Self::add_at(
+            &mut h,
+            vec![revocation.reference()],
+            revocation.record().recorded_at(),
+        )?;
+        self.commit(h, WriteKind::Other)
+    }
+    pub fn stop_source(
+        &mut self,
+        outcome: Outcome,
+        reason: ReasonCode,
+        at: Timestamp,
+    ) -> Result<(), IdentityError> {
+        self.writable()?;
+        let mut h = self.validate()?;
+        if !matches!(self.view.writer.stage, Stage::Preparing | Stage::Capturing)
+            || self.view.writer.active_artifact.is_some()
+            || matches!(outcome, Outcome::Inspected | Outcome::Exported)
+        {
+            return Err(invalid("source stop requires a pre-capture run"));
+        }
+        Self::transition_at(
+            &mut h,
+            Transition::new(
+                Some(self.view.writer.stage),
+                Stage::Terminal,
+                Some(outcome),
+                Some(reason),
+            )
+            .map_err(|_| invalid("source stop transition failed"))?,
+            vec![],
+            at,
+        )?;
+        self.commit(h, WriteKind::Other)
+    }
     fn wash_checkpoint(
         &self,
         expected: Checkpoint,
@@ -734,7 +879,7 @@ impl SqliteJournal {
             .find(|r| matches!(h.resolve(**r), Ok(RecordObject::Plan(_))))
             .copied();
         let previous = plan.record().payload().previous_plan_ref;
-        if plan.record().payload().input_artifact_hash != self.view.writer.active_artifact
+        if Some(plan.record().payload().input_artifact_hash) != self.view.writer.active_artifact
             || plan.record().recorded_at() > at
             || if stage == Stage::Planning {
                 previous != latest || previous.is_none()
@@ -818,7 +963,7 @@ impl SqliteJournal {
         let proposed = h.plan(plan)?.record().payload();
         if p.grant_kind != GrantKind::Change
             || p.bindings.plan_ref != Some(plan)
-            || p.bindings.artifact_hash != Some(self.view.writer.active_artifact)
+            || p.bindings.artifact_hash != self.view.writer.active_artifact
             || p.policy_ref != proposed.policy_ref
             || grant.record().recorded_at() > at
         {
@@ -921,7 +1066,8 @@ impl SqliteJournal {
         let mut h = self.wash_checkpoint(expected, stage)?;
         call.verify_reference(&call.reference(), h.run_id)?;
         if call.record().recorded_at() > at
-            || call.record().payload().context_artifact_hash != self.view.writer.active_artifact
+            || Some(call.record().payload().context_artifact_hash)
+                != self.view.writer.active_artifact
         {
             return Err(invalid("model observation is stale"));
         }
@@ -979,7 +1125,7 @@ impl SqliteJournal {
                 .record()
                 .payload()
                 .artifact_hash
-                .is_some_and(|hash| hash != self.view.writer.active_artifact)
+                .is_some_and(|hash| Some(hash) != self.view.writer.active_artifact)
         {
             return Err(invalid(
                 "validation report time/artifact differs from the current phase",
@@ -1044,7 +1190,7 @@ impl SqliteJournal {
             || c.record().payload().aggregate != Aggregate::Pass
             || p.record().payload().environment != b.record().payload().environment
             || b.record().payload().environment != c.record().payload().environment
-            || compared.artifact() != self.view.writer.active_artifact
+            || Some(compared.artifact()) != self.view.writer.active_artifact
             || c.record().payload().artifact_hash != Some(compared.artifact())
         {
             return Err(invalid(
@@ -1173,7 +1319,7 @@ impl SqliteJournal {
         let mut h = self.wash_checkpoint(expected, Stage::AwaitingReview)?;
         let p = review.record().payload();
         if p.reviewer != *session
-            || p.artifact_hash != self.view.writer.active_artifact
+            || Some(p.artifact_hash) != self.view.writer.active_artifact
             || review.record().recorded_at() != at
         {
             return Err(invalid("stale review or session binding"));
@@ -1238,7 +1384,7 @@ impl SqliteJournal {
             .find(|r| matches!(h.resolve(**r), Ok(RecordObject::Review(_))))
             .copied();
         if latest != Some(review_ref)
-            || p.bindings.artifact_hash != Some(self.view.writer.active_artifact)
+            || p.bindings.artifact_hash != self.view.writer.active_artifact
             || grant.record().recorded_at() > at
         {
             return Err(invalid("export grant targets stale approval"));
@@ -1688,7 +1834,7 @@ impl MutationJournal for SqliteJournal {
         h.verify_intent(intent)?;
         if self.view.writer.stage != Stage::Transforming
             || self.view.writer.unfinished_operation.is_some()
-            || self.view.writer.active_artifact != intent.input_hash
+            || self.view.writer.active_artifact != Some(intent.input_hash)
             || h.intents.contains_key(&intent.operation_id)
         {
             return Err(invalid("duplicate, stale or out-of-stage mutation intent"));

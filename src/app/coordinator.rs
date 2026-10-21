@@ -129,6 +129,7 @@ pub fn inspect_controlled(
 ) -> Result<Inspection, IdentityError> {
     let budget = RefCell::new(RunBudget::new(r.run, r.policy)?);
     let mut result = capture_run(
+        None,
         &r,
         RunMode::Inspect,
         None,
@@ -139,7 +140,56 @@ pub fn inspect_controlled(
     result.journal.finish_inspection(budget.borrow().at())?;
     Ok(result)
 }
+/// Retain the exact request and policy before authority waits or source reads.
+pub fn prepare_source(r: &SourceRequest<'_>) -> Result<SqliteJournal, IdentityError> {
+    r.run.verify()?;
+    let run_id = r.run.record().run_id();
+    r.policy
+        .verify_reference(&r.run.record().payload().policy_ref, run_id)?;
+    if r.run.record().payload().requested_by != *r.session
+        || r.session.kind != ActorKind::Human
+        || r.session.identity_basis != ActorBasis::LocalSession
+        || r.policy.record().payload().configuration() != r.compiled.configuration()
+    {
+        return Err(invalid("preparing request identity or policy differs"));
+    }
+    let mut records = r
+        .policy_sources
+        .iter()
+        .map(RecordObject::new)
+        .collect::<Result<Vec<_>, _>>()?;
+    records.push(RecordObject::new(r.policy)?);
+    records.push(RecordObject::new(r.run)?);
+    let mut h = History {
+        run_id,
+        mode: r.run.record().payload().mode,
+        records: BTreeMap::new(),
+        manifests: BTreeMap::new(),
+        intents: BTreeMap::new(),
+        events: vec![],
+    };
+    let at = r.run.record().recorded_at();
+    state_event(&mut h, None, Stage::Preparing, at)?;
+    add_event(&mut h, &records, at)?;
+    let checkpoint = h
+        .events
+        .last()
+        .ok_or(invalid("preparing checkpoint missing"))?
+        .checkpoint();
+    SqliteJournal::create(
+        r.evidence_root,
+        run_id,
+        h.mode,
+        EvidenceBatch {
+            records,
+            ..Default::default()
+        },
+        h.events,
+        checkpoint,
+    )
+}
 fn capture_run(
+    preparing: Option<SqliteJournal>,
     r: &SourceRequest<'_>,
     mode: RunMode,
     run_grant: Option<&StoredRecord<AuthorizationPayload>>,
@@ -178,6 +228,17 @@ fn capture_run(
     if source.starts_with(&evidence) || evidence.starts_with(&source) {
         return Err(invalid("inspection source and evidence must be disjoint"));
     }
+    let mut store = match preparing {
+        Some(store) => store,
+        None => prepare_source(r)?,
+    };
+    let history = store.history()?;
+    if history.run_id != run_id
+        || history.resolve(r.run.reference()).is_err()
+        || store.view()?.writer.stage != Stage::Preparing
+    {
+        return Err(invalid("preparing journal differs from source request"));
+    }
     let mut guard = || {
         budget
             .borrow_mut()
@@ -188,7 +249,16 @@ fn capture_run(
         }
         Ok(())
     };
-    guard()?;
+    if let Err(error) = guard() {
+        let (outcome, reason) = budget
+            .borrow()
+            .stopped()
+            .map_or((Outcome::Blocked, BuiltinReason::AuthExpired), |stop| {
+                (stop.outcome(), stop.reason())
+            });
+        store.stop_source(outcome, reason.into(), budget.borrow().at())?;
+        return Err(error);
+    }
     let limits = CaptureLimits {
         max_files: r
             .capture_limits
@@ -201,96 +271,77 @@ fn capture_run(
         max_entries: r.capture_limits.max_entries,
         max_depth: r.capture_limits.max_depth,
     };
-    let mut h = History {
-        run_id,
-        mode,
-        records: BTreeMap::new(),
-        manifests: BTreeMap::new(),
-        intents: BTreeMap::new(),
-        events: vec![],
+    store.begin_capture(run_grant, budget.borrow().at())?;
+    let captured = (|| {
+        let source = capture::capture(r.source, &request.requested_scope, &limits, &mut guard)?;
+        guard()?;
+        let capture_at = budget.borrow().at();
+        let capture = source.record(
+            run_id,
+            RecordId::from_random_bytes(journal::random_bytes()?),
+            capture_at,
+        )?;
+        let capture_object = RecordObject::new(&capture)?;
+        let mut records = vec![capture_object];
+        let analysis = analysis::analyze(&source, r.pack, &r.analysis_limits, &mut guard)?;
+        guard()?;
+        let analysis_at = budget.borrow().at();
+        let findings = analysis
+            .findings()
+            .iter()
+            .map(|f| {
+                StoredRecord::new(RecordEnvelope::new(
+                    RecordId::from_random_bytes(journal::random_bytes()?),
+                    run_id,
+                    analysis_at,
+                    None,
+                    f.payload().clone(),
+                )?)
+            })
+            .collect::<Result<Vec<_>, IdentityError>>()?;
+        let finding_objects = findings
+            .iter()
+            .map(RecordObject::new)
+            .collect::<Result<Vec<_>, _>>()?;
+        records.extend(finding_objects);
+        let mut blobs = source.blobs().clone();
+        blobs.insert(r.pack.digest(), r.pack.bytes().to_vec());
+        // Keep detector data in the verified attachment inventory, separate from
+        // the source manifest. Missing pack bytes then invalidate store read-back.
+        let pack_manifest = crate::domain::artifact::ArtifactManifest::new(vec![
+            crate::domain::artifact::Entry::from_bytes(
+                "detector-pack.json".parse()?,
+                r.pack.bytes(),
+                false,
+            ),
+        ])?;
+        Ok::<_, IdentityError>((
+            source,
+            analysis,
+            capture,
+            findings,
+            EvidenceBatch {
+                records,
+                manifests: vec![pack_manifest],
+                blobs,
+            },
+        ))
+    })();
+    let (source, analysis, capture, findings, mut batch) = match captured {
+        Ok(result) => result,
+        Err(error) => {
+            let (outcome, reason) = budget
+                .borrow()
+                .stopped()
+                .map_or((Outcome::Failed, BuiltinReason::OperationFailed), |stop| {
+                    (stop.outcome(), stop.reason())
+                });
+            store.stop_source(outcome, reason.into(), budget.borrow().at())?;
+            return Err(error);
+        }
     };
-    let mut records = r
-        .policy_sources
-        .iter()
-        .map(RecordObject::new)
-        .collect::<Result<Vec<_>, _>>()?;
-    records.push(RecordObject::new(r.policy)?);
-    records.push(RecordObject::new(r.run)?);
-    if let Some(grant) = run_grant {
-        records.push(RecordObject::new(grant)?);
-    }
-    state_event(&mut h, None, Stage::Preparing, r.run.record().recorded_at())?;
-    add_event(&mut h, &records, r.run.record().recorded_at())?;
-    state_event(
-        &mut h,
-        Some(Stage::Preparing),
-        Stage::Capturing,
-        r.run.record().recorded_at(),
-    )?;
-    let source = capture::capture(r.source, &request.requested_scope, &limits, &mut guard)?;
-    guard()?;
-    let capture_at = budget.borrow().at();
-    let capture = source.record(
-        run_id,
-        RecordId::from_random_bytes(journal::random_bytes()?),
-        capture_at,
-    )?;
-    let capture_object = RecordObject::new(&capture)?;
-    add_event(&mut h, std::slice::from_ref(&capture_object), capture_at)?;
-    records.push(capture_object);
-    state_event(&mut h, Some(Stage::Capturing), Stage::Analyzing, capture_at)?;
-    let analysis = analysis::analyze(&source, r.pack, &r.analysis_limits, &mut guard)?;
-    guard()?;
-    let analysis_at = budget.borrow().at();
-    let findings = analysis
-        .findings()
-        .iter()
-        .map(|f| {
-            StoredRecord::new(RecordEnvelope::new(
-                RecordId::from_random_bytes(journal::random_bytes()?),
-                run_id,
-                analysis_at,
-                None,
-                f.payload().clone(),
-            )?)
-        })
-        .collect::<Result<Vec<_>, IdentityError>>()?;
-    let finding_objects = findings
-        .iter()
-        .map(RecordObject::new)
-        .collect::<Result<Vec<_>, _>>()?;
-    if !finding_objects.is_empty() {
-        add_event(&mut h, &finding_objects, analysis_at)?;
-    }
-    records.extend(finding_objects);
-    let mut blobs = source.blobs().clone();
-    blobs.insert(r.pack.digest(), r.pack.bytes().to_vec());
-    // Keep detector data in the verified attachment inventory, separate from
-    // the source manifest. Missing pack bytes then invalidate store read-back.
-    let pack_manifest = crate::domain::artifact::ArtifactManifest::new(vec![
-        crate::domain::artifact::Entry::from_bytes(
-            "detector-pack.json".parse()?,
-            r.pack.bytes(),
-            false,
-        ),
-    ])?;
-    let checkpoint = h
-        .events
-        .last()
-        .ok_or_else(|| invalid("inspection journal is empty"))?
-        .checkpoint();
-    let mut store = SqliteJournal::create(
-        r.evidence_root,
-        run_id,
-        mode,
-        EvidenceBatch {
-            records,
-            manifests: vec![source.manifest().clone(), pack_manifest],
-            blobs,
-        },
-        h.events,
-        checkpoint,
-    )?;
+    batch.manifests.push(source.manifest().clone());
+    store.complete_capture(batch, budget.borrow().at())?;
     if let Err(error) = guard() {
         if mode == RunMode::Wash {
             close_wash(
@@ -417,6 +468,7 @@ pub fn prepare_wash(
     let staging = StagingRoot::new(input.evidence_root, input.source)
         .map_err(|_| invalid("private WASH staging root is unavailable"))?;
     let captured = capture_run(
+        None,
         input,
         RunMode::Wash,
         Some(grant),
@@ -820,6 +872,7 @@ pub struct ValidationProfiles {
     pub revision: String,
 }
 pub struct CheckedWashRequest<'a> {
+    pub preparing: Option<SqliteJournal>,
     pub source: SourceRequest<'a>,
     pub run_grant: &'a StoredRecord<AuthorizationPayload>,
     pub profiles: &'a ValidationProfiles,
@@ -928,7 +981,7 @@ pub fn prepare_checked_model_wash(
     prepare_checked_selected(r, Some(model), runner, clock, cancelled)
 }
 fn prepare_checked_selected(
-    r: CheckedWashRequest<'_>,
+    mut r: CheckedWashRequest<'_>,
     model: Option<ModelDispatch<'_>>,
     runner: &mut impl crate::ports::runner::RunnerPort,
     mut clock: impl FnMut() -> TimeObservation,
@@ -990,6 +1043,7 @@ fn prepare_checked_selected(
     let staging = StagingRoot::new(input.evidence_root, input.source)
         .map_err(|_| invalid("private WASH staging is unavailable"))?;
     let mut captured = capture_run(
+        r.preparing.take(),
         input,
         RunMode::Wash,
         Some(r.run_grant),
@@ -1442,7 +1496,7 @@ impl PreparedWash {
             .verify()
             .map_err(|_| invalid("candidate integrity failed before validation"))?;
         if view.writer.stage != Stage::Validating
-            || view.writer.active_artifact != r.applied.candidate.manifest().digest()?
+            || view.writer.active_artifact != Some(r.applied.candidate.manifest().digest()?)
             || r.validation.detector != r.pack.digest()
             || r.validation.plan.record().run_id() != self.run.record().run_id()
         {
@@ -1807,6 +1861,7 @@ mod validation_tests {
     ) -> CheckedWash {
         prepare_checked_wash(
             CheckedWashRequest {
+                preparing: None,
                 source: f.source_request(),
                 run_grant: &f.grant,
                 profiles: &f.profiles,
@@ -2005,6 +2060,7 @@ mod validation_tests {
             let mut clock = clock();
             let result = prepare_checked_model_wash(
                 CheckedWashRequest {
+                    preparing: None,
                     source: f.source_request(),
                     run_grant: &f.grant,
                     profiles: &f.profiles,
@@ -2254,7 +2310,7 @@ mod validation_tests {
             );
             assert_eq!(
                 wash.journal().view().unwrap().writer.active_artifact,
-                applied.candidate.manifest().digest().unwrap()
+                Some(applied.candidate.manifest().digest().unwrap())
             );
         }
     }
@@ -3213,6 +3269,95 @@ mod tests {
         }
     }
     #[test]
+    fn preparing_is_durable_without_reading_source_or_inventing_an_artifact() {
+        let f = Fixture::new();
+        let t = Temp::new();
+        std::os::unix::fs::symlink("/outside", t.source.join("unsupported")).unwrap();
+        let store = prepare_source(&f.request(&t)).unwrap();
+        let snapshot = SqliteJournal::snapshot(&t.state).unwrap();
+        let view = snapshot.replay().unwrap();
+        assert_eq!(view.writer.stage, Stage::Preparing);
+        assert_eq!(view.writer.active_artifact, None);
+        assert_eq!(view.outcome, None);
+        assert!(snapshot.manifests.is_empty());
+        assert!(
+            !snapshot
+                .records
+                .values()
+                .any(|r| matches!(r, RecordObject::Capture(_)))
+        );
+        assert!(SqliteJournal::open(&t.state, None).is_err());
+        assert!(SqliteJournal::snapshot(&t.state).is_ok());
+        drop(store);
+        let recovered = SqliteJournal::open(&t.state, None).unwrap();
+        assert_eq!(recovered.view().unwrap().outcome, Some(Outcome::Incomplete));
+        assert_eq!(recovered.view().unwrap().writer.active_artifact, None);
+        assert!(prepare_source(&f.request(&t)).is_err());
+    }
+    #[test]
+    fn preparing_stops_and_recovery_never_claim_capture_or_success() {
+        for outcome in [Outcome::Cancelled, Outcome::Blocked, Outcome::Failed] {
+            let f = Fixture::new();
+            let t = Temp::new();
+            let mut store = prepare_source(&f.request(&t)).unwrap();
+            assert!(
+                store
+                    .stop_source(
+                        Outcome::Inspected,
+                        BuiltinReason::OperationFailed.into(),
+                        now(1)
+                    )
+                    .is_err()
+            );
+            store
+                .stop_source(outcome, BuiltinReason::OperationFailed.into(), now(1))
+                .unwrap();
+            let retained = store.view().unwrap();
+            assert_eq!(retained.outcome, Some(outcome));
+            assert_eq!(retained.writer.active_artifact, None);
+            drop(store);
+            let mut recovered = SqliteJournal::recover(&t.state, None).unwrap();
+            assert_eq!(recovered.view().unwrap(), retained);
+            assert!(recovered.begin_capture(None, now(2)).is_err());
+        }
+    }
+    #[test]
+    fn capture_stage_is_persisted_before_first_source_read_and_failure_is_closed() {
+        let f = Fixture::new();
+        let t = Temp::new();
+        std::os::unix::fs::symlink("/outside", t.source.join("unsupported")).unwrap();
+        let mut n = 0;
+        assert!(
+            inspect(f.request(&t), || {
+                n += 1;
+                if n > 1 {
+                    let h = SqliteJournal::snapshot(&t.state).unwrap();
+                    let v = h.replay().unwrap();
+                    assert_eq!(v.writer.stage, Stage::Capturing);
+                    assert!(v.writer.active_artifact.is_none());
+                }
+                TimeObservation {
+                    wall: now(n),
+                    elapsed_ms: UInt::new(n as u64),
+                }
+            })
+            .is_err()
+        );
+        let h = SqliteJournal::snapshot(&t.state).unwrap();
+        assert_eq!(h.replay().unwrap().outcome, Some(Outcome::Failed));
+        assert_eq!(h.replay().unwrap().writer.active_artifact, None);
+    }
+    #[test]
+    fn pre_capture_history_cannot_enter_processing_without_source_identity() {
+        let f = Fixture::new();
+        let t = Temp::new();
+        let store = prepare_source(&f.request(&t)).unwrap();
+        let mut h = store.history().unwrap();
+        state_event(&mut h, Some(Stage::Preparing), Stage::Capturing, now(1)).unwrap();
+        state_event(&mut h, Some(Stage::Capturing), Stage::Analyzing, now(2)).unwrap();
+        assert!(h.replay().is_err());
+    }
+    #[test]
     fn real_repository_inspection_persists_capture_findings_pack_and_terminal_inspected() {
         let f = Fixture::new();
         let t = Temp::new();
@@ -3275,7 +3420,7 @@ mod tests {
         assert_eq!(view.outcome, Some(Outcome::Inspected));
         assert_eq!(
             view.writer.active_artifact,
-            result.source.manifest().digest().unwrap()
+            Some(result.source.manifest().digest().unwrap())
         );
         assert_eq!(view.writer.applied_files.get(), 0);
         assert!(!view.quarantined);
@@ -3346,7 +3491,11 @@ mod tests {
                 }
             });
             assert!(result.is_err());
-            assert!(!t.state.join("journal.sqlite").exists());
+            let retained = SqliteJournal::snapshot(&t.state).unwrap();
+            let view = retained.replay().unwrap();
+            assert_eq!(view.writer.stage, Stage::Terminal);
+            assert!(view.writer.active_artifact.is_none());
+            assert!(view.outcome.is_some());
         }
     }
     #[test]
@@ -3561,7 +3710,7 @@ mod tests {
         let view = wash.journal().view().unwrap();
         assert_eq!(view.writer.stage, Stage::Validating);
         assert_eq!(view.outcome, None);
-        assert_eq!(view.writer.active_artifact, expected);
+        assert_eq!(view.writer.active_artifact, Some(expected));
         assert_eq!(view.writer.applied_files.get(), 1);
         assert!(
             wash.apply(Some(&approval), component(), &mut clock, || false)
@@ -3572,7 +3721,7 @@ mod tests {
         let reopened = SqliteJournal::open(&t.state, Some(view.journal)).unwrap();
         let recovered = reopened.view().unwrap();
         assert_eq!(recovered.outcome, Some(Outcome::Incomplete));
-        assert_eq!(recovered.writer.active_artifact, expected);
+        assert_eq!(recovered.writer.active_artifact, Some(expected));
         assert_eq!(recovered.writer.applied_files.get(), 1);
     }
     #[test]
@@ -3588,7 +3737,7 @@ mod tests {
         let applied = wash
             .apply(Some(&approval), component(), &mut clock, || false)
             .unwrap();
-        assert_eq!(applied.candidate.manifest().digest().unwrap(), before);
+        assert_eq!(Some(applied.candidate.manifest().digest().unwrap()), before);
         assert_eq!(wash.journal().view().unwrap().writer.applied_files.get(), 0);
     }
     #[test]
@@ -3942,7 +4091,7 @@ mod tests {
             assert_eq!(
                 view.writer.active_artifact,
                 if fault == Fault::AfterCommit {
-                    expected
+                    Some(expected)
                 } else {
                     before
                 }
@@ -4129,11 +4278,11 @@ mod tests {
             assert_eq!(view.outcome, Some(Outcome::Incomplete));
             assert_eq!(
                 view.writer.active_artifact,
-                if mode == "committed" {
+                Some(if mode == "committed" {
                     expected
                 } else {
                     before
-                }
+                })
             );
             assert_eq!(
                 view.writer.applied_files.get(),
@@ -4210,7 +4359,7 @@ impl PreparedWash {
         let view = self.journal.view()?;
         if view.journal != r.expected
             || view.writer.stage != Stage::Planning
-            || view.writer.active_artifact != r.applied.candidate.manifest().digest()?
+            || view.writer.active_artifact != Some(r.applied.candidate.manifest().digest()?)
         {
             return Err(invalid("stale rework candidate"));
         }
@@ -4259,7 +4408,7 @@ impl PreparedWash {
                     .map_err(|s| s.error())
             },
         )?;
-        if source.manifest().digest()? != view.writer.active_artifact {
+        if Some(source.manifest().digest()?) != view.writer.active_artifact {
             return Err(invalid("rework snapshot differs from active artifact"));
         }
         let capture = source.record(

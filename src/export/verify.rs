@@ -333,7 +333,7 @@ pub fn inspect(path: &Path, receipt_required: bool) -> Result<Verification, Iden
     semantic_objects(&h)?;
     let view = h.replay()?;
     if view.writer.stage != crate::domain::lifecycle::Stage::Exporting
-        || view.writer.active_artifact != p.output_artifact_hash
+        || view.writer.active_artifact != Some(p.output_artifact_hash)
         || view.writer.unfinished_operation.is_some()
     {
         return Err(invalid("portable checkpoint is not approved for export"));

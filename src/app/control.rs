@@ -90,6 +90,8 @@ pub struct Server {
     uid: rustix::process::Uid,
     cache: BTreeMap<OperationId, (Digest, Response)>,
     pending_revocations: Vec<Pending>,
+    active_operation: Option<Request>,
+    pending_cancels: Vec<(Pending, View)>,
 }
 fn owned(root: &Path) -> Result<(), IdentityError> {
     blobs::private_directory(root)?;
@@ -158,6 +160,8 @@ impl Server {
             uid: rustix::process::geteuid(),
             cache: BTreeMap::new(),
             pending_revocations: vec![],
+            active_operation: None,
+            pending_cancels: vec![],
         })
     }
     pub fn poll(&self) -> Result<Option<Pending>, IdentityError> {
@@ -182,6 +186,9 @@ impl Server {
     pub fn root(&self) -> &Path {
         &self.root
     }
+    pub fn hold_cancel(&mut self, p: Pending, view: View) {
+        self.pending_cancels.push((p, view));
+    }
     pub fn hold_revocation(&mut self, p: Pending) {
         self.pending_revocations.push(p);
     }
@@ -198,11 +205,41 @@ impl Server {
         Ok(None)
     }
     pub fn remember(&mut self, r: &Request, response: &Response) -> Result<(), IdentityError> {
+        if self.cache.len() >= 128 && !self.cache.contains_key(&r.operation_id) {
+            return Err(invalid("control operation budget exhausted"));
+        }
+        if r.run_id != response.view.run_id {
+            return Err(invalid("operation response run differs"));
+        }
         if !matches!(r.command, Action::Show {}) {
-            self.cache.insert(
-                r.operation_id,
-                (Digest::of_bytes(&serde_json::to_vec(r)?), response.clone()),
-            );
+            let hash = Digest::of_bytes(&serde_json::to_vec(r)?);
+            if let Some((old, _)) = self.cache.get(&r.operation_id)
+                && *old != hash
+            {
+                return Err(invalid("operation ID was reused with different input"));
+            }
+            save_result(&self.root, r.operation_id, hash, response)?;
+            self.cache.insert(r.operation_id, (hash, response.clone()));
+        }
+        Ok(())
+    }
+    pub fn admit(&mut self, r: &Request, response: &Response) -> Result<(), IdentityError> {
+        if self.active_operation.is_some() {
+            return Err(invalid("another control decision is pending"));
+        }
+        self.remember(r, response)?;
+        self.active_operation = Some(r.clone());
+        Ok(())
+    }
+    /// Only the processing owner calls this after the corresponding journal
+    /// commit. Socket acknowledgement and successful effect completion differ.
+    pub fn complete(&mut self, response: &Response) -> Result<(), IdentityError> {
+        if response.message.code.as_deref() == Some("CW_OPERATION_PENDING") {
+            return Err(invalid("completion cannot remain pending"));
+        }
+        if let Some(request) = self.active_operation.clone() {
+            self.remember(&request, response)?;
+            self.active_operation = None;
         }
         Ok(())
     }
@@ -218,8 +255,133 @@ impl Server {
         Ok(())
     }
 }
+fn save_result(
+    root: &Path,
+    operation: OperationId,
+    request_hash: Digest,
+    response: &Response,
+) -> Result<(), IdentityError> {
+    #[derive(Serialize)]
+    struct Saved<'a> {
+        request_hash: Digest,
+        response: &'a Response,
+    }
+    let pending = response.message.code.as_deref() == Some("CW_OPERATION_PENDING");
+    let path = root.join(format!(
+        "control-{}.{}.json",
+        operation,
+        if pending { "pending" } else { "result" }
+    ));
+    let bytes = serde_json::to_vec(&Saved {
+        request_hash,
+        response,
+    })?;
+    if path.exists() {
+        blobs::private_file(&path)?;
+        if fs::read(&path).map_err(|_| invalid("operation result unavailable"))? != bytes {
+            return Err(invalid("attempt to replace a recorded operation result"));
+        }
+        return Ok(());
+    }
+    let temporary = root.join(format!("control-{}.writing", operation));
+    let mut file = blobs::create_private(&temporary)?;
+    file.write_all(&bytes)
+        .map_err(|_| invalid("operation result write failed"))?;
+    file.sync_all()
+        .map_err(|_| invalid("operation result sync failed"))?;
+    fs::rename(&temporary, &path).map_err(|_| invalid("operation result publication failed"))?;
+    blobs::sync_directory(root)
+}
+fn load_result(root: &Path, request: &Request) -> Result<Option<Response>, IdentityError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Saved {
+        request_hash: Digest,
+        response: Response,
+    }
+    let path = root.join(format!("control-{}.result.json", request.operation_id));
+    if !path
+        .try_exists()
+        .map_err(|_| invalid("operation result lookup failed"))?
+    {
+        return Ok(None);
+    }
+    blobs::private_file(&path)?;
+    if fs::metadata(&path)
+        .map_err(|_| invalid("operation result unavailable"))?
+        .len()
+        > 2_097_152
+    {
+        return Err(invalid("operation result exceeds bound"));
+    }
+    let saved: Saved = crate::domain::identity::decode_json(
+        &fs::read(path).map_err(|_| invalid("operation result unavailable"))?,
+    )?;
+    if saved.request_hash != Digest::of_bytes(&serde_json::to_vec(request)?)
+        || saved.response.view.run_id != request.run_id
+        || saved.response.message.code.as_deref() == Some("CW_OPERATION_PENDING")
+    {
+        return Err(invalid("operation result does not bind this request"));
+    }
+    saved.response.message.validate()?;
+    Ok(Some(saved.response))
+}
 impl Drop for Server {
     fn drop(&mut self) {
+        if let Some(request) = self.active_operation.clone()
+            && let Some((_, mut response)) = self.cache.get(&request.operation_id).cloned()
+        {
+            response.accepted = false;
+            response.message.kind = crate::domain::cli::MessageKind::Error;
+            response.message.code = Some("CW_EFFECT_UNCERTAIN".into());
+            response.message.message = "The owner stopped before confirming this operation result; inspect retained evidence. The operation will not be replayed.".into();
+            let _ = self.complete(&response);
+        }
+        for (pending, preview) in std::mem::take(&mut self.pending_cancels) {
+            let request = pending.request.clone();
+            let result = (|| {
+                let history = crate::evidence::sqlite::SqliteJournal::snapshot(&self.root)?;
+                let state = history.replay()?;
+                let mut view = preview;
+                view.stage = state.writer.stage;
+                view.checkpoint = Some(state.journal);
+                view.artifact_hash = state.writer.active_artifact;
+                let confirmed = state.writer.stage == Stage::Terminal
+                    && state.outcome == Some(crate::domain::lifecycle::Outcome::Cancelled);
+                let mut message = CliMessage::utility(
+                    if confirmed {
+                        crate::domain::cli::MessageKind::Result
+                    } else {
+                        crate::domain::cli::MessageKind::Error
+                    },
+                    Some(if confirmed {
+                        "CW_OPERATION_COMMITTED"
+                    } else {
+                        "CW_EFFECT_UNCERTAIN"
+                    }),
+                    if confirmed {
+                        "Cancellation and terminal outcome recorded."
+                    } else {
+                        "Cancellation was requested; its final effect is unconfirmed. Inspect retained evidence."
+                    },
+                );
+                message.run_id = Some(history.run_id);
+                message.stage = Some(state.writer.stage);
+                message.outcome = state.outcome;
+                message.artifact_hash = state.writer.active_artifact;
+                Ok::<_, IdentityError>(Response {
+                    schema_version: WireVersion::V0_1_0,
+                    accepted: confirmed,
+                    view,
+                    message,
+                })
+            })();
+            if let Ok(response) = result
+                && self.remember(&request, &response).is_ok()
+            {
+                let _ = pending.reply(&response);
+            }
+        }
         // Processing owners drop their journal before this server. Revocation
         // first requests a stop; the sole writer then records it after shutdown.
         for pending in std::mem::take(&mut self.pending_revocations) {
@@ -228,7 +390,6 @@ impl Drop for Server {
                 use crate::{
                     domain::records::{RecordEnvelope, RevocationPayload, StoredRecord},
                     evidence::{journal::RecordObject, sqlite::SqliteJournal},
-                    ports::store::MutationJournal,
                 };
                 let Action::Revoke { grant } = pending.request.command else {
                     return Err(invalid("pending operation is not a revocation"));
@@ -257,21 +418,22 @@ impl Drop for Server {
                         reason_code: crate::domain::error::BuiltinReason::AuthRevoked.into(),
                     },
                 )?)?;
-                store.append_revocation(&revocation)?;
+                store.record_stopped_revocation(&revocation)?;
                 let state = store.view()?;
                 let mut view = expected.clone().ok_or(invalid("revocation view missing"))?;
                 view.stage = state.writer.stage;
                 view.checkpoint = Some(state.journal);
-                view.artifact_hash = Some(state.writer.active_artifact);
+                view.artifact_hash = state.writer.active_artifact;
                 let mut m = CliMessage::utility(
                     crate::domain::cli::MessageKind::Result,
                     None,
                     "Revocation recorded after the controlled stop; inspect the retained run outcome.",
                 );
+                m.code = Some("CW_OPERATION_COMMITTED".into());
                 m.run_id = Some(h.run_id);
                 m.stage = Some(state.writer.stage);
                 m.outcome = state.outcome;
-                m.artifact_hash = Some(state.writer.active_artifact);
+                m.artifact_hash = state.writer.active_artifact;
                 m.record_refs = vec![revocation.reference()];
                 Ok::<_, IdentityError>(Response {
                     schema_version: WireVersion::V0_1_0,
@@ -281,7 +443,9 @@ impl Drop for Server {
                 })
             })();
             if let Ok(response) = result {
-                let _ = pending.reply(&response);
+                if self.remember(&pending.request, &response).is_ok() {
+                    let _ = pending.reply(&response);
+                }
             } else if let Some(view) = expected {
                 let m = CliMessage::utility(
                     crate::domain::cli::MessageKind::Error,
@@ -309,18 +473,6 @@ pub fn client(
 ) -> Result<Response, IdentityError> {
     owned(root)?;
     let directory = fs::File::open(root).map_err(|_| invalid("control directory unavailable"))?;
-    let mut stream = UnixStream::connect(format!(
-        "/proc/self/fd/{}/control.sock",
-        directory.as_raw_fd()
-    ))
-    .map_err(|_| invalid("no live owner; view the run or recover without resuming"))?;
-    peer(&stream, rustix::process::geteuid())?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .map_err(|_| invalid("control timeout unavailable"))?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(2)))
-        .map_err(|_| invalid("control timeout unavailable"))?;
     let request = Request {
         schema_version: WireVersion::V0_1_0,
         run_id,
@@ -329,13 +481,46 @@ pub fn client(
         expected,
         command,
     };
-    frame::write(&request, &mut stream)?;
-    stream
-        .shutdown(std::net::Shutdown::Write)
-        .map_err(|_| invalid("control request closed"))?;
-    let response: Response = frame::read(&mut stream)?;
-    response.message.validate()?;
-    Ok(response)
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(response) = load_result(root, &request)? {
+            return Ok(response);
+        }
+        let exchanged = (|| {
+            let mut stream = UnixStream::connect(format!(
+                "/proc/self/fd/{}/control.sock",
+                directory.as_raw_fd()
+            ))
+            .map_err(|_| invalid("no live owner; view the run or recover without resuming"))?;
+            peer(&stream, rustix::process::geteuid())?;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .map_err(|_| invalid("control timeout unavailable"))?;
+            stream
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .map_err(|_| invalid("control timeout unavailable"))?;
+            frame::write(&request, &mut stream)?;
+            stream
+                .shutdown(std::net::Shutdown::Write)
+                .map_err(|_| invalid("control request closed"))?;
+            let response: Response = frame::read(&mut stream)?;
+            response.message.validate()?;
+            if response.view.run_id != run_id {
+                return Err(invalid("control response run differs"));
+            }
+            Ok::<_, IdentityError>(response)
+        })();
+        let response = match exchanged {
+            Ok(response) => response,
+            Err(error) => return load_result(root, &request)?.ok_or(error),
+        };
+        if response.message.code.as_deref() != Some("CW_OPERATION_PENDING")
+            || started.elapsed() >= Duration::from_secs(25)
+        {
+            return Ok(response);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -375,6 +560,106 @@ mod tests {
         Server::check(&r, &v).unwrap();
         r.run_id = RunId::from_random_bytes([4; 16]);
         assert!(Server::check(&r, &v).is_err());
+    }
+    fn operation_request() -> Request {
+        Request {
+            schema_version: WireVersion::V0_1_0,
+            run_id: view().run_id,
+            operation_id: OperationId::from_random_bytes([3; 16]),
+            token: "private-session-token".into(),
+            expected: Some(view()),
+            command: Action::AuthorizeRun {},
+        }
+    }
+    fn operation_response(code: &str) -> Response {
+        Response {
+            schema_version: WireVersion::V0_1_0,
+            accepted: true,
+            view: view(),
+            message: CliMessage::utility(
+                crate::domain::cli::MessageKind::Result,
+                Some(code),
+                "Recorded operation result",
+            ),
+        }
+    }
+    #[test]
+    fn operation_results_distinguish_pending_from_immutable_committed_results() {
+        let d = crate::workspace::capture::tests::Temp::new();
+        let request = operation_request();
+        let hash = Digest::of_bytes(&serde_json::to_vec(&request).unwrap());
+        let pending = operation_response("CW_OPERATION_PENDING");
+        save_result(&d.state, request.operation_id, hash, &pending).unwrap();
+        assert!(load_result(&d.state, &request).unwrap().is_none());
+        let committed = operation_response("CW_OPERATION_COMMITTED");
+        save_result(&d.state, request.operation_id, hash, &committed).unwrap();
+        save_result(&d.state, request.operation_id, hash, &committed).unwrap();
+        let observed = load_result(&d.state, &request).unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(&observed).unwrap(),
+            serde_json::to_value(&committed).unwrap()
+        );
+        let mut changed = committed;
+        changed.message.message = "different result".into();
+        assert!(save_result(&d.state, request.operation_id, hash, &changed).is_err());
+        let data = fs::read_to_string(
+            d.state
+                .join(format!("control-{}.result.json", request.operation_id)),
+        )
+        .unwrap();
+        assert!(!data.contains(&request.token));
+    }
+    #[test]
+    fn retained_operation_result_rejects_different_input_tampering_and_unsafe_files() {
+        let d = crate::workspace::capture::tests::Temp::new();
+        let request = operation_request();
+        let response = operation_response("CW_OPERATION_COMMITTED");
+        save_result(
+            &d.state,
+            request.operation_id,
+            Digest::of_bytes(&serde_json::to_vec(&request).unwrap()),
+            &response,
+        )
+        .unwrap();
+        for change in 0..3 {
+            let mut changed = request.clone();
+            match change {
+                0 => changed.command = Action::ApproveChange {},
+                1 => changed.token.push('x'),
+                _ => changed.expected = None,
+            }
+            assert!(load_result(&d.state, &changed).is_err());
+        }
+        let path = d
+            .state
+            .join(format!("control-{}.result.json", request.operation_id));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load_result(&d.state, &request).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&path, b"{}").unwrap();
+        assert!(load_result(&d.state, &request).is_err());
+    }
+    #[test]
+    fn incomplete_operation_result_write_is_never_treated_as_completion() {
+        let d = crate::workspace::capture::tests::Temp::new();
+        let request = operation_request();
+        let path = d
+            .state
+            .join(format!("control-{}.writing", request.operation_id));
+        blobs::create_private(&path)
+            .unwrap()
+            .write_all(b"partial")
+            .unwrap();
+        assert!(load_result(&d.state, &request).unwrap().is_none());
+        assert!(
+            save_result(
+                &d.state,
+                request.operation_id,
+                Digest::of_bytes(b"request"),
+                &operation_response("CW_OPERATION_COMMITTED")
+            )
+            .is_err()
+        );
     }
     #[test]
     #[ignore = "Requires local Unix socket syscalls; exercised separately in CI"]
@@ -427,9 +712,22 @@ mod tests {
             ),
         };
         assert!(server.previous(&request).unwrap().is_none());
-        server.remember(&request, &response).unwrap();
+        let pending = operation_response("CW_OPERATION_PENDING");
+        server.admit(&request, &pending).unwrap();
+        assert_eq!(
+            server
+                .previous(&request)
+                .unwrap()
+                .unwrap()
+                .message
+                .code
+                .as_deref(),
+            Some("CW_OPERATION_PENDING")
+        );
+        assert!(server.complete(&pending).is_err());
+        server.complete(&response).unwrap();
         assert!(server.previous(&request).unwrap().unwrap().accepted);
-        let mut different = request;
+        let mut different = request.clone();
         different.command = Action::ApproveChange {};
         assert!(server.previous(&different).is_err());
         assert_eq!(
@@ -442,6 +740,7 @@ mod tests {
         drop(server);
         assert!(!d.state.join("control.sock").exists());
         assert!(!d.state.join("session.token").exists());
+        assert!(load_result(&d.state, &request).unwrap().unwrap().accepted);
     }
     #[test]
     #[ignore = "Requires local Unix socket syscalls; exercised separately in CI"]

@@ -67,7 +67,10 @@ pub fn build(
     limitations.sort();
     limitations.dedup();
     Ok(ReviewPayload {
-        artifact_hash: view.writer.active_artifact,
+        artifact_hash: view
+            .writer
+            .active_artifact
+            .ok_or(invalid("review requires a source capture"))?,
         plan_ref,
         transformation_refs: vec![*transformation_ref],
         validation_refs: gate.event().record_refs().to_vec(),

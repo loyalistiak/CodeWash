@@ -194,7 +194,8 @@ impl MutationCoordinator {
         let checkpoint = journal.checkpoint().map_err(MutationError::Blocked)?;
         if checkpoint.run_id != self.run_id
             || checkpoint.stage != Stage::Transforming
-            || checkpoint.active_artifact != plan.plan().record().payload().input_artifact_hash
+            || checkpoint.active_artifact
+                != Some(plan.plan().record().payload().input_artifact_hash)
             || checkpoint.unfinished_operation.is_some()
             || checkpoint.applied_files.get() != state.changed_files
             || checkpoint.applied_replacement_bytes.get() != state.replacement_bytes
@@ -249,7 +250,7 @@ impl MutationCoordinator {
             MutationError::Incomplete
         })?;
         if pending.unfinished_operation != Some(operation_id)
-            || pending.active_artifact != intent.input_hash
+            || pending.active_artifact != Some(intent.input_hash)
             || pending.stage != Stage::Transforming
             || pending.run_id != self.run_id
         {
@@ -277,7 +278,7 @@ impl MutationCoordinator {
             state.quarantined = true;
             MutationError::Incomplete
         })?;
-        if checkpoint.active_artifact != intent.input_hash
+        if checkpoint.active_artifact != Some(intent.input_hash)
             || checkpoint.stage != Stage::Transforming
             || checkpoint.run_id != self.run_id
             || checkpoint.unfinished_operation != Some(operation_id)
@@ -339,7 +340,7 @@ impl MutationCoordinator {
             state.quarantined = true;
             MutationError::Incomplete
         })?;
-        if after.active_artifact != intent.expected_hash
+        if after.active_artifact != Some(intent.expected_hash)
             || after.run_id != self.run_id
             || after.stage != Stage::Validating
             || after.unfinished_operation.is_some()
@@ -477,7 +478,7 @@ mod tests {
             Ok(WriterCheckpoint {
                 run_id: self.run,
                 stage: self.stage,
-                active_artifact: self.active,
+                active_artifact: Some(self.active),
                 unfinished_operation: self.pending,
                 applied_files: self.applied_files,
                 applied_replacement_bytes: self.applied_bytes,
@@ -1043,7 +1044,10 @@ mod tests {
                 .unwrap();
             let view = store.view().unwrap();
             assert_eq!(view.writer.stage, Stage::Validating);
-            assert_eq!(view.writer.active_artifact, f.expected.digest().unwrap());
+            assert_eq!(
+                view.writer.active_artifact,
+                Some(f.expected.digest().unwrap())
+            );
             assert_eq!(view.writer.applied_files.get(), 1);
             assert_eq!(
                 view.writer.applied_replacement_bytes.get(),
@@ -1118,14 +1122,14 @@ mod tests {
         assert!(store.abort(intent.operation_id).is_err());
         assert_eq!(
             store.checkpoint().unwrap().active_artifact,
-            intent.input_hash
+            Some(intent.input_hash)
         );
         assert_eq!(store.checkpoint().unwrap().applied_files.get(), 0);
         drop(store);
         let reopened = SqliteJournal::open(&temp.state, None).unwrap();
         assert_eq!(
             reopened.checkpoint().unwrap().active_artifact,
-            intent.input_hash
+            Some(intent.input_hash)
         );
     }
     #[test]
@@ -1166,7 +1170,7 @@ mod tests {
             Err(MutationError::Incomplete)
         ));
         let view = store.view().unwrap();
-        assert_eq!(view.writer.active_artifact, f.input.digest().unwrap());
+        assert_eq!(view.writer.active_artifact, Some(f.input.digest().unwrap()));
         assert_eq!(view.writer.applied_files.get(), 0);
         assert_eq!(view.writer.unfinished_operation, Some(operation(30)));
         assert!(
@@ -1204,12 +1208,12 @@ mod tests {
         ));
         assert_eq!(
             store.checkpoint().unwrap().active_artifact,
-            f.expected.digest().unwrap()
+            Some(f.expected.digest().unwrap())
         );
         drop(store);
         let reopened = SqliteJournal::open(&temp.state, None).unwrap();
         let v = reopened.view().unwrap();
-        assert_eq!(v.writer.active_artifact, f.expected.digest().unwrap());
+        assert_eq!(v.writer.active_artifact, Some(f.expected.digest().unwrap()));
         assert_eq!(v.writer.applied_files.get(), 1);
         assert!(v.quarantined);
         assert_eq!(
@@ -1568,11 +1572,11 @@ mod tests {
             let committed = mode == "committed";
             assert_eq!(
                 view.writer.active_artifact,
-                if committed {
+                Some(if committed {
                     f.expected.digest().unwrap()
                 } else {
                     f.input.digest().unwrap()
-                }
+                })
             );
             assert_eq!(view.writer.applied_files.get(), u64::from(committed));
             assert!(

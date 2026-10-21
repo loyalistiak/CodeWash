@@ -180,6 +180,7 @@ mod tests {
         let mut clock = live_clock();
         let checked = prepare_checked_wash(
             CheckedWashRequest {
+                preparing: None,
                 source: f.source_request(),
                 run_grant: &f.grant,
                 profiles: &f.profiles,
@@ -345,6 +346,7 @@ mod tests {
         .unwrap();
         let checked = prepare_checked_wash(
             CheckedWashRequest {
+                preparing: None,
                 source: f.source_request(),
                 run_grant: &f.grant,
                 profiles: &f.profiles,

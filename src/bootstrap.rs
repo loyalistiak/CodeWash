@@ -550,9 +550,14 @@ fn view(h: &History) -> Result<View, IdentityError> {
         "Run {}. Policy {}. Active source {}.",
         h.run_id,
         run.record().payload().policy_ref.record_hash,
-        p.writer.active_artifact
+        p.writer
+            .active_artifact
+            .map(|h| h.to_string())
+            .unwrap_or_else(|| "not captured".into())
     );
-    if let Some(manifest) = h.manifests.get(&p.writer.active_artifact) {
+    if let Some(hash) = p.writer.active_artifact
+        && let Some(manifest) = h.manifests.get(&hash)
+    {
         summary.push_str(&format!(
             " Captured files: {}.",
             manifest
@@ -565,11 +570,11 @@ fn view(h: &History) -> Result<View, IdentityError> {
     let input = latest(RecordType::Plan)
         .and_then(|r| h.plan(r).ok())
         .map(|r| r.record().payload().input_artifact_hash)
-        .unwrap_or(p.writer.active_artifact);
+        .or(p.writer.active_artifact);
     let mut categories = std::collections::BTreeMap::<String, usize>::new();
     for r in h.records.values() {
         if let RecordObject::Finding(r) = r
-            && r.record().payload().artifact_hash() == input
+            && Some(r.record().payload().artifact_hash()) == input
         {
             *categories
                 .entry(format!("{:?}", r.record().payload().category()))
@@ -638,7 +643,7 @@ fn view(h: &History) -> Result<View, IdentityError> {
             }
         })
         .filter(|r| {
-            r.record().payload().artifact_hash() == input
+            Some(r.record().payload().artifact_hash()) == input
                 && matches!(
                     r.record().payload().action(),
                     Action::Block | Action::HumanReview
@@ -681,7 +686,7 @@ fn view(h: &History) -> Result<View, IdentityError> {
         stage: p.writer.stage,
         policy_ref: run.record().payload().policy_ref,
         checkpoint: Some(p.journal),
-        artifact_hash: Some(p.writer.active_artifact),
+        artifact_hash: p.writer.active_artifact,
         plan_ref: latest(RecordType::Plan),
         review_ref: latest(RecordType::Review),
         summary,
@@ -951,9 +956,7 @@ fn wait_gate(
                 })?;
                 continue;
             }
-            // A successful response confirms admission of this exact displayed
-            // decision; the following journal operation can still fail closed.
-            let response = Response {
+            let mut response = Response {
                 schema_version: WireVersion::V0_1_0,
                 accepted: true,
                 view: v.clone(),
@@ -961,10 +964,12 @@ fn wait_gate(
                     v,
                     None,
                     None,
-                    "Decision admitted for this exact view; follow runs show for its recorded result.",
+                    "Decision pending for this exact view; no committed effect is being claimed.",
                 ),
             };
-            server.borrow_mut().remember(&req, &response)?;
+            response.message.code = Some("CW_OPERATION_PENDING".into());
+            response.message.next_action = Some(format!("codewash runs show {}", v.run_id));
+            server.borrow_mut().admit(&req, &response)?;
             p.reply(&response)?;
             return Ok(req.command);
         }
@@ -993,6 +998,16 @@ fn busy(server: &RefCell<Server>, preview: &View, root: &Path, flag: &AtomicBool
     }
     let polled = { server.borrow().poll() };
     if let Ok(Some(p)) = polled {
+        match server.borrow().previous(&p.request) {
+            Ok(Some(previous)) => {
+                let _ = p.reply(&previous);
+                return cancelled(flag);
+            }
+            Err(_) => {
+                return cancelled(flag);
+            }
+            Ok(None) => {}
+        }
         let current = SqliteJournal::snapshot(root)
             .and_then(|h| view(&h))
             .unwrap_or_else(|_| preview.clone());
@@ -1010,6 +1025,8 @@ fn busy(server: &RefCell<Server>, preview: &View, root: &Path, flag: &AtomicBool
             && matches!(p.request.command, ControlAction::Cancel {});
         if stop {
             flag.store(true, Ordering::Relaxed);
+            server.borrow_mut().hold_cancel(p, current);
+            return true;
         }
         let show = p.request.run_id == current.run_id
             && matches!(p.request.command, ControlAction::Show {});
@@ -1037,6 +1054,23 @@ fn busy(server: &RefCell<Server>, preview: &View, root: &Path, flag: &AtomicBool
         });
     }
     cancelled(flag)
+}
+fn complete_control(
+    server: &RefCell<Server>,
+    h: &History,
+    text: &str,
+) -> Result<(), IdentityError> {
+    let v = view(h)?;
+    let outcome = h.replay()?.outcome;
+    let mut m = message(&v, outcome, None, text);
+    m.kind = MessageKind::Result;
+    m.code = Some("CW_OPERATION_COMMITTED".into());
+    server.borrow_mut().complete(&Response {
+        schema_version: WireVersion::V0_1_0,
+        accepted: true,
+        view: v,
+        message: m,
+    })
 }
 fn run_wash(
     args: &Args,
@@ -1081,6 +1115,7 @@ fn run_wash_owner(
     let run_id = ctx.run.record().run_id();
     let root = state.join("runs").join(run_id.to_string());
     mkdir(&root)?;
+    let mut preparing = coordinator::prepare_source(&source_request(ctx, setup, source, &root))?;
     let server = RefCell::new(Server::bind(&root)?);
     let preview = View {
         run_id,
@@ -1127,6 +1162,7 @@ fn run_wash_owner(
         ),
     };
     let mut preview = preview;
+    preview.checkpoint = Some(preparing.view()?.journal);
     preview.summary.push_str(&format!(
         "\nRefactor request: {}. Model targets {:?}; reference context {:?}.",
         crate::cli::render::label(refactor.unwrap_or("none")),
@@ -1144,6 +1180,22 @@ fn run_wash_owner(
         } else {
             Outcome::Cancelled
         };
+        preparing.stop_source(
+            outcome,
+            if outcome == Outcome::Blocked {
+                BuiltinReason::BudgetExceeded
+            } else {
+                BuiltinReason::Cancelled
+            }
+            .into(),
+            wall()?,
+        )?;
+        v.checkpoint = Some(preparing.view()?.journal);
+        complete_control(
+            &server,
+            &preparing.history()?,
+            "Run stopped before source capture; terminal outcome recorded.",
+        )?;
         emit(
             args,
             &message(
@@ -1171,6 +1223,15 @@ fn run_wash_owner(
         vec![],
         actions,
     )?;
+    preparing.prepare(crate::evidence::journal::EvidenceBatch {
+        records: vec![RecordObject::new(&run_grant)?],
+        ..Default::default()
+    })?;
+    complete_control(
+        &server,
+        &preparing.history()?,
+        "RUN permission recorded; source processing may now begin.",
+    )?;
     let mut runner = PodmanRunner::new(
         &setup.registry,
         setup.runner.clone(),
@@ -1182,6 +1243,7 @@ fn run_wash_owner(
     let start = Instant::now();
     let mut clock = prepare_clock(start);
     let checked_request = CheckedWashRequest {
+        preparing: Some(preparing),
         source: source_request(ctx, setup, source, &root),
         run_grant: &run_grant,
         profiles: &setup.profiles,
@@ -1247,6 +1309,11 @@ fn run_wash_owner(
     if action != (ControlAction::ApproveChange {}) {
         revoke_at_gate(&mut wash, ctx, &action)?;
         stop(&mut wash, deadline, flag)?;
+        complete_control(
+            &server,
+            &wash.journal().history()?,
+            "Controlled stop recorded.",
+        )?;
         return finish(args, &wash);
     }
     let change = grant(
@@ -1284,6 +1351,11 @@ fn run_wash_owner(
         .map_err(|_| {
             invalid("candidate application did not complete; inspect retained run evidence")
         })?;
+    complete_control(
+        &server,
+        &wash.journal().history()?,
+        "Change application committed; candidate validation remains required.",
+    )?;
     let report = wash.validate_candidate(
         coordinator::CandidateValidationRequest {
             validation: &validation,
@@ -1327,6 +1399,11 @@ fn run_wash_owner(
         match command {
             ControlAction::Cancel {} => {
                 stop(&mut wash, deadline, flag)?;
+                complete_control(
+                    &server,
+                    &wash.journal().history()?,
+                    "Controlled stop recorded.",
+                )?;
                 return finish(args, &wash);
             }
             ControlAction::Review { decision } => {
@@ -1337,6 +1414,11 @@ fn run_wash_owner(
                     vec![],
                     &mut clock,
                     || cancelled(flag),
+                )?;
+                complete_control(
+                    &server,
+                    &wash.journal().history()?,
+                    "Candidate review decision recorded.",
                 )?;
                 if decision == ReviewDecision::Rework {
                     let request = coordinator::ReworkRequest {
@@ -1385,6 +1467,11 @@ fn run_wash_owner(
                     if command != (ControlAction::ApproveChange {}) {
                         revoke_at_gate(&mut wash, ctx, &command)?;
                         stop(&mut wash, deadline, flag)?;
+                        complete_control(
+                            &server,
+                            &wash.journal().history()?,
+                            "Controlled stop recorded.",
+                        )?;
                         return finish(args, &wash);
                     }
                     let change = grant(
@@ -1418,6 +1505,11 @@ fn run_wash_owner(
                             || busy(&server, &current, &root, flag),
                         )
                         .map_err(|_| invalid("rework application did not complete"))?;
+                    complete_control(
+                        &server,
+                        &wash.journal().history()?,
+                        "Rework change application committed; candidate validation remains required.",
+                    )?;
                     let report = wash.validate_candidate(
                         coordinator::CandidateValidationRequest {
                             validation: &validation,
@@ -1475,6 +1567,11 @@ fn run_wash_owner(
                     &mut clock,
                     || busy(&server, &v, &root, flag),
                 )?;
+                complete_control(
+                    &server,
+                    &wash.journal().history()?,
+                    "Export publication, receipt and terminal outcome recorded.",
+                )?;
                 return finish(args, &wash);
             }
             ControlAction::Revoke { grant } => {
@@ -1489,6 +1586,11 @@ fn run_wash_owner(
                 wash.revoke(&revocation)
                     .map_err(|_| invalid("revocation could not be recorded"))?;
                 stop(&mut wash, deadline, flag)?;
+                complete_control(
+                    &server,
+                    &wash.journal().history()?,
+                    "Controlled stop recorded.",
+                )?;
                 return finish(args, &wash);
             }
             _ => return Err(invalid("unsupported decision at this gate")),
@@ -2485,6 +2587,7 @@ fn qualify_runner(args: &Args, state: &Path, setup: &mut Setup) -> Result<u8, Id
         let mut clock = prepare_clock(Instant::now());
         let checked = coordinator::prepare_checked_wash(
             CheckedWashRequest {
+                preparing: None,
                 source: source_request(&ctx, setup, &source, &root),
                 run_grant: &grant,
                 profiles: &setup.profiles,
@@ -2909,6 +3012,7 @@ fn qualify_model(
         let mut clock = prepare_clock(Instant::now());
         let checked = coordinator::prepare_checked_model_wash(
             CheckedWashRequest {
+                preparing: None,
                 source: source_request(&ctx, setup, &source_root, &root),
                 run_grant: &run_grant,
                 profiles: &setup.profiles,
@@ -3114,6 +3218,110 @@ fn read_installation_root(state: &Path) -> Result<PathBuf, IdentityError> {
 #[cfg(test)]
 mod fixture_tests {
     use super::*;
+    #[test]
+    fn stopped_revocation_is_recorded_without_reopening_processing_or_changing_outcome() {
+        let f = crate::validation::plan::tests::Fixture::new();
+        let mut store = coordinator::prepare_source(&f.source_request()).unwrap();
+        store
+            .begin_capture(Some(&f.grant), crate::wash::plan::tests::now(1))
+            .unwrap();
+        store
+            .stop_source(
+                Outcome::Cancelled,
+                BuiltinReason::Cancelled.into(),
+                crate::wash::plan::tests::now(2),
+            )
+            .unwrap();
+        let before = store.view().unwrap();
+        let revocation = crate::wash::plan::tests::record(
+            95,
+            RevocationPayload {
+                authorization_ref: f.grant.reference(),
+                actor: f.run.record().payload().requested_by.clone(),
+                reason_code: BuiltinReason::AuthRevoked.into(),
+            },
+        );
+        store.record_stopped_revocation(&revocation).unwrap();
+        let after = store.view().unwrap();
+        assert_eq!(after.outcome, before.outcome);
+        assert_eq!(after.writer, before.writer);
+        assert!(after.journal.sequence() > before.journal.sequence());
+        assert!(
+            store
+                .history()
+                .unwrap()
+                .resolve(revocation.reference())
+                .is_ok()
+        );
+        assert!(
+            store
+                .begin_capture(None, crate::wash::plan::tests::now(4))
+                .is_err()
+        );
+    }
+    #[test]
+    #[ignore = "Requires local Unix socket syscalls; exercised separately in CI"]
+    fn ci_local_control_client_observes_committed_result_after_owner_exit() {
+        let f = crate::validation::plan::tests::Fixture::new();
+        let mut preparing = coordinator::prepare_source(&f.source_request()).unwrap();
+        let server = RefCell::new(Server::bind(&f.disk.state).unwrap());
+        let initial = view(&preparing.history().unwrap()).unwrap();
+        assert_eq!(initial.artifact_hash, None);
+        std::thread::scope(|scope| {
+            let root = f.disk.state.clone();
+            let expected = initial.clone();
+            let handle = scope.spawn(move || {
+                control::client(
+                    &root,
+                    expected.run_id,
+                    Some(expected),
+                    ControlAction::Cancel {},
+                )
+                .unwrap()
+            });
+            let started = Instant::now();
+            let pending = loop {
+                if let Some(pending) = server.borrow().poll().unwrap() {
+                    break pending;
+                }
+                assert!(started.elapsed() < Duration::from_secs(3));
+                std::thread::yield_now();
+            };
+            let request = pending.request.clone();
+            Server::check(&request, &initial).unwrap();
+            let mut response = Response {
+                schema_version: WireVersion::V0_1_0,
+                accepted: true,
+                view: initial.clone(),
+                message: message(&initial, None, None, "Decision pending"),
+            };
+            response.message.code = Some("CW_OPERATION_PENDING".into());
+            server.borrow_mut().admit(&request, &response).unwrap();
+            pending.reply(&response).unwrap();
+            preparing
+                .stop_source(
+                    Outcome::Cancelled,
+                    BuiltinReason::Cancelled.into(),
+                    wall().unwrap(),
+                )
+                .unwrap();
+            complete_control(
+                &server,
+                &preparing.history().unwrap(),
+                "Cancellation recorded",
+            )
+            .unwrap();
+            drop(server);
+            let result = handle.join().unwrap();
+            assert!(result.accepted);
+            assert_eq!(
+                result.message.code.as_deref(),
+                Some("CW_OPERATION_COMMITTED")
+            );
+            assert_eq!(result.message.outcome, Some(Outcome::Cancelled));
+            assert_eq!(result.view.artifact_hash, None);
+        });
+    }
     #[test]
     fn inspection_summary_exposes_findings_and_file_counts_without_source_text() {
         let mut f = crate::validation::plan::tests::Fixture::new();

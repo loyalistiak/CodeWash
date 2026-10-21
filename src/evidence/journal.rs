@@ -917,12 +917,23 @@ impl History {
             Some(RecordObject::Run(r)) if r.record().payload().mode == self.mode => {}
             _ => return Err(invalid("journal RUN or mode missing")),
         }
+        if active.is_none()
+            && (!matches!(
+                state.stage(),
+                Stage::Preparing | Stage::Capturing | Stage::Terminal
+            ) || matches!(
+                state.outcome(),
+                Some(Outcome::Inspected | Outcome::Exported)
+            ) || !self.intents.is_empty())
+        {
+            return Err(invalid("processing requires a committed source capture"));
+        }
         Ok(ReplayedView {
             journal,
             writer: WriterCheckpoint {
                 run_id,
                 stage: state.stage(),
-                active_artifact: active.ok_or(invalid("journal lacks source capture"))?,
+                active_artifact: active,
                 unfinished_operation: pending,
                 applied_files: UInt::new(files),
                 applied_replacement_bytes: UInt::new(bytes),
