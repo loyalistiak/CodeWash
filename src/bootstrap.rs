@@ -21,7 +21,7 @@ use crate::{
             WireVersion, canonical_json, decode_json,
         },
         lifecycle::{Outcome, RunMode, Stage},
-        policy::{AutomationMode, PolicyConfiguration, ProfilePin},
+        policy::{Action, AutomationMode, PolicyConfiguration, ProfilePin},
         profiles::*,
         records::*,
         validation::invalid,
@@ -552,6 +552,107 @@ fn view(h: &History) -> Result<View, IdentityError> {
         run.record().payload().policy_ref.record_hash,
         p.writer.active_artifact
     );
+    if let Some(manifest) = h.manifests.get(&p.writer.active_artifact) {
+        summary.push_str(&format!(
+            " Captured files: {}.",
+            manifest
+                .entries()
+                .iter()
+                .filter(|e| matches!(e, crate::domain::artifact::Entry::File { .. }))
+                .count()
+        ));
+    }
+    let input = latest(RecordType::Plan)
+        .and_then(|r| h.plan(r).ok())
+        .map(|r| r.record().payload().input_artifact_hash)
+        .unwrap_or(p.writer.active_artifact);
+    let mut categories = std::collections::BTreeMap::<String, usize>::new();
+    for r in h.records.values() {
+        if let RecordObject::Finding(r) = r
+            && r.record().payload().artifact_hash() == input
+        {
+            *categories
+                .entry(format!("{:?}", r.record().payload().category()))
+                .or_default() += 1;
+        }
+    }
+    if !categories.is_empty() {
+        summary.push_str(&format!(
+            "\nFindings for the plan input: {}.",
+            categories
+                .iter()
+                .map(|(kind, n)| format!("{kind} {n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    for stage in [
+        crate::domain::validation::ValidationStage::Preflight,
+        crate::domain::validation::ValidationStage::Baseline,
+        crate::domain::validation::ValidationStage::Candidate,
+    ] {
+        if let Some(report) = h
+            .events
+            .iter()
+            .rev()
+            .flat_map(|e| e.event().record_refs().iter().rev())
+            .filter_map(|r| h.resolve(*r).ok())
+            .find_map(|r| {
+                if let RecordObject::ValidationReport(r) = r
+                    && r.record().payload().stage == stage
+                {
+                    Some(r)
+                } else {
+                    None
+                }
+            })
+        {
+            let report = report.record().payload();
+            summary.push_str(&format!(
+                "\n{stage:?} checks: {:?}; {} results.",
+                report.aggregate,
+                report.checks.len()
+            ));
+            for check in report
+                .checks
+                .iter()
+                .filter(|c| c.result != crate::domain::validation::CheckStatus::Pass)
+                .take(16)
+            {
+                summary.push_str(&format!(
+                    "\n{}: {:?}",
+                    crate::cli::render::label(&check.check_id),
+                    check.result
+                ));
+            }
+        }
+    }
+    for d in h
+        .records
+        .values()
+        .filter_map(|r| {
+            if let RecordObject::Decision(r) = r {
+                Some(r)
+            } else {
+                None
+            }
+        })
+        .filter(|r| {
+            r.record().payload().artifact_hash() == input
+                && matches!(
+                    r.record().payload().action(),
+                    Action::Block | Action::HumanReview
+                )
+        })
+        .take(16)
+    {
+        let d = d.record().payload();
+        summary.push_str(&format!(
+            "\nPolicy hold {:?}: {}",
+            d.action(),
+            crate::cli::render::label(d.explanation())
+        ));
+    }
     if let Some(r) = latest(RecordType::Plan)
         && let RecordObject::Plan(plan) = h.resolve(r)?
     {
@@ -991,7 +1092,7 @@ fn run_wash_owner(
         review_ref: None,
         summary: format!(
             "Authorize source {} with patterns {:?}, exclusions {:?}; policy {}, model {:?}, deadline {}. READ_SOURCE and RUN_CHECKS{}{}. Export requires a separate interactive decision.",
-            ctx.run.record().payload().source_label,
+            crate::cli::render::label(&source.to_string_lossy()),
             args.include,
             args.exclude,
             ctx.policy.reference().record_hash,
@@ -3013,6 +3114,21 @@ fn read_installation_root(state: &Path) -> Result<PathBuf, IdentityError> {
 #[cfg(test)]
 mod fixture_tests {
     use super::*;
+    #[test]
+    fn inspection_summary_exposes_findings_and_file_counts_without_source_text() {
+        let mut f = crate::validation::plan::tests::Fixture::new();
+        let mut request = f.run.record().payload().clone();
+        request.mode = RunMode::Inspect;
+        f.run = crate::wash::plan::tests::record(1, request);
+        let inspected =
+            coordinator::inspect(f.source_request(), crate::validation::plan::tests::clock())
+                .unwrap();
+        let v = view(&inspected.journal.history().unwrap()).unwrap();
+        assert!(v.summary.contains("Captured files: 3."));
+        assert!(v.summary.contains("ExplicitMarker 1"));
+        assert!(v.summary.contains("ProtectedNotice 2"), "{}", v.summary);
+        assert!(!v.summary.contains("pub fn value"));
+    }
     #[test]
     fn qualification_fixture_sources_pass_the_pinned_formatter_before_inference() {
         let disk = crate::workspace::capture::tests::Temp::new();
