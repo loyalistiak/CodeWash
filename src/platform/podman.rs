@@ -889,6 +889,13 @@ impl RunnerPort for PodmanRunner<'_> {
             &mut guarded,
         );
         if info.stop != Stop::Completed || info.code != Some(0) || !info.child_stopped {
+            #[cfg(test)]
+            eprintln!(
+                "runner post-probe observation failed: {:?} {:?}, elapsed={}ms",
+                info.stop,
+                info.code,
+                started.elapsed().as_millis()
+            );
             return unavailable();
         }
         let Ok(info) = decode_json::<Value>(&info.stdout) else {

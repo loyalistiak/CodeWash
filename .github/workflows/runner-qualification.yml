@@ -57,6 +57,18 @@ jobs:
         run: cargo fetch --locked
       - name: Build the trusted guest probe
         run: cargo build --release --bin codewash-runner-probe --locked --offline
+      - name: Build the trusted release supervisor
+        run: |
+          cargo test --release --lib --no-run --locked --offline --message-format=json > "$RUNNER_TEMP/codewash-build.jsonl"
+          python3 - <<'PY'
+          import json,os,pathlib
+          rows=[json.loads(line) for line in (pathlib.Path(os.environ['RUNNER_TEMP'])/'codewash-build.jsonl').read_text().splitlines()]
+          paths=[r['executable'] for r in rows if r.get('reason')=='compiler-artifact' and r.get('target',{}).get('name')=='codewash' and r.get('profile',{}).get('test') and r.get('executable')]
+          assert len(paths)==1
+          path=pathlib.Path(paths[0]).resolve(strict=True)
+          assert path.is_file() and path.is_relative_to(pathlib.Path.cwd()/'target/release/deps')
+          with open(os.environ['GITHUB_ENV'],'a') as f: f.write('CW_HOST_TEST_EXECUTABLE='+str(path)+'\n')
+          PY
       - name: Explicitly provision the pinned image and offline assets
         run: bash packaging/runner/provision.sh assets
       - name: Measure the boundary and execute real wash validation

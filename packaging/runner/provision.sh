@@ -71,7 +71,7 @@ assets() {
   local context sysroot base image fetched advisory source_rev
   context="$CW_RUNNER_ROOT/image-context"
   sysroot=$(rustc --print sysroot)
-  sudo install -d -m 0700 "$context" "$CW_RUNNER_ROOT/project" "$CW_RUNNER_ROOT/cargo-cache" \
+  sudo install -d -m 0700 "$context" \
     "$CW_RUNNER_ROOT/dependencies/cargo" "$CW_RUNNER_ROOT/dependencies/advisory-dbs" \
     "$CW_RUNNER_ROOT/config" "$CW_RUNNER_ROOT/evidence"
   sudo cp -a "$sysroot" "$context/toolchain"
@@ -87,9 +87,7 @@ assets() {
   tar -xzf "$archive" -C "$unpack"
   sudo install -m 0755 "$unpack/cargo-deny-0.20.2-x86_64-unknown-linux-musl/cargo-deny" "$context/cargo-deny"
   rm -rf "$unpack" "$archive"
-  sudo cp Cargo.toml Cargo.lock rust-toolchain.toml "$CW_RUNNER_ROOT/project/"
-  sudo cp -a src "$CW_RUNNER_ROOT/project/"
-  sudo cp -a "${CARGO_HOME:-$HOME/.cargo}/registry" "$CW_RUNNER_ROOT/cargo-cache/"
+  sudo install -m 0700 "$CW_HOST_TEST_EXECUTABLE" "$CW_RUNNER_ROOT/backend-tests"
   sudo cp /usr/share/containers/seccomp.json "$CW_RUNNER_ROOT/config/seccomp.json"
   sudo install -m 0400 /dev/null "$CW_RUNNER_ROOT/config/resolv.conf"
   sudo chown -R cwrunner:cwrunner "$CW_RUNNER_ROOT"
@@ -135,6 +133,7 @@ bundle={'schema_version':'0.1.0','image_digest':image,
 (root/'bundle.json').write_text(json.dumps(bundle,sort_keys=True,separators=(',',':'))+'\n')
 (root/'config/probe-fixture.json').write_text(json.dumps({'schema_version':'0.1.0','revision':fixture})+'\n')
 pathlib.Path('runner-evidence/setup.json').write_text(json.dumps({'scope':'explicit-setup','workflow_qualified':False,
+ 'supervisor_build':'release','supervisor_digest':digest((root/'backend-tests').read_bytes()),
  'base_image':os.environ['CW_BASE'],'bundle':bundle,
  'advisory_origin':'https://github.com/RustSec/advisory-db','advisory_commit':os.environ['CW_ADVISORY_REV']},sort_keys=True,separators=(',',':'))+'\n')
 PY
@@ -150,14 +149,12 @@ qualify() {
   local status=0
   (cd /var/tmp; sudo -u cwrunner env -i \
     HOME="$CW_RUNNER_ROOT/runtime-home" \
-    PATH="$CW_RUNNER_ROOT/image-context/toolchain/bin:/usr/bin:/bin" \
-    CARGO_HOME="$CW_RUNNER_ROOT/cargo-cache" \
+    PATH=/usr/bin:/bin \
     XDG_RUNTIME_DIR="/run/user/$CW_RUNNER_UID" \
     DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$CW_RUNNER_UID/bus" \
     CW_RUNNER_ROOT="$CW_RUNNER_ROOT" CW_EVIDENCE_DIR="$CW_RUNNER_ROOT/evidence" \
-    timeout --kill-after=15s 15m "$CW_RUNNER_ROOT/image-context/toolchain/bin/cargo" \
-      test --manifest-path "$CW_RUNNER_ROOT/project/Cargo.toml" --lib --locked --offline \
-      app::setup::tests::ci_ -- --ignored --nocapture --test-threads=1) || status=$?
+    timeout --kill-after=15s 15m "$CW_RUNNER_ROOT/backend-tests" \
+      app::setup::tests::ci_ --ignored --nocapture --test-threads=1) || status=$?
   sudo cp -a "$CW_RUNNER_ROOT/evidence/." runner-evidence/
   sudo chown -R "$(id -u):$(id -g)" runner-evidence
   python3 - <<'PY'
