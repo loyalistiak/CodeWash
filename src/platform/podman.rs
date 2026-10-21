@@ -445,7 +445,7 @@ impl<'a> PodmanRunner<'a> {
             format!("--cpu-period={}", limits.cpu_period_us),
             format!("--cpu-quota={}", limits.cpu_quota_us),
             format!(
-                "--tmpfs=/cw/scratch:rw,exec,nosuid,nodev,size={},mode=0700,uid=1000,gid=1000",
+                "--mount=type=tmpfs,destination=/cw/scratch,rw,exec,nosuid,nodev,tmpfs-size={},tmpfs-mode=0700,U=true",
                 limits.scratch_bytes
             ),
             "--entrypoint=/opt/cw/bin/sleep".into(),
@@ -899,6 +899,11 @@ impl RunnerPort for PodmanRunner<'_> {
         else {
             return unavailable();
         };
+        #[cfg(test)]
+        let measured_boundary = serde_json::to_string(&serde_json::json!({
+            "guest": &guest, "host_cases": &host_cases, "host_components": &host_components,
+        }))
+        .expect("bounded structured measurements");
         let qualification = match qualify::combine(
             qualify::BoundaryBinding {
                 pin: &self.pin,
@@ -915,7 +920,9 @@ impl RunnerPort for PodmanRunner<'_> {
             Ok(v) => v,
             Err(error) => {
                 #[cfg(test)]
-                eprintln!("runner boundary observations did not pass: {error:?}");
+                eprintln!(
+                    "runner boundary observations did not pass: {error:?}; {measured_boundary}"
+                );
                 let _ = error;
                 return unavailable();
             }
@@ -994,10 +1001,9 @@ mod tests {
                 .filter(|a| a.starts_with("--volume="))
                 .all(|a| a.ends_with(":ro,nosuid,nodev"))
         );
-        assert!(
-            args.iter()
-                .any(|a| a.starts_with("--tmpfs=/cw/scratch:rw,exec,nosuid,nodev,size="))
-        );
+        assert!(args.iter().any(|a| a.starts_with(
+            "--mount=type=tmpfs,destination=/cw/scratch,rw,exec,nosuid,nodev,tmpfs-size="
+        )));
         assert!(!args.iter().any(|a| a == "--privileged"
             || a == "--all"
             || a == "--latest"
