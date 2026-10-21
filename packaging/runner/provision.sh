@@ -91,6 +91,7 @@ assets() {
   sudo cp -a src "$CW_RUNNER_ROOT/project/"
   sudo cp -a "${CARGO_HOME:-$HOME/.cargo}/registry" "$CW_RUNNER_ROOT/cargo-cache/"
   sudo cp /usr/share/containers/seccomp.json "$CW_RUNNER_ROOT/config/seccomp.json"
+  sudo install -m 0400 /dev/null "$CW_RUNNER_ROOT/config/resolv.conf"
   sudo chown -R cwrunner:cwrunner "$CW_RUNNER_ROOT"
   as_runner /usr/bin/podman --remote=false pull docker.io/library/ubuntu:24.04
   base=$(as_runner /usr/bin/podman --remote=false image inspect docker.io/library/ubuntu:24.04 --format '{{index .RepoDigests 0}}')

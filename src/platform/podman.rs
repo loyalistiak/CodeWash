@@ -315,6 +315,12 @@ impl<'a> PodmanRunner<'a> {
                 }
                 _ => {}
             }
+            if !fs::read(self.locations.config_snapshot.join("resolv.conf"))
+                .map_err(|_| IdentityError::MissingBlob)?
+                .is_empty()
+            {
+                return Err(invalid("runner resolver must be an empty sealed file"));
+            }
             let definition = self.definition();
             if crate::domain::artifact::ArtifactManifest::from_json(
                 self.registry
@@ -430,7 +436,6 @@ impl<'a> PodmanRunner<'a> {
             "--uts=private".into(),
             "--cgroupns=private".into(),
             "--no-hosts".into(),
-            "--dns=none".into(),
             "--no-healthcheck".into(),
             "--image-volume=ignore".into(),
             "--workdir=/cw/source".into(),
@@ -440,7 +445,7 @@ impl<'a> PodmanRunner<'a> {
             format!("--cpu-period={}", limits.cpu_period_us),
             format!("--cpu-quota={}", limits.cpu_quota_us),
             format!(
-                "--tmpfs=/cw/scratch:rw,nosuid,nodev,size={},mode=0700,uid=1000,gid=1000",
+                "--tmpfs=/cw/scratch:rw,exec,nosuid,nodev,size={},mode=0700,uid=1000,gid=1000",
                 limits.scratch_bytes
             ),
             "--entrypoint=/opt/cw/bin/sleep".into(),
@@ -451,6 +456,10 @@ impl<'a> PodmanRunner<'a> {
             (&r.source.to_path_buf(), "/cw/source"),
             (&self.locations.dependency_snapshot, "/cw/deps"),
             (&self.locations.config_snapshot, "/cw/config"),
+            (
+                &self.locations.config_snapshot.join("resolv.conf"),
+                "/etc/resolv.conf",
+            ),
         ] {
             let native = path.to_str().ok_or(invalid("mount locator is not UTF-8"))?;
             if native.contains([':', ',', '\n', '\r']) {
@@ -599,6 +608,13 @@ impl<'a> PodmanRunner<'a> {
                 .bytes()
                 .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
         {
+            #[cfg(test)]
+            eprintln!(
+                "runner create failed: {:?} {:?}: {}",
+                created.stop,
+                created.code,
+                String::from_utf8_lossy(&created.stderr)
+            );
             // Resolve only the fresh operation name and its exact ownership label
             // after a lost create acknowledgement. Never stop unrelated jobs.
             answer.status = RunStatus::Uncertain;
@@ -656,7 +672,9 @@ impl<'a> PodmanRunner<'a> {
                 && v["Config"]["User"] == "1000:1000"
                 && v["Mounts"].as_array().is_some_and(|mounts| {
                     mounts.iter().all(|m| match m["Destination"].as_str() {
-                        Some("/cw/source" | "/cw/deps" | "/cw/config") => m["RW"] == false,
+                        Some("/cw/source" | "/cw/deps" | "/cw/config" | "/etc/resolv.conf") => {
+                            m["RW"] == false
+                        }
                         Some("/cw/scratch") => true,
                         _ => false,
                     })
@@ -969,7 +987,7 @@ mod tests {
         }
         assert_eq!(
             args.iter().filter(|a| a.starts_with("--volume=")).count(),
-            3
+            4
         );
         assert!(
             args.iter()
@@ -978,7 +996,7 @@ mod tests {
         );
         assert!(
             args.iter()
-                .any(|a| a.starts_with("--tmpfs=/cw/scratch:rw,nosuid,nodev,size="))
+                .any(|a| a.starts_with("--tmpfs=/cw/scratch:rw,exec,nosuid,nodev,size="))
         );
         assert!(!args.iter().any(|a| a == "--privileged"
             || a == "--all"
