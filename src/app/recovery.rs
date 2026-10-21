@@ -2,11 +2,7 @@
 //!
 //! Staging names and process exits cannot prove a mutation completed. Only an
 //! atomic committed completion promotes a candidate; all other effects stay
-//! unknown. Publication reconciliation belongs to the later export capability.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Foreground recovery commands are pending.")
-)]
+//! unknown. SQLite publication recovery separately verifies completed receipts.
 use crate::domain::{
     identity::{Digest, IdentityError, OperationId, RecordId, RunId, Timestamp},
     records::{RecordEnvelope, RecoveryAction, RecoveryDisposition, RecoveryPayload, StoredRecord},

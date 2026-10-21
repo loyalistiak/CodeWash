@@ -4,10 +4,13 @@
 //! source/replacement blob, and construct one exact candidate. No filesystem or
 //! authority effect occurs here. The builder replays pinned observations and
 //! retains held decisions without producing an executable candidate. Model-call
-//! plans and JSON editing await their typed adapters.
+//! plans share the same frozen policy, proof and replacement verification.
 #![cfg_attr(
     not(test),
-    expect(dead_code, reason = "Coordinator consumers are under construction.")
+    expect(
+        dead_code,
+        reason = "Some planning interfaces are consumed only by contract tests."
+    )
 )]
 use super::{cleanup, proposal};
 use crate::{
@@ -222,8 +225,29 @@ impl BuiltCleanupPlan {
 /// Construct one whole-file proposal per selected Rust path and bind decisions
 /// to the completed PLAN. Caller-supplied IDs/time are evidence identities, not
 /// authority. No source, journal, model or command effect occurs here.
+pub struct ModelPlanning<'a> {
+    pub request: &'a crate::domain::model::ModelRequest,
+    pub response: &'a crate::domain::model::ModelProposal,
+    pub call: &'a StoredRecord<crate::domain::records::ModelCallPayload>,
+}
 pub fn build_cleanup(
     r: CleanupRequest<'_>,
+    new_id: impl FnMut() -> Result<[u8; 16], IdentityError>,
+    guard: impl FnMut() -> Result<(), IdentityError>,
+) -> Result<BuiltCleanupPlan, IdentityError> {
+    build_selected(r, None, new_id, guard)
+}
+pub fn build_model(
+    r: CleanupRequest<'_>,
+    model: ModelPlanning<'_>,
+    new_id: impl FnMut() -> Result<[u8; 16], IdentityError>,
+    guard: impl FnMut() -> Result<(), IdentityError>,
+) -> Result<BuiltCleanupPlan, IdentityError> {
+    build_selected(r, Some(model), new_id, guard)
+}
+fn build_selected(
+    r: CleanupRequest<'_>,
+    model: Option<ModelPlanning<'_>>,
     mut new_id: impl FnMut() -> Result<[u8; 16], IdentityError>,
     mut guard: impl FnMut() -> Result<(), IdentityError>,
 ) -> Result<BuiltCleanupPlan, IdentityError> {
@@ -269,6 +293,50 @@ pub fn build_cleanup(
     }
     let analysis = analysis::analyze(r.source, r.pack, r.analysis_limits, &mut guard)?;
     let bound = cleanup::bind_findings(&analysis, r.findings, run_id)?;
+    if let Some(m) = &model {
+        m.request.validate()?;
+        m.response.verify_request(m.request)?;
+        m.call.verify_reference(&m.call.reference(), run_id)?;
+        let c = m.call.record().payload();
+        let pin = r
+            .policy
+            .record()
+            .payload()
+            .configuration()
+            .model
+            .profile
+            .as_ref()
+            .ok_or(invalid(
+                "model plan requires an explicitly selected model policy",
+            ))?;
+        if r.run.record().payload().requested_model_profile.as_deref()
+            != Some(pin.profile_id.as_str())
+            || c.serving_profile
+                != format!("{}@{}#{}", pin.profile_id, pin.profile_version, pin.digest)
+        {
+            return Err(invalid("model call/profile policy binding differs"));
+        }
+        if c.result != crate::domain::records::ModelCallResult::ValidProposal
+            || c.call_id != m.request.call_id
+            || c.context_artifact_hash != input_hash
+            || m.request.artifact_hash != input_hash
+            || c.context_paths
+                != m.request
+                    .files
+                    .iter()
+                    .map(|f| f.path.clone())
+                    .collect::<Vec<_>>()
+            || m.request.files.iter().any(|f| {
+                r.source.blobs().get(&f.blob_hash).map(Vec::as_slice)
+                    != Some(f.content_utf8.as_bytes())
+            })
+            || m.call.record().recorded_at() > r.recorded_at
+        {
+            return Err(invalid(
+                "model plan lacks exact recorded context/call binding",
+            ));
+        }
+    }
     let mut used = BTreeSet::new();
     for reference in [
         r.run.reference(),
@@ -308,10 +376,6 @@ pub fn build_cleanup(
     for f in &bound {
         guard()?;
         let mut fact = f.analyzed.facts(r.profile_qualified, r.budget_available);
-        if fact.content == ContentStatus::OptionalMetadata {
-            // JSON discovery is not a qualified whole-file field editor.
-            fact.adapter_supported = Gate::Fail;
-        }
         let probe = evaluator.evaluate(
             Subject::Finding {
                 reference: f.record.reference(),
@@ -320,8 +384,10 @@ pub fn build_cleanup(
             &fact,
             None,
         )?;
-        let supported = fact.content == ContentStatus::OptionalMarker
-            && fact.analysis_complete == Gate::Pass
+        let supported = matches!(
+            fact.content,
+            ContentStatus::OptionalMarker | ContentStatus::OptionalMetadata
+        ) && fact.analysis_complete == Gate::Pass
             && fact.protected_overlap_clear == Gate::Pass;
         let allowed_remove = probe.decision().matched_rule_ids().iter().any(|id| {
             cfg.rules
@@ -352,7 +418,16 @@ pub fn build_cleanup(
     let mut blobs = r.source.blobs().clone();
     let mut proposals = vec![];
     let mut replacement_bytes = 0u64;
-    for (path, selected) in groups {
+    let deterministic = if let Some(m) = &model {
+        groups
+            .iter()
+            .filter(|(path, _)| !m.request.files.iter().any(|f| &f.path == *path))
+            .map(|(path, refs)| (path.clone(), refs.clone()))
+            .collect()
+    } else {
+        std::mem::take(&mut groups)
+    };
+    for (path, selected) in deterministic {
         guard()?;
         let entry = entries
             .iter_mut()
@@ -380,12 +455,17 @@ pub fn build_cleanup(
         let p = Proposal {
             proposal_id: ProposalId::from_random_bytes(next_id()?),
             action: ProposalAction::Remove,
-            path,
+            path: path.clone(),
             before_blob_hash: *blob_hash,
             replacement: BlobRef {
                 digest: after_hash,
                 size_bytes: size,
-                media_type: "text/x-rust".into(),
+                media_type: if path.as_str().ends_with(".json") {
+                    "application/json"
+                } else {
+                    "text/x-rust"
+                }
+                .into(),
                 role: BlobRole::Replacement,
             },
             after_blob_hash: after_hash,
@@ -399,17 +479,145 @@ pub fn build_cleanup(
         blobs.insert(after_hash, after);
         proposals.push(p);
     }
+    if let Some(m) = &model {
+        use crate::domain::model::{IntentKind, ProposalStatus};
+        if m.response.status == ProposalStatus::Unsupported {
+            return Err(invalid("model did not support the requested work"));
+        }
+        for change in &m.response.changes {
+            guard()?;
+            let intents = m
+                .request
+                .intents
+                .iter()
+                .filter(|i| change.intent_ids.contains(&i.intent_id))
+                .collect::<Vec<_>>();
+            let refactors = intents
+                .iter()
+                .filter(|i| i.kind == IntentKind::Refactor)
+                .collect::<Vec<_>>();
+            let is_refactor = !refactors.is_empty();
+            if is_refactor && !change.path.as_str().ends_with(".rs") {
+                return Err(invalid("refactor requires supported Rust source"));
+            }
+            let selected = groups.get(&change.path).cloned().unwrap_or_default();
+            let before = r
+                .source
+                .blobs()
+                .get(&change.before_blob_hash)
+                .ok_or(IdentityError::MissingBlob)?;
+            let after = change.replacement_utf8.as_bytes().to_vec();
+            if !is_refactor
+                && (selected.is_empty()
+                    || cleanup::rust_replacement(
+                        &change.path,
+                        before,
+                        &bound,
+                        &selected,
+                        &mut guard,
+                    )? != after)
+            {
+                return Err(invalid(
+                    "model removal differs from registered syntax-aware edit",
+                ));
+            }
+            let hash = Digest::of_bytes(&after);
+            let size = UInt::new(after.len() as u64);
+            replacement_bytes = replacement_bytes
+                .checked_add(size.get())
+                .ok_or(IdentityError::InvalidUInt)?;
+            let proposal = Proposal {
+                proposal_id: ProposalId::from_random_bytes(next_id()?),
+                action: if is_refactor {
+                    ProposalAction::Transform
+                } else {
+                    ProposalAction::Remove
+                },
+                path: change.path.clone(),
+                before_blob_hash: change.before_blob_hash,
+                replacement: BlobRef {
+                    digest: hash,
+                    size_bytes: size,
+                    media_type: if change.path.as_str().ends_with(".json") {
+                        "application/json"
+                    } else {
+                        "text/x-rust"
+                    }
+                    .into(),
+                    role: BlobRole::Replacement,
+                },
+                after_blob_hash: hash,
+                finding_refs: selected.values().copied().collect(),
+                refactor_request: if is_refactor {
+                    Some(
+                        refactors
+                            .iter()
+                            .map(|i| i.instruction.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    )
+                } else {
+                    None
+                },
+                intended_behavior_change: None,
+            };
+            if is_refactor && !selected.is_empty() {
+                let ids = r
+                    .findings
+                    .iter()
+                    .filter(|f| selected.contains_key(&f.reference().record_id))
+                    .filter_map(|f| f.record().payload().rule_id().map(str::to_owned))
+                    .collect::<BTreeSet<_>>();
+                if !r
+                    .pack
+                    .marker_removed(&change.path, &after, &ids, &mut guard)?
+                {
+                    return Err(invalid(
+                        "refactor did not remove its authorized registered markers",
+                    ));
+                }
+            }
+            proposal::verify_bytes(&proposal, before, &after, r.findings)?;
+            let Some(Entry::File {
+                blob_hash,
+                size_bytes,
+                ..
+            }) = entries.iter_mut().find(|e| e.path() == &change.path)
+            else {
+                return Err(invalid("model adds an unsupported path"));
+            };
+            *blob_hash = hash;
+            *size_bytes = size;
+            blobs.insert(hash, after);
+            proposals.push(proposal);
+        }
+        proposals.sort_by(|a, b| a.path.cmp(&b.path));
+    }
     let expected = ArtifactManifest::new(entries)?;
-    let plan = StoredRecord::new(RecordEnvelope::new(plan_id, run_id, r.recorded_at, None, PlanPayload {
-        previous_plan_ref: r.previous_plan.map(StoredRecord::reference),
-        input_artifact_hash: input_hash,
-        expected_output_artifact_hash: expected.digest()?,
-        policy_ref: r.policy.reference(),
-        proposals,
-        model_call_refs: vec![],
-        limitations: vec!["Registered standalone Rust comment removal only; JSON editing and refactoring are unsupported by this builder.".into(),
-            "Lexical preservation is not build or behavioral validation; qualification, authority, validation, review and export remain separate gates.".into()],
-    })?)?;
+    let mut limitations=vec!["Registered standalone Rust comment and allowlisted JSON object-field removal; arbitrary metadata edits require a separately supported intent.".into(),"Passing checks bound observed coverage; they do not prove general behavioral equivalence or human authorship.".into()];
+    if let Some(m) = &model
+        && m.response.status == crate::domain::model::ProposalStatus::NoChange
+    {
+        limitations.push("The model returned NO_CHANGE. Requested refactoring is not certified complete; review this unchanged candidate and its coverage explicitly.".into());
+    }
+    let plan = StoredRecord::new(RecordEnvelope::new(
+        plan_id,
+        run_id,
+        r.recorded_at,
+        None,
+        PlanPayload {
+            previous_plan_ref: r.previous_plan.map(StoredRecord::reference),
+            input_artifact_hash: input_hash,
+            expected_output_artifact_hash: expected.digest()?,
+            policy_ref: r.policy.reference(),
+            proposals,
+            model_call_refs: model
+                .as_ref()
+                .map(|m| vec![m.call.reference()])
+                .unwrap_or_default(),
+            limitations,
+        },
+    )?)?;
     let caps = &cfg.budget_caps;
     let over_budget = plan.record().payload().proposals.len() as u64 > caps.max_changed_files.get()
         || replacement_bytes > caps.max_replacement_bytes.get();
@@ -471,25 +679,103 @@ pub fn build_cleanup(
             result.into_decision(),
         )?)?);
     }
+    for p in plan
+        .record()
+        .payload()
+        .proposals
+        .iter()
+        .filter(|p| p.refactor_request.is_some())
+    {
+        let fact = EligibilityFacts {
+            artifact_hash: input_hash,
+            location: crate::domain::records::Location::new(
+                Some(p.path.clone()),
+                Some(p.before_blob_hash),
+                None,
+            )?,
+            content: ContentStatus::ExplicitRefactor,
+            adapter_supported: Gate::Pass,
+            scope_allowed: Gate::Pass,
+            profile_qualified: r.profile_qualified,
+            budget_available: if over_budget {
+                Gate::Fail
+            } else {
+                r.budget_available
+            },
+            analysis_complete: if analysis
+                .coverage()
+                .iter()
+                .any(|c| c.path == p.path && c.syntax_complete)
+            {
+                Gate::Pass
+            } else {
+                Gate::Fail
+            },
+            protected_overlap_clear: Gate::Pass,
+            confirmed_secret: analysis.withheld_from_model().contains(&p.path),
+            suspected_malicious: false,
+        };
+        let intent = ChangeIntent {
+            artifact_hash: input_hash,
+            location: fact.location.clone(),
+            plan_ref: plan.reference(),
+            proposal_id: p.proposal_id,
+            action: ChangeAction::Transform,
+            supported_replacement: Gate::Pass,
+            validation_preserved: r.validation_preserved,
+            replacement_bytes: p.replacement.size_bytes,
+        };
+        let result = evaluator.evaluate(
+            Subject::Refactor {
+                location: &fact.location,
+                explicit_request: Gate::Pass,
+            },
+            &fact,
+            Some(&intent),
+        )?;
+        held |= result.decision().action() != Action::Transform
+            || result.restrictions().block_export
+            || result.restrictions().block_project_execution;
+        evaluations.push(EvaluationInput {
+            proposal_id: Some(p.proposal_id),
+            finding_ref: None,
+            facts: fact,
+            explicit_request: Gate::Pass,
+            validation_preserved: r.validation_preserved,
+        });
+        decisions.push(StoredRecord::new(RecordEnvelope::new(
+            RecordId::from_random_bytes(next_id()?),
+            run_id,
+            r.recorded_at,
+            None,
+            result.into_decision(),
+        )?)?);
+    }
     decisions.sort_by_key(|d| d.reference().record_id);
     guard()?;
     let verified = if held {
         None
     } else {
-        Some(verify(PlanEvidence {
-            run: r.run,
-            compiled: r.compiled,
-            policy: r.policy,
-            capture: r.capture,
-            plan: &plan,
-            previous_plan: r.previous_plan,
-            input,
-            expected: &expected,
-            blobs: &blobs,
-            findings: r.findings,
-            decisions: &decisions,
-            evaluations: &evaluations,
-        })?)
+        Some(verify_with_calls(
+            PlanEvidence {
+                run: r.run,
+                compiled: r.compiled,
+                policy: r.policy,
+                capture: r.capture,
+                plan: &plan,
+                previous_plan: r.previous_plan,
+                input,
+                expected: &expected,
+                blobs: &blobs,
+                findings: r.findings,
+                decisions: &decisions,
+                evaluations: &evaluations,
+            },
+            &model
+                .as_ref()
+                .map(|m| vec![m.call.clone()])
+                .unwrap_or_default(),
+        )?)
     };
     guard()?;
     Ok(BuiltCleanupPlan {
@@ -503,6 +789,12 @@ pub fn build_cleanup(
 }
 
 pub fn verify(e: PlanEvidence<'_>) -> Result<VerifiedPlan, IdentityError> {
+    verify_with_calls(e, &[])
+}
+fn verify_with_calls(
+    e: PlanEvidence<'_>,
+    calls: &[StoredRecord<crate::domain::records::ModelCallPayload>],
+) -> Result<VerifiedPlan, IdentityError> {
     let run_id = e.run.record().run_id();
     let run = e.run.record().payload();
     let evaluator = source_context(e.run, e.compiled, e.policy, e.capture, e.input, e.blobs)?;
@@ -524,8 +816,16 @@ pub fn verify(e: PlanEvidence<'_>) -> Result<VerifiedPlan, IdentityError> {
         }
         _ => return Err(invalid("previous plan is missing or unexpected")),
     }
-    if !plan.model_call_refs.is_empty() {
-        return Err(invalid("model-call plan verification is not supported yet"));
+    if calls.len() != plan.model_call_refs.len() {
+        return Err(invalid("model-call evidence is missing or unexpected"));
+    }
+    for (call, reference) in calls.iter().zip(&plan.model_call_refs) {
+        call.verify_reference(reference, run_id)?;
+        if call.record().payload().result != crate::domain::records::ModelCallResult::ValidProposal
+            || call.record().payload().context_artifact_hash != plan.input_artifact_hash
+        {
+            return Err(invalid("model call does not support this plan"));
+        }
     }
     let caps = &e.policy.record().payload().configuration().budget_caps;
     let mut files = BTreeMap::new();
@@ -623,11 +923,10 @@ pub fn verify(e: PlanEvidence<'_>) -> Result<VerifiedPlan, IdentityError> {
                 return Err(invalid("proposal finding targets different bytes"));
             }
         }
-        let subjects: Vec<_> = if p.finding_refs.is_empty() {
-            vec![None]
-        } else {
-            p.finding_refs.iter().copied().map(Some).collect()
-        };
+        let mut subjects = p.finding_refs.iter().copied().map(Some).collect::<Vec<_>>();
+        if p.refactor_request.is_some() || subjects.is_empty() {
+            subjects.push(None);
+        }
         for subject in subjects {
             let matches: Vec<_> = e
                 .evaluations
@@ -652,9 +951,13 @@ pub fn verify(e: PlanEvidence<'_>) -> Result<VerifiedPlan, IdentityError> {
                 location: input.facts.location.clone(),
                 plan_ref: e.plan.reference(),
                 proposal_id: p.proposal_id,
-                action: match p.action {
-                    ProposalAction::Remove => ChangeAction::Remove,
-                    _ => ChangeAction::Transform,
+                action: if subject.is_some() && p.refactor_request.is_some() {
+                    ChangeAction::Remove
+                } else {
+                    match p.action {
+                        ProposalAction::Remove => ChangeAction::Remove,
+                        _ => ChangeAction::Transform,
+                    }
                 },
                 supported_replacement: Gate::Pass,
                 validation_preserved: input.validation_preserved,
@@ -671,7 +974,12 @@ pub fn verify(e: PlanEvidence<'_>) -> Result<VerifiedPlan, IdentityError> {
                 },
             };
             let result = evaluator.evaluate(target, &input.facts, Some(&intent))?;
-            if result.decision().action() != proposal::action(p.action)
+            let expected_action = if subject.is_some() && p.refactor_request.is_some() {
+                Action::Remove
+            } else {
+                proposal::action(p.action)
+            };
+            if result.decision().action() != expected_action
                 || result.restrictions().block_export
                 || result.restrictions().block_project_execution
             {
@@ -924,6 +1232,152 @@ mod cleanup_tests {
             )])
         }
     }
+    #[test]
+    fn model_refactor_combines_registered_cleanup_and_preserves_protected_notice() {
+        use crate::domain::{
+            identity::{OperationId, WireVersion},
+            model::*,
+            policy::{ProfilePin, Rule, RuleMatch, Scope, ScopeKind},
+            records::{IdentityStatus, ModelCallPayload, ModelCallResult},
+        };
+        let mut f = Real::new(&[
+            (
+                "a.rs",
+                b"// Generated by Sample\n// Copyright Example\nfn old() {}\n",
+            ),
+            ("b.rs", b"// Generated by Sample\nfn untouched() {}\n"),
+        ]);
+        let deterministic = f.build();
+        let original = std::str::from_utf8(
+            f.source
+                .blobs()
+                .get(&Digest::of_bytes(
+                    b"// Generated by Sample\n// Copyright Example\nfn old() {}\n",
+                ))
+                .unwrap(),
+        )
+        .unwrap()
+        .to_owned();
+        let replacement = deterministic
+            .plan()
+            .record()
+            .payload()
+            .proposals
+            .iter()
+            .find(|p| p.path.as_str() == "a.rs")
+            .map(|p| {
+                String::from_utf8(deterministic.blobs()[&p.after_blob_hash].clone())
+                    .unwrap()
+                    .replace("fn old()", "fn renamed()")
+            })
+            .unwrap();
+        let pin = ProfilePin {
+            profile_id: "cw-qwen-coder-small-v1".into(),
+            profile_version: "0.1.0".into(),
+            digest: Digest::of_bytes(b"model-profile"),
+        };
+        f.configure(|c| {
+            c.model.profile = Some(pin.clone());
+            c.budget_caps.max_model_calls = UInt::new(4);
+            c.budget_caps.max_context_tokens = UInt::new(6144);
+            c.budget_caps.max_model_response_bytes = UInt::new(262144);
+            c.rules.push(Rule {
+                rule_id: "explicit-refactor".into(),
+                matcher: RuleMatch {
+                    scope: Scope {
+                        kind: ScopeKind::AllCaptured,
+                        paths: vec![],
+                    },
+                    category: RuleCategory::RefactorRequest,
+                    detector_rule_ids: vec![],
+                },
+                action: Action::Transform,
+                reason_code: "PROFILE_EXPLICIT_REFACTOR".parse().unwrap(),
+            });
+            c.rules.sort_by(|a, b| a.rule_id.cmp(&b.rule_id));
+        });
+        let mut run = f.base.run.record().payload().clone();
+        run.requested_model_profile = Some(pin.profile_id.clone());
+        f.base.run = record(1, run);
+        let request = ModelRequest {
+            schema_version: WireVersion::V0_1_0,
+            call_id: OperationId::from_random_bytes([90; 16]),
+            artifact_hash: f.source.manifest().digest().unwrap(),
+            intents: vec![Intent {
+                intent_id: OperationId::from_random_bytes([91; 16]),
+                kind: IntentKind::Refactor,
+                instruction: "Rename the private helper and remove its registered optional marker."
+                    .into(),
+                target_paths: vec!["a.rs".parse().unwrap()],
+            }],
+            files: vec![ContextFile {
+                path: "a.rs".parse().unwrap(),
+                blob_hash: Digest::of_bytes(original.as_bytes()),
+                role: ContextRole::Editable,
+                content_utf8: original,
+            }],
+        };
+        let call = record(
+            92,
+            ModelCallPayload {
+                call_id: request.call_id,
+                adapter: super::tests::component(),
+                model_name: "fixture".into(),
+                model_revision: None,
+                model_digest: Some(Digest::of_bytes(b"weights")),
+                identity_status: IdentityStatus::Observed,
+                serving_profile: format!(
+                    "{}@{}#{}",
+                    pin.profile_id, pin.profile_version, pin.digest
+                ),
+                context_artifact_hash: request.artifact_hash,
+                context_paths: vec![request.files[0].path.clone()],
+                request_template_version: "0.1.0".into(),
+                started_at: now(0),
+                duration_ms: UInt::new(1),
+                result: ModelCallResult::ValidProposal,
+            },
+        );
+        let response = ModelProposal {
+            schema_version: WireVersion::V0_1_0,
+            call_id: request.call_id,
+            artifact_hash: request.artifact_hash,
+            status: ProposalStatus::Proposal,
+            changes: vec![ProposedChange {
+                intent_ids: vec![request.intents[0].intent_id],
+                path: request.files[0].path.clone(),
+                before_blob_hash: request.files[0].blob_hash,
+                replacement_utf8: replacement,
+            }],
+            limitations: vec![],
+        };
+        let build = |response: &ModelProposal| {
+            build_model(
+                f.request(),
+                ModelPlanning {
+                    request: &request,
+                    response,
+                    call: &call,
+                },
+                ids(),
+                || Ok(()),
+            )
+        };
+        let good = build(&response).unwrap();
+        assert!(good.verified().is_some());
+        assert_eq!(good.plan().record().payload().proposals.len(), 2);
+        let mut bad = response.clone();
+        bad.changes[0].replacement_utf8 = bad.changes[0]
+            .replacement_utf8
+            .replace("Copyright Example", "Copyright Another");
+        assert!(build(&bad).is_err());
+        let mut bad = response.clone();
+        bad.changes[0].replacement_utf8 = format!(
+            "// Generated by Sample\n{}",
+            bad.changes[0].replacement_utf8
+        );
+        assert!(build(&bad).is_err());
+    }
     fn actions(p: &BuiltCleanupPlan) -> Vec<Action> {
         p.decisions()
             .iter()
@@ -1124,7 +1578,7 @@ mod cleanup_tests {
     }
 
     #[test]
-    fn metadata_removal_and_transform_are_held_by_the_missing_editor_boundary() {
+    fn metadata_removal_uses_the_editor_and_unsupported_transform_is_held() {
         for action in [Action::Remove, Action::Transform] {
             let mut f = Real::new(&[("meta.json", br#"{"generator":"Sample","keep":true}"#)]);
             f.configure(|c| {
@@ -1133,10 +1587,19 @@ mod cleanup_tests {
                 c.rules[0].action = action;
             });
             let p = f.build();
-            assert!(p.verified().is_none());
-            assert!(p.plan().record().payload().proposals.is_empty());
-            assert_eq!(p.expected(), f.source.manifest());
-            assert!(actions(&p).contains(&Action::HumanReview));
+            if action == Action::Remove {
+                let verified = p.verified().expect("registered metadata edit");
+                assert_eq!(
+                    verified.files().values().next().unwrap(),
+                    br#"{"keep":true}"#
+                );
+                assert_eq!(p.plan().record().payload().proposals.len(), 1);
+            } else {
+                assert!(p.verified().is_none());
+                assert!(p.plan().record().payload().proposals.is_empty());
+                assert_eq!(p.expected(), f.source.manifest());
+                assert!(actions(&p).contains(&Action::HumanReview));
+            }
         }
     }
 

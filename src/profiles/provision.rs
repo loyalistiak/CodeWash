@@ -175,6 +175,22 @@ pub fn host_components(
 
 /// Resolve physical locators and exact pins for the explicitly selected CI profile.
 pub fn import_ci(root: &Path) -> Result<ImportedRunner, IdentityError> {
+    import_profile(root, "cw-ci-rootless-v1")
+}
+pub fn import_profile(root: &Path, name: &str) -> Result<ImportedRunner, IdentityError> {
+    let selected_limits = match name {
+        "cw-ci-rootless-v1" => ci_limits(),
+        "cw-deterministic-rust-v1" => ExecutionLimits {
+            memory_bytes: UInt::new(4294967296),
+            swap_bytes: UInt::new(0),
+            cpu_quota_us: UInt::new(400000),
+            cpu_period_us: UInt::new(100000),
+            max_processes: UInt::new(256),
+            scratch_bytes: UInt::new(4294967296),
+            stop_grace_ms: UInt::new(2000),
+        },
+        _ => return Err(invalid("unsupported explicitly selected runner profile")),
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -278,10 +294,10 @@ pub fn import_ci(root: &Path) -> Result<ImportedRunner, IdentityError> {
         "deny",
         &fs::read(config_snapshot.join("deny.toml")).map_err(|_| IdentityError::MissingBlob)?,
     )?;
-    let limits = ci_limits();
+    let limits = selected_limits;
     let doc = ProfileDocument {
         schema_version: WireVersion::V0_1_0,
-        profile_id: "cw-ci-rootless-v1".into(),
+        profile_id: name.into(),
         profile_version: "0.1.0".into(),
         kind: ProfileKind::Runner,
         definition: Definition::Runner(RunnerDefinition {

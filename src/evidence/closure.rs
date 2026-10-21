@@ -1,8 +1,4 @@
 //! Exact journal-prefix dependencies and portable artifact inventory.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Foreground export wiring is pending.")
-)]
 use super::journal::{History, RecordObject};
 use crate::domain::{
     event::Checkpoint,
@@ -82,6 +78,16 @@ pub fn artifacts(records: &BTreeMap<RecordId, RecordObject>) -> BTreeSet<Digest>
     }
     out
 }
+pub fn original_input(h: &History) -> Result<Digest, IdentityError> {
+    h.events
+        .iter()
+        .flat_map(|e| e.event().record_refs())
+        .find_map(|r| match h.resolve(*r).ok()? {
+            RecordObject::Capture(c) => Some(c.record().payload().artifact_hash()),
+            _ => None,
+        })
+        .ok_or(invalid("original capture missing"))
+}
 pub fn verify_manifest(
     h: &History,
     manifest: &StoredRecord<ExportManifestPayload>,
@@ -120,11 +126,7 @@ pub fn verify_manifest(
     };
     crate::review::binding::verify(h, review)?;
     if p.output_artifact_hash != review.record().payload().artifact_hash
-        || p.input_artifact_hash
-            != h.plan(review.record().payload().plan_ref)?
-                .record()
-                .payload()
-                .input_artifact_hash
+        || p.input_artifact_hash != original_input(h)?
         || run.record().record_id() != h.run_id.record_id()
     {
         return Err(invalid("export source/review binding differs"));

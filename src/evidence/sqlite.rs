@@ -7,7 +7,10 @@
 //! receipt. Interrupted processing is quarantined rather than replayed.
 #![cfg_attr(
     not(test),
-    expect(dead_code, reason = "Foreground storage wiring is pending.")
+    expect(
+        dead_code,
+        reason = "Some storage ports are exercised only by contract tests."
+    )
 )]
 use super::{
     blobs::{self, BlobStore, invalid},
@@ -226,7 +229,37 @@ impl SqliteJournal {
     }
     /// An optional independently held prefix checkpoint detects tail loss or a
     /// changed prefix. A store owner's complete rewrite is outside this trust model.
+    /// A consistent read transaction does not take the writer lease, recover,
+    /// change projections, or create a missing database.
+    pub fn snapshot(root: &Path) -> Result<History, IdentityError> {
+        blobs::private_directory(root)?;
+        blobs::private_file(&root.join("journal.sqlite"))?;
+        let db = sql(Connection::open_with_flags(
+            root.join("journal.sqlite"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        ))?;
+        sql(db.execute_batch("PRAGMA synchronous=EXTRA; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; BEGIN DEFERRED;"))?;
+        Self::integrity(&db)?;
+        let h = Self::load(&db)?;
+        if h.replay()? != Self::saved_view(&db)? {
+            return Err(invalid("read projection differs from journal"));
+        }
+        h.verify_objects(&BlobStore::open(root, false)?)?;
+        Ok(h)
+    }
     pub fn open(root: &Path, anchor: Option<Checkpoint>) -> Result<Self, IdentityError> {
+        Self::open_mode(root, anchor, false)
+    }
+    pub fn recover(root: &Path, anchor: Option<Checkpoint>) -> Result<Self, IdentityError> {
+        Self::open_mode(root, anchor, true)
+    }
+    fn open_mode(
+        root: &Path,
+        anchor: Option<Checkpoint>,
+        reconcile: bool,
+    ) -> Result<Self, IdentityError> {
         let lease = WriterLease::acquire(root)?;
         if lease.root.join("QUARANTINED").exists() {
             return Err(invalid("evidence store is quarantined"));
@@ -272,6 +305,12 @@ impl SqliteJournal {
             #[cfg(test)]
             fault: Fault::None,
         };
+        if reconcile
+            && store.view.writer.stage == Stage::Exporting
+            && store.try_reconcile_publication().unwrap_or(false)
+        {
+            return Ok(store);
+        }
         if store.view.writer.stage != Stage::Terminal
             && let Err(e) = store.recover_interrupted()
         {
@@ -681,14 +720,30 @@ impl SqliteJournal {
         plan: &StoredRecord<PlanPayload>,
         at: Timestamp,
     ) -> Result<(), IdentityError> {
-        let mut h = self.wash_checkpoint(expected, Stage::Analyzing)?;
+        let stage = self.view.writer.stage;
+        if !matches!(stage, Stage::Analyzing | Stage::Planning) {
+            return Err(invalid("planning is outside the initial or rework gate"));
+        }
+        let mut h = self.wash_checkpoint(expected, stage)?;
         plan.verify_reference(&plan.reference(), h.run_id)?;
+        let latest = h
+            .events
+            .iter()
+            .rev()
+            .flat_map(|e| e.event().record_refs())
+            .find(|r| matches!(h.resolve(**r), Ok(RecordObject::Plan(_))))
+            .copied();
+        let previous = plan.record().payload().previous_plan_ref;
         if plan.record().payload().input_artifact_hash != self.view.writer.active_artifact
-            || plan.record().payload().previous_plan_ref.is_some()
             || plan.record().recorded_at() > at
+            || if stage == Stage::Planning {
+                previous != latest || previous.is_none()
+            } else {
+                previous.is_some()
+            }
         {
             return Err(invalid(
-                "WASH plan does not bind the current captured source",
+                "plan does not bind the current capture and previous revision",
             ));
         }
         let refs = batch
@@ -708,13 +763,15 @@ impl SqliteJournal {
                 "persisted WASH plan differs from the supplied PLAN",
             ));
         }
-        Self::transition_at(
-            &mut h,
-            Transition::new(Some(Stage::Analyzing), Stage::Planning, None, None)
-                .map_err(|_| invalid("invalid WASH planning transition"))?,
-            vec![],
-            at,
-        )?;
+        if stage == Stage::Analyzing {
+            Self::transition_at(
+                &mut h,
+                Transition::new(Some(Stage::Analyzing), Stage::Planning, None, None)
+                    .map_err(|_| invalid("invalid initial planning transition"))?,
+                vec![],
+                at,
+            )?;
+        }
         Self::add_at(&mut h, refs, at)?;
         Self::transition_at(
             &mut h,
@@ -821,6 +878,85 @@ impl SqliteJournal {
     }
     /// Add a complete validation report and its required evidence under the
     /// current phase/checkpoint. This never advances review on an incomplete check.
+    pub fn rework_capture(
+        &mut self,
+        expected: Checkpoint,
+        batch: EvidenceBatch,
+        at: Timestamp,
+    ) -> Result<(), IdentityError> {
+        let mut h = self.wash_checkpoint(expected, Stage::Planning)?;
+        let references = batch
+            .records
+            .iter()
+            .map(RecordObject::reference)
+            .collect::<Vec<_>>();
+        if batch
+            .records
+            .iter()
+            .any(|r| !matches!(r, RecordObject::Capture(_) | RecordObject::Finding(_)))
+        {
+            return Err(invalid(
+                "rework capture accepts only current capture/finding observations",
+            ));
+        }
+        for (hash, bytes) in &batch.blobs {
+            self.blobs.put(*hash, bytes)?;
+        }
+        Self::merge(&mut h, batch)?;
+        Self::add_at(&mut h, references, at)?;
+        self.commit(h, WriteKind::Other)
+    }
+    pub fn record_model_call(
+        &mut self,
+        expected: Checkpoint,
+        call: &StoredRecord<crate::domain::records::ModelCallPayload>,
+        registry: &crate::profiles::registry::Registry,
+        pin: &crate::domain::policy::ProfilePin,
+        at: Timestamp,
+    ) -> Result<(), IdentityError> {
+        let stage = self.view.writer.stage;
+        if !matches!(stage, Stage::Analyzing | Stage::Planning) {
+            return Err(invalid("model call is outside planning"));
+        }
+        let mut h = self.wash_checkpoint(expected, stage)?;
+        call.verify_reference(&call.reference(), h.run_id)?;
+        if call.record().recorded_at() > at
+            || call.record().payload().context_artifact_hash != self.view.writer.active_artifact
+        {
+            return Err(invalid("model observation is stale"));
+        }
+        let attachments = registry.attachments(pin)?;
+        let manifest = ArtifactManifest::new(
+            attachments
+                .iter()
+                .map(|(hash, bytes)| {
+                    Entry::from_bytes(
+                        format!(
+                            "model-{}.json",
+                            hash.to_string().trim_start_matches("sha256:")
+                        )
+                        .parse()
+                        .expect("digest path"),
+                        bytes,
+                        false,
+                    )
+                })
+                .collect(),
+        )?;
+        for (hash, bytes) in &attachments {
+            self.blobs.put(*hash, bytes)?;
+        }
+        Self::merge(
+            &mut h,
+            EvidenceBatch {
+                records: vec![RecordObject::new(call)?],
+                blobs: attachments,
+                manifests: vec![manifest],
+            },
+        )?;
+        Self::add_at(&mut h, vec![call.reference()], at)?;
+        self.commit(h, WriteKind::Other)
+    }
     pub fn record_validation(
         &mut self,
         expected: Checkpoint,
@@ -831,6 +967,8 @@ impl SqliteJournal {
         use crate::domain::validation::ValidationStage;
         let stage = if report.record().payload().stage == ValidationStage::Candidate {
             Stage::Validating
+        } else if self.view.writer.stage == Stage::Planning {
+            Stage::Planning
         } else {
             Stage::Analyzing
         };
@@ -1105,6 +1243,20 @@ impl SqliteJournal {
         {
             return Err(invalid("export grant targets stale approval"));
         }
+        let RecordObject::Review(current) = h.resolve(review_ref)? else {
+            return Err(invalid("review missing"));
+        };
+        let wanted = crate::review::summary::build(
+            &h,
+            session.clone(),
+            crate::domain::records::ReviewDecision::ApproveExport,
+            current.record().payload().limitations.clone(),
+        )?;
+        if current.record().payload() != &wanted {
+            return Err(invalid(
+                "approval belongs to an earlier plan or validation gate",
+            ));
+        }
         Self::merge(
             &mut h,
             EvidenceBatch {
@@ -1171,10 +1323,52 @@ impl SqliteJournal {
         )?;
         self.commit(h, WriteKind::Other)
     }
+    pub fn publication_locator(
+        &self,
+        destination: &crate::export::publish::Destination,
+        operation: OperationId,
+    ) -> Result<(), IdentityError> {
+        self.check_files()?;
+        let mut f = blobs::create_private(
+            &self
+                .lease
+                .root
+                .join(format!("publication-{operation}.json")),
+        )?;
+        blobs::io(f.write_all(&serde_json::to_vec(&destination.locator(operation))?))?;
+        blobs::io(f.sync_all())?;
+        blobs::sync_directory(&self.lease.root)
+    }
+    fn try_reconcile_publication(&mut self) -> Result<bool, IdentityError> {
+        let Some(op) = self.view.writer.unfinished_operation else {
+            return Ok(false);
+        };
+        let path = self.lease.root.join(format!("publication-{op}.json"));
+        blobs::private_file(&path)?;
+        if blobs::io(fs::metadata(&path))?.len() > 65536 {
+            return Err(invalid("publication locator exceeds bound"));
+        }
+        let locator: crate::export::publish::PublicationLocator =
+            decode_json(&blobs::io(fs::read(path))?)?;
+        if locator.operation != op {
+            return Err(invalid("publication locator operation differs"));
+        }
+        let published = locator.recover()?;
+        self.complete_export_inner(&published, journal::now()?, true)?;
+        Ok(true)
+    }
     pub fn complete_export(
         &mut self,
         published: &crate::export::publish::PublishedExport,
         at: Timestamp,
+    ) -> Result<(), IdentityError> {
+        self.complete_export_inner(published, at, false)
+    }
+    fn complete_export_inner(
+        &mut self,
+        published: &crate::export::publish::PublishedExport,
+        at: Timestamp,
+        reconciled: bool,
     ) -> Result<(), IdentityError> {
         self.writable()?;
         let mut h = self.validate()?;
@@ -1194,6 +1388,51 @@ impl SqliteJournal {
                 ..Default::default()
             },
         )?;
+        if reconciled {
+            let intent = h
+                .events
+                .iter()
+                .find(|e| {
+                    e.event().event_type() == EventType::ExportPrepared
+                        && e.event().operation_id() == Some(p.operation_id)
+                })
+                .ok_or(invalid("publication intent missing"))?
+                .event_hash();
+            let recovery = StoredRecord::new(crate::domain::records::RecordEnvelope::new(
+                RecordId::from_random_bytes(journal::random_bytes()?),
+                h.run_id,
+                at,
+                None,
+                crate::domain::records::RecoveryPayload {
+                    interrupted_operation_id: p.operation_id,
+                    intent_event_hash: intent,
+                    observed_artifact_hash: Some(p.output_artifact_hash),
+                    receipt_ref: Some(receipt.reference()),
+                    disposition: crate::domain::records::RecoveryDisposition::PublishedConfirmed,
+                    action: crate::domain::records::RecoveryAction::ReconciledExport,
+                    reason_code: "PROFILE_PUBLISHED_CONFIRMED"
+                        .parse()
+                        .map_err(|_| invalid("invalid recovery reason"))?,
+                },
+            )?)?;
+            Self::merge(
+                &mut h,
+                EvidenceBatch {
+                    records: vec![RecordObject::new(&recovery)?],
+                    ..Default::default()
+                },
+            )?;
+            journal::append(
+                &mut h,
+                EventData {
+                    event_type: EventType::RecoveryRecorded,
+                    operation_id: Some(p.operation_id),
+                    record_refs: vec![recovery.reference()],
+                    transition: None,
+                },
+                at,
+            )?;
+        }
         journal::append(
             &mut h,
             EventData {
@@ -1217,6 +1456,120 @@ impl SqliteJournal {
             at,
         )?;
         self.commit(h, WriteKind::Other)
+    }
+    pub fn orphan_blobs(&self) -> Result<Vec<crate::domain::identity::Digest>, IdentityError> {
+        let h = self.validate()?;
+        let pins = super::retention::pinned(&h)?;
+        Ok(self
+            .blobs
+            .inventory()?
+            .into_iter()
+            .filter(|d| !pins.contains(d))
+            .collect())
+    }
+    /// User-authorized orphan cleanup. Canonical records and every referenced
+    /// blob remain available; no retention action widens export authority.
+    pub fn retain(
+        &mut self,
+        expected: Checkpoint,
+        planned: &StoredRecord<crate::domain::records::RetentionPayload>,
+        at: Timestamp,
+    ) -> Result<StoredRecord<crate::domain::records::RetentionPayload>, IdentityError> {
+        use crate::domain::records::{ActorBasis, ActorKind, RetentionReason, RetentionStatus};
+        self.check_files()?;
+        if self.view.quarantined {
+            return Err(invalid("quarantined evidence cannot be retained"));
+        }
+        let mut h = self.validate()?;
+        let p = planned.record().payload();
+        if self.view.journal != expected
+            || self.view.writer.unfinished_operation.is_some()
+            || self.view.writer.stage != Stage::Terminal
+            || p.status != RetentionStatus::Planned
+            || p.actor.kind != ActorKind::Human
+            || p.actor.identity_basis != ActorBasis::LocalSession
+            || p.reason != RetentionReason::OrphanCleanup
+            || planned.record().recorded_at() != at
+            || p.affected_blob_hashes.len() > 1024
+        {
+            return Err(invalid("explicit terminal orphan retention required"));
+        }
+        planned.verify_reference(&planned.reference(), h.run_id)?;
+        let owner = h
+            .records
+            .values()
+            .find_map(|r| {
+                if let RecordObject::Run(r) = r {
+                    Some(&r.record().payload().requested_by)
+                } else {
+                    None
+                }
+            })
+            .ok_or(invalid("retention owner missing"))?;
+        if &p.actor != owner {
+            return Err(invalid("retention actor does not own the run"));
+        }
+        super::retention::check(&h, p)?;
+        if h.records.values().any(|r|matches!(r,RecordObject::Retention(r)if r.record().payload().operation_id==p.operation_id)){return Err(invalid("retention operation ID already used"));}
+        for hash in &p.affected_blob_hashes {
+            self.blobs.read(*hash)?;
+        }
+        Self::merge(
+            &mut h,
+            EvidenceBatch {
+                records: vec![RecordObject::new(planned)?],
+                ..Default::default()
+            },
+        )?;
+        Self::add_at(&mut h, vec![planned.reference()], at)?;
+        self.commit(h, WriteKind::Other)?;
+        let deletion = (|| {
+            for hash in &p.affected_blob_hashes {
+                let fresh = self.validate()?;
+                super::retention::check(&fresh, p)?;
+                self.blobs.remove_orphan(*hash)?;
+            }
+            Ok::<(), IdentityError>(())
+        })();
+        let mut h = self.validate()?;
+        let at = journal::now()?;
+        let mut result = p.clone();
+        result.status = if deletion.is_ok() {
+            RetentionStatus::Completed
+        } else {
+            RetentionStatus::Failed
+        };
+        result.effective_at = if deletion.is_ok() { Some(at) } else { None };
+        let result = StoredRecord::new(crate::domain::records::RecordEnvelope::new(
+            RecordId::from_random_bytes(journal::random_bytes()?),
+            h.run_id,
+            at,
+            Some(planned.reference()),
+            result,
+        )?)?;
+        Self::merge(
+            &mut h,
+            EvidenceBatch {
+                records: vec![RecordObject::new(&result)?],
+                ..Default::default()
+            },
+        )?;
+        if deletion.is_ok() {
+            journal::append(
+                &mut h,
+                EventData {
+                    event_type: EventType::RetentionApplied,
+                    operation_id: Some(p.operation_id),
+                    record_refs: vec![result.reference()],
+                    transition: None,
+                },
+                at,
+            )?;
+        } else {
+            Self::add_at(&mut h, vec![result.reference()], at)?;
+        }
+        self.commit(h, WriteKind::Other)?;
+        Ok(result)
     }
     pub fn events(&self) -> Result<Vec<StoredEvent>, IdentityError> {
         Ok(self.validate()?.events)

@@ -2,13 +2,6 @@
 //!
 //! Exit zero alone cannot pass build/test checks. Retained evidence contains
 //! portable target/test identities; raw compiler or test text is discarded.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Validation workflow consumers are being integrated."
-    )
-)]
 use super::results::Diagnostic;
 use crate::{
     domain::{

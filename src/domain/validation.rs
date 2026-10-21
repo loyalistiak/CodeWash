@@ -46,7 +46,7 @@ pub(crate) fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 }
 macro_rules! closed {
     ($name:ident { $($(#[$attr:meta])* $field:ident:$ty:ty),+ $(,)? }) => {
-        #[derive(Clone,Debug,PartialEq,Eq,serde::Serialize)]
+        #[derive(Clone,Debug,PartialEq,Eq,serde::Serialize, schemars::JsonSchema)]
         pub struct $name { $($(#[$attr])* pub $field:$ty),+ }
         impl<'de> serde::Deserialize<'de> for $name {
             fn deserialize<D:serde::Deserializer<'de>>(d:D)->Result<Self,D::Error> {
@@ -62,7 +62,7 @@ macro_rules! closed {
 pub(crate) use closed;
 macro_rules! tags {
     ($name:ident { $($variant:ident=>$wire:literal),+ $(,)? }) => {
-        #[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize)]
+        #[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize, schemars::JsonSchema)]
         pub enum $name { $(#[serde(rename=$wire)] $variant),+ }
         impl<'de> serde::Deserialize<'de> for $name {
             fn deserialize<D:serde::Deserializer<'de>>(d:D)->Result<Self,D::Error> {

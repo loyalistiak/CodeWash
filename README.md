@@ -4,10 +4,50 @@
 
 # CodeWash
 
-**Status:** Project structure created. Runtime implementation is pending.
+**Status:** Development implementation. Full release qualification is pending.
 
-CodeWash is being developed as a local-LLM-powered engine for policy-driven code watermark and generated-by marker removal, metadata cleanup, refactoring, validation, and provenance tracking. It preserves required attribution and records each transformation.
+CodeWash removes registered optional code watermarks, generated-by markers and allowlisted JSON metadata, and can propose Rust refactoring through a user-supplied local LLM. Policy decides which edits are allowed. Required attribution stays protected, every applied change is recorded, and the original source stays unchanged.
 
-The initial scope targets Rust projects. Telemetry is reported for review; automatic telemetry removal is outside the initial scope.
+The foreground engine captures a Rust Cargo workspace, checks its baseline in a rootless container, prepares an exact replacement plan, waits for change authority, and validates the private candidate. Human review and a separate export decision produce a new source/evidence bundle with a verifiable receipt. Rework creates a fresh plan and fresh validation evidence. Interrupted processing is closed; recovery can acknowledge an already completed publication only when its full bundle and matching receipt verify.
 
-The repository currently contains a Rust module scaffold. Both executable entry points report that processing is unavailable and return a nonzero status. Cleanup, inference, validation, and export are not implemented yet.
+Managed inference uses a pinned local Ollama container, immutable model assets, a bounded stdio bridge and the model's actual tokenizer. The complete rendered prompt and output reserve must fit; files are never truncated to make a request fit. No source workspace is mounted into inference. A model response is a proposal and carries no execution authority.
+
+Linux x86_64, rootless Podman, delegated cgroup v2 and the pinned Rust toolchain are required. The accepted full qualification target is at least four CPU cores and 16 GiB RAM. CI also measures an explicitly separate reduced runner profile; it does not establish the full model/release target.
+
+```sh
+cargo build --locked
+cargo test --locked --offline
+cargo run --bin codewash-schema --locked --offline -- --check
+target/debug/codewash --help
+```
+
+Install an explicitly provisioned runner bundle, inspect its readiness, and run the measured checker fixtures:
+
+```sh
+codewash setup --profile cw-deterministic-rust-v1 --from /absolute/runner-bundle
+codewash doctor --profile cw-deterministic-rust-v1
+codewash qualify --profile cw-deterministic-rust-v1
+codewash policy show approved-cleanup
+codewash inspect /absolute/project --policy approved-cleanup
+codewash wash /absolute/project --policy approved-cleanup
+```
+
+`packaging/runner/provision.sh` explicitly provisions the CI account and offline checker assets in GitHub Actions. A runner bundle contains the pinned image, runtime components, seccomp configuration, compiler/tool identities and offline dependency/advisory snapshots. Setup imports observed assets; a profile name alone never certifies readiness.
+
+For managed inference, build the bridge and probe with the pinned toolchain, generate fixed adapter assets with `codewash-schema --model-assets /absolute/new-assets`, and use `packaging/model/provision.py --help` to prepare a bundle from local weights, the matching tokenizer and an explicitly selected Ollama image or checksum-pinned archive. The two model candidates are `cw-qwen-coder-small-v1` (1.5B Q4_K_M) and `cw-qwen-coder-standard-v1` (7B Q4_K_M). Provisioning preserves supplied model blobs and license data; it does not qualify them.
+
+```sh
+codewash setup --profile cw-qwen-coder-small-v1 --from /absolute/model-bundle
+codewash qualify --profile cw-qwen-coder-small-v1
+codewash policy derive --from approved-cleanup --model cw-qwen-coder-small-v1 --name local-refactor
+codewash wash /absolute/project --policy local-refactor \
+  --target src/lib.rs --context src/types.rs --refactor 'Simplify the local helper without changing behavior.'
+```
+
+Model targets and reference context are complete captured files, with at most four files and 8 KiB per file. Workspace `--include`/`--exclude` selectors change capture scope; `--target`/`--context` select inference inputs while checks still validate the captured workspace. Secret-bearing context is blocked. Model calls, edits, response bytes, check output and total runtime are bounded by the effective policy.
+
+Interactive gates require a typed local decision. Headless/JSON WASH waits for the owning user's separate `codewash review RUN_ID` control client. `runs list/show`, `cancel`, `revoke` and `recover` operate on retained run state. `codewash export RUN_ID --to /absolute/new-directory` requests a fresh destination from the live owner. `codewash verify /absolute/bundle` verifies exported evidence offline. `retention RUN_ID --orphan sha256:...` deletes explicitly selected unreferenced blobs after a durable retention intent; referenced history and verification evidence remain pinned.
+
+Telemetry is reported for review; automatic telemetry removal is outside this version. Detection covers registered explicit markers and metadata, not every possible statistical watermark. No model is guaranteed to be watermark-free. Passing checks establish their stated coverage, not general behavioral equivalence.
+
+`schemas/0.1.0/` contains generated closed JSON Schemas; semantic checks such as hashes, authority and graph closure also run in Rust. `packaging/release.sh NEW_DIRECTORY` assembles a checksum-verified development distribution after building the release binaries. It never publishes a GitHub Release or labels the package qualified. Both real-model fixture matrices, three cold configurations and independent interactive review/export evidence remain release gates.

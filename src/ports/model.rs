@@ -72,3 +72,29 @@ pub trait ModelPort {
     ) -> ModelObservation;
     fn stop_and_confirm(&mut self) -> bool;
 }
+
+pub struct BoundedPort<'a> {
+    pub inner: &'a mut dyn ModelPort,
+    pub max_response_bytes: u64,
+}
+impl ModelPort for BoundedPort<'_> {
+    fn identity(&mut self, p: &ModelDefinition) -> Result<ModelIdentity, IdentityError> {
+        self.inner.identity(p)
+    }
+    fn complete(
+        &mut self,
+        r: &serde_json::Value,
+        p: &ModelDefinition,
+        c: &mut dyn FnMut() -> bool,
+    ) -> ModelObservation {
+        let mut result = self.inner.complete(r, p, c);
+        if result.body.len() as u64 > self.max_response_bytes {
+            result.status = ModelStatus::Error;
+            result.body.clear();
+        }
+        result
+    }
+    fn stop_and_confirm(&mut self) -> bool {
+        self.inner.stop_and_confirm()
+    }
+}

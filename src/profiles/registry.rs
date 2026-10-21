@@ -2,10 +2,6 @@
 //!
 //! Installing bytes records identity only. Runtime qualification is a separate
 //! measured operation and never follows from a profile name or valid schema.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Registry consumers are being integrated.")
-)]
 use crate::domain::{
     identity::{Digest, IdentityError, canonical_json, decode_json},
     policy::ProfilePin,

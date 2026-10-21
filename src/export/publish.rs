@@ -1,7 +1,10 @@
 //! Fresh-destination publication, verification and a separately durable receipt.
 #![cfg_attr(
     not(test),
-    expect(dead_code, reason = "Foreground export command is pending.")
+    expect(
+        dead_code,
+        reason = "Some publication helpers are exercised only by contract tests."
+    )
 )]
 use super::bundle::Bundle;
 use crate::domain::{
@@ -139,6 +142,60 @@ fn write_file(root: &File, path: &str, bytes: &[u8], exec: bool) -> Result<(), I
 pub struct PublishedExport {
     path: PathBuf,
     receipt: StoredRecord<ExportReceiptPayload>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PublicationLocator {
+    pub operation: OperationId,
+    pub path: PathBuf,
+    pub parent_device: u64,
+    pub parent_inode: u64,
+    pub token: String,
+}
+impl Destination {
+    pub(crate) fn locator(&self, operation: OperationId) -> PublicationLocator {
+        PublicationLocator {
+            operation,
+            path: self.path.clone(),
+            parent_device: self.identity.0,
+            parent_inode: self.identity.1,
+            token: self.token.clone(),
+        }
+    }
+}
+impl PublicationLocator {
+    pub fn recover(&self) -> Result<PublishedExport, IdentityError> {
+        let parent = self.path.parent().ok_or(IdentityError::InvalidPath)?;
+        let m = io(fs::symlink_metadata(parent))?;
+        if !m.is_dir()
+            || m.file_type().is_symlink()
+            || (m.dev(), m.ino()) != (self.parent_device, self.parent_inode)
+            || self.token
+                != format!(
+                    "destination-{}",
+                    Digest::of_bytes(
+                        format!("{}:{}:{}", m.dev(), m.ino(), self.path.display()).as_bytes()
+                    )
+                )
+        {
+            return Err(invalid("publication locator identity changed"));
+        }
+        let proof = super::verify::inspect(&self.path, true)?;
+        let receipt = proof
+            .receipt_record
+            .ok_or(invalid("completed publication receipt unavailable"))?;
+        if receipt.record().payload().operation_id != self.operation
+            || receipt.record().payload().destination_token != self.token
+        {
+            return Err(invalid("publication locator does not bind receipt"));
+        }
+        let result = PublishedExport {
+            path: self.path.clone(),
+            receipt,
+        };
+        result.verify()?;
+        Ok(result)
+    }
 }
 impl PublishedExport {
     pub fn path(&self) -> &Path {

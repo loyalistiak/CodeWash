@@ -3,11 +3,6 @@
 //! Validate requested limits against the immutable policy. A stopped budget
 //! cannot be revived by a later clock value or a cleared cancellation flag.
 //! Model/command accounting belongs to their future dispatch adapters.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Foreground run wiring is pending.")
-)]
-
 use super::authorization::TimeObservation;
 use crate::domain::{
     error::BuiltinReason,

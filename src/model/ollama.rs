@@ -1,8 +1,4 @@
 //! Fixed non-streaming Ollama requests and fail-closed proposal parsing.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Managed model dispatch is being integrated.")
-)]
 use crate::domain::{
     identity::{Digest, IdentityError, decode_json},
     model::{MAX_FRAME, ModelProposal, ModelRequest},
@@ -21,10 +17,16 @@ pub fn proposal_schema() -> Value {
             "intent_ids":{"type":"array","minItems":1,"maxItems":32,"uniqueItems":true,"items":id},"path":path,"before_blob_hash":digest,"replacement_utf8":{"type":"string","maxLength":65536}}}},
         "limitations":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":4096}}}})
 }
+pub fn system_text() -> Result<String, IdentityError> {
+    Ok(format!(
+        "{SYSTEM}\nRequired response schema:\n{}",
+        serde_json::to_string(&proposal_schema())?
+    ))
+}
 /// The exact messages/schema/options are handed to the pinned renderer/tokenizer.
 pub fn template_bytes() -> Result<Vec<u8>, IdentityError> {
     crate::domain::identity::canonical_json(&serde_json::to_vec(
-        &json!({"schema_version":"0.1.0","system":SYSTEM,"user_encoding":"codewash.model-request/0.1.0","stream":false,"temperature":0,"seed":42,"keep_alive":0}),
+        &json!({"schema_version":"0.1.0","system":system_text()?,"user_encoding":"codewash.model-request/0.1.0","stream":false,"temperature":0,"seed":42,"keep_alive":0}),
     )?)
 }
 pub fn schema_bytes() -> Result<Vec<u8>, IdentityError> {
@@ -43,7 +45,8 @@ pub fn chat_request(
             "model template/schema pins differ from this adapter",
         ));
     }
-    let value = json!({"model":definition.model_name,"messages":[{"role":"system","content":SYSTEM},{"role":"user","content":serde_json::to_string(request)?}],
+    let system = system_text()?;
+    let value = json!({"model":definition.model_name,"messages":[{"role":"system","content":system},{"role":"user","content":serde_json::to_string(request)?}],
         "stream":false,"format":proposal_schema(),"keep_alive":0,"options":{"num_ctx":definition.context.window_tokens.get(),"num_predict":definition.context.output_tokens.get(),"temperature":0,"seed":42}});
     if serde_json::to_vec(&value)?.len() > MAX_FRAME {
         return Err(invalid("rendered API request exceeds bridge cap"));

@@ -33,6 +33,8 @@ pub struct Verification {
     pub output_artifact_hash: Digest,
     pub manifest_ref: RecordRef,
     pub receipt_ref: Option<RecordRef>,
+    #[serde(skip)]
+    pub(crate) receipt_record: Option<StoredRecord<ExportReceiptPayload>>,
     pub checkpoint: crate::domain::event::Checkpoint,
     pub record_consistency: bool,
     pub source_verified: bool,
@@ -450,9 +452,11 @@ pub fn inspect(path: &Path, receipt_required: bool) -> Result<Verification, Iden
         return Err(invalid("published export receipt is missing"));
     }
     let mut receipt_ref = None;
+    let mut receipt_record = None;
     if let Some(bytes) = receipt {
         let r = StoredRecord::<ExportReceiptPayload>::from_json(bytes)?;
         receipt_ref = Some(r.reference());
+        receipt_record = Some(r.clone());
         let rp = r.record().payload();
         let grant = h
             .authorization(p.export_authorization_ref)?
@@ -513,6 +517,7 @@ pub fn inspect(path: &Path, receipt_required: bool) -> Result<Verification, Iden
         output_artifact_hash: p.output_artifact_hash,
         manifest_ref: manifest.reference(),
         receipt_ref,
+        receipt_record,
         checkpoint: p.evidence_checkpoint,
         record_consistency: true,
         source_verified: true,

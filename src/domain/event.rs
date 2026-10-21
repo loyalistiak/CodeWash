@@ -175,7 +175,7 @@ pub struct EventData {
     pub transition: Option<Transition>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct EventBody {
     schema_version: WireVersion,
     run_id: RunId,
@@ -341,7 +341,7 @@ impl<'de> Deserialize<'de> for EventBody {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Checkpoint {
     sequence: UInt,
     event_hash: Digest,
@@ -380,7 +380,7 @@ impl<'de> Deserialize<'de> for Checkpoint {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct StoredEvent {
     event: EventBody,
     event_hash: Digest,

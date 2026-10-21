@@ -2,10 +2,6 @@
 //!
 //! Existing objects are verified, never overwritten. Interrupted unreferenced
 //! writes may remain; recovery never treats their presence as successful effects.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Foreground storage composition is pending.")
-)]
 use crate::domain::{
     artifact::{ArtifactManifest, Entry},
     identity::{Digest, IdentityError},
@@ -147,6 +143,29 @@ impl BlobStore {
             return Err(IdentityError::DigestMismatch);
         }
         Ok(bytes)
+    }
+    pub fn remove_orphan(&self, hash: Digest) -> Result<(), IdentityError> {
+        self.check_root()?;
+        self.read(hash)?;
+        io(fs::remove_file(
+            self.root
+                .join(hash.to_string().trim_start_matches("sha256:")),
+        ))?;
+        sync_directory(&self.root)
+    }
+    pub fn inventory(&self) -> Result<Vec<Digest>, IdentityError> {
+        self.check_root()?;
+        let mut out = vec![];
+        for e in io(fs::read_dir(&self.root))? {
+            let e = io(e)?;
+            let name = e.file_name();
+            let name = name.to_str().ok_or(IdentityError::InvalidDigest)?;
+            let hash: Digest = format!("sha256:{name}").parse()?;
+            private_file(&e.path())?;
+            out.push(hash);
+        }
+        out.sort();
+        Ok(out)
     }
     pub fn verify_manifest(&self, manifest: &ArtifactManifest) -> Result<(), IdentityError> {
         for e in manifest.entries() {

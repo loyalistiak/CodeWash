@@ -3,10 +3,6 @@
 //! Preserve all bytes outside selected standalone comment spans, then compare
 //! lexer tokens and shebang identity. JSON editing and semantic validation are
 //! separate adapters; this module grants no authority and writes no files.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "The WASH coordinator is not wired yet.")
-)]
 use super::proposal;
 use crate::{
     analysis::{Analysis, AnalyzedFinding},
@@ -94,7 +90,8 @@ pub(super) fn rust_replacement(
     selected: &BTreeMap<RecordId, RecordRef>,
     guard: &mut impl FnMut() -> Result<(), IdentityError>,
 ) -> Result<Vec<u8>, IdentityError> {
-    if !path.as_str().ends_with(".rs") {
+    let metadata = path.as_str().ends_with(".json");
+    if !path.as_str().ends_with(".rs") && !metadata {
         return Err(invalid(
             "deterministic cleanup only supports registered Rust comments",
         ));
@@ -109,10 +106,20 @@ pub(super) fn rust_replacement(
         if selected.get(&f.record.reference().record_id) == Some(&f.record.reference()) {
             let facts = f.analyzed.facts(Gate::Unknown, Gate::Unknown);
             if location.path() != Some(path)
-                || facts.content != ContentStatus::OptionalMarker
+                || facts.content
+                    != if metadata {
+                        ContentStatus::OptionalMetadata
+                    } else {
+                        ContentStatus::OptionalMarker
+                    }
                 || facts.analysis_complete != Gate::Pass
                 || facts.protected_overlap_clear != Gate::Pass
-                || payload.category() != FindingCategory::ExplicitMarker
+                || payload.category()
+                    != if metadata {
+                        FindingCategory::Metadata
+                    } else {
+                        FindingCategory::ExplicitMarker
+                    }
             {
                 return Err(invalid(
                     "removal is not an exact supported optional Rust marker",
@@ -135,6 +142,9 @@ pub(super) fn rust_replacement(
         return Err(invalid(
             "selected marker evidence is missing or targets another file",
         ));
+    }
+    if metadata {
+        return crate::analysis::metadata::remove_fields(before, &removals, &protected);
     }
     let after = proposal::remove_ranges(before, &removals, &protected)?;
     let before_text =

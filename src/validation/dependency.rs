@@ -2,13 +2,6 @@
 //!
 //! Fresh advisory/configuration pins are prerequisites. Raw diagnostic spans,
 //! package source URLs and messages never enter retained application evidence.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Validation workflow consumers are being integrated."
-    )
-)]
 use crate::domain::{
     identity::{IdentityError, Timestamp, decode_json},
     profiles::{DependencyCheck, Settings},

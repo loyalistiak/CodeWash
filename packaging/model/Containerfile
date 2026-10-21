@@ -1,0 +1,11 @@
+FROM docker.io/library/ubuntu@sha256:68ee22004a9109b44973313b02ff7b1de250f1de0f5ecb628d73f579aaff33ac
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libstdc++6 libgomp1 && rm -rf /var/lib/apt/lists/*
+COPY payload/bin/ollama /usr/local/bin/ollama
+COPY payload/lib/ollama/ /usr/local/lib/ollama/
+COPY codewash-model-bridge /opt/cw/bin/codewash-model-bridge
+COPY codewash-probe /opt/cw/bin/codewash-probe
+COPY probe-fixture.json /cw/config/probe-fixture.json
+RUN chmod 0755 /usr/local/bin/ollama /opt/cw/bin/codewash-model-bridge && chmod 4755 /opt/cw/bin/codewash-probe && mkdir -p /cw/source /cw/scratch /cw/models
+USER 1000:1000
+ENTRYPOINT ["/usr/local/bin/ollama"]
+CMD ["serve"]

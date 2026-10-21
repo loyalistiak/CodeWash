@@ -15,6 +15,8 @@ enum Command {
     Tags {},
     #[serde(rename = "PS")]
     Ps {},
+    #[serde(rename = "INVENTORY")]
+    Inventory {},
     #[serde(rename = "SHOW")]
     Show { model: String },
     #[serde(rename = "CHAT")]
@@ -72,7 +74,22 @@ pub fn run_stdio() -> Result<(), String> {
     fn run() -> Result<(), IdentityError> {
         managed_boundary()?;
         let command: Command = frame::read(std::io::stdin().lock())?;
+        if matches!(command, Command::Inventory {}) {
+            let bridge =
+                std::env::current_exe().map_err(|_| invalid("bridge locator unavailable"))?;
+            let ollama = std::path::Path::new("/usr/local/bin/ollama");
+            let bridge = crate::platform::process::fingerprint(&bridge)?.1;
+            let ollama = crate::platform::process::fingerprint(ollama)?.1;
+            return frame::write(
+                &Reply {
+                    schema_version: "0.1.0",
+                    body: serde_json::json!({"bridge":bridge,"ollama":ollama}),
+                },
+                std::io::stdout().lock(),
+            );
+        }
         let (route, timeout) = match command {
+            Command::Inventory {} => unreachable!(),
             Command::Version {} => (http::Route::Version, Duration::from_secs(2)),
             Command::Tags {} => (http::Route::Tags, Duration::from_secs(2)),
             Command::Ps {} => (http::Route::Ps, Duration::from_secs(2)),

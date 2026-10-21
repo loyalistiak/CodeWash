@@ -153,6 +153,11 @@ mod tests {
     }
     #[test]
     #[ignore = "Requires explicitly provisioned rootless CI assets and delegated cgroup v2"]
+    fn ci_cli_qualification_runs_positive_negative_and_zero_test_fixtures() {
+        crate::bootstrap::ci_qualify_runner();
+    }
+    #[test]
+    #[ignore = "Requires explicitly provisioned rootless CI assets and delegated cgroup v2"]
     fn ci_real_wash_reaches_review_with_measured_boundary() {
         let mut f = live_fixture();
         let locations = f.locations.take().unwrap();

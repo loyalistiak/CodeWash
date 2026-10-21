@@ -23,8 +23,8 @@ use super::error::{BuiltinReason, ExitStatus, Failure, FailureKind, ReasonCode};
 macro_rules! wire_tags {
     ($(#[$meta:meta])* $name:ident { $($variant:ident => $wire:literal),+ $(,)? }) => {
         $(#[$meta])*
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        pub enum $name { $($variant),+ }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, schemars::JsonSchema)]
+        pub enum $name { $(#[schemars(rename=$wire)] $variant),+ }
 
         impl $name {
             pub const fn as_str(self) -> &'static str {
@@ -155,7 +155,7 @@ impl LifecycleError {
 /// Construction validates the graph and outcome shape. Mode and current-state
 /// checks belong to `Lifecycle::apply`; authorization and evidence remain the
 /// coordinator's responsibility.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Transition {
     from: Option<Stage>,
     to: Stage,

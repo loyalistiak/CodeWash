@@ -1,8 +1,4 @@
 //! Exact candidate approval and explicit export authority checks.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Foreground review wiring is pending.")
-)]
 use crate::{
     domain::{
         event::EventType,

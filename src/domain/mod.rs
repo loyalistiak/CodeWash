@@ -11,3 +11,5 @@ pub(crate) mod policy;
 pub(crate) mod profiles;
 pub(crate) mod records;
 pub(crate) mod validation;
+
+pub(crate) mod schema;

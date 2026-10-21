@@ -428,7 +428,7 @@ impl fmt::Display for RelativePath {
 string_serde!(RelativePath);
 
 /// The exact supported wire version, independent of document revision numbers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub enum WireVersion {
     #[serde(rename = "0.1.0")]
     V0_1_0,
@@ -444,7 +444,7 @@ impl<'de> Deserialize<'de> for WireVersion {
 }
 
 /// A complete record binding. Resolution must also check the expected record type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct RecordRef {
     pub record_id: RecordId,
     pub record_hash: Digest,
@@ -469,7 +469,7 @@ impl RecordRef {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum BlobRole {
     Source,
@@ -491,7 +491,7 @@ impl<'de> Deserialize<'de> for BlobRole {
 }
 
 /// Raw-byte identity and declared size, with availability supplied separately.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct BlobRef {
     pub digest: Digest,
     pub size_bytes: UInt,

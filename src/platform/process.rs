@@ -2,15 +2,11 @@
 //!
 //! This controls the launcher child only. The Podman adapter must independently
 //! stop and inspect its entire owned container before reporting job termination.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Runner consumers are being integrated.")
-)]
 use crate::domain::identity::{Digest, IdentityError};
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, Read},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -55,6 +51,14 @@ pub fn pinned_file(path: &Path, digest: Digest) -> Result<(), IdentityError> {
     Ok(())
 }
 pub fn observe(r: CommandRequest<'_>, cancelled: &mut dyn FnMut() -> bool) -> Observation {
+    observe_input(r, None, cancelled)
+}
+/// Bounded nonblocking stdin, stdout and stderr share one launcher deadline.
+pub fn observe_input(
+    r: CommandRequest<'_>,
+    input: Option<&[u8]>,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Observation {
     let started = Instant::now();
     let mut out = Observation {
         stop: Stop::Unavailable,
@@ -66,6 +70,7 @@ pub fn observe(r: CommandRequest<'_>, cancelled: &mut dyn FnMut() -> bool) -> Ob
     };
     if r.timeout.is_zero()
         || r.output_limit == 0
+        || input.is_some_and(|b| b.len() > 262148)
         || !r.executable.is_absolute()
         || pinned_file(r.executable, r.digest).is_err()
     {
@@ -80,18 +85,27 @@ pub fn observe(r: CommandRequest<'_>, cancelled: &mut dyn FnMut() -> bool) -> Ob
         .current_dir(r.directory)
         .env_clear()
         .envs(r.environment)
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn();
     let Ok(mut child) = spawned else {
         return out;
     };
+    let mut stdin = child.stdin.take();
+    let mut sent = 0;
     let mut stdout = child.stdout.take().expect("requested stdout pipe");
     let mut stderr = child.stderr.take().expect("requested stderr pipe");
     #[cfg(unix)]
     let nonblocking = (|| {
         use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+        if let Some(s) = &stdin {
+            fcntl_setfl(s, fcntl_getfl(s)? | OFlags::NONBLOCK)?;
+        }
         fcntl_setfl(&stdout, fcntl_getfl(&stdout)? | OFlags::NONBLOCK)?;
         fcntl_setfl(&stderr, fcntl_getfl(&stderr)? | OFlags::NONBLOCK)?;
         Ok::<(), rustix::io::Errno>(())
@@ -115,6 +129,25 @@ pub fn observe(r: CommandRequest<'_>, cancelled: &mut dyn FnMut() -> bool) -> Ob
         if started.elapsed() >= r.timeout {
             out.stop = Stop::Timeout;
             break;
+        }
+        if let (Some(pipe), Some(bytes)) = (&mut stdin, input) {
+            match pipe.write(&bytes[sent..]) {
+                Ok(n) => {
+                    sent += n;
+                    if sent == bytes.len() {
+                        stdin.take();
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => {
+                    out.stop = Stop::Error;
+                    break;
+                }
+            }
         }
         for (index, ended) in eof.iter_mut().enumerate() {
             if *ended {
@@ -227,6 +260,11 @@ int main(void) {
     for (int i=0;i<8192;i++) {fputc('x',stdout);fputc('y',stderr);}return 0;
   }
   if (!strcmp(mode,"wait")) {sleep(20);return 0;}
+  if (!strcmp(mode,"input")) {
+    unsigned char bytes[4096];size_t n,total=0;
+    while ((n=fread(bytes,1,sizeof(bytes),stdin))>0) total+=n;
+    printf("%zu",total);return 0;
+  }
   return 4;
 }
 "#,
@@ -318,5 +356,37 @@ int main(void) {
         );
         assert_eq!(o.stop, Stop::Unavailable);
         assert!(o.child_stopped);
+    }
+    #[test]
+    fn bounded_stdin_is_fully_written_then_closed_and_nonreader_times_out() {
+        let (_, executable, digest) = launcher();
+        let input = vec![b'x'; 200_000];
+        let invoke = |mode: &str, timeout: Duration, bytes: &[u8]| {
+            let environment = BTreeMap::from([("CW_LAUNCH_FIXTURE".into(), mode.into())]);
+            observe_input(
+                CommandRequest {
+                    executable,
+                    digest: *digest,
+                    args: &[],
+                    directory: &std::env::temp_dir(),
+                    environment: &environment,
+                    timeout,
+                    output_limit: 1024,
+                },
+                Some(bytes),
+                &mut || false,
+            )
+        };
+        let o = invoke("input", Duration::from_secs(3), &input);
+        assert_eq!(o.stop, Stop::Completed);
+        assert_eq!(o.stdout, b"200000");
+        assert!(o.child_stopped);
+        let o = invoke("wait", Duration::from_millis(50), &input);
+        assert_eq!(o.stop, Stop::Timeout);
+        assert!(o.child_stopped);
+        assert_eq!(
+            invoke("input", Duration::from_secs(3), &vec![0; 262149]).stop,
+            Stop::Unavailable
+        );
     }
 }

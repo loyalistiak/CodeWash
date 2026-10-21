@@ -10,6 +10,10 @@ on:
       - 'rust-toolchain.toml'
       - 'src/**'
       - 'packaging/runner/**'
+      - 'packaging/model/**'
+      - 'packaging/release.sh'
+      - 'schemas/**'
+      - 'README.md'
   workflow_dispatch:
 
 permissions:
@@ -40,6 +44,25 @@ jobs:
         run: cargo build --all-targets --locked --offline
       - name: Backend tests
         run: cargo test --locked --offline
+      - name: Local control transport
+        run: cargo test --locked --offline ci_local_control_ -- --ignored
+      - name: Acquire the pinned tokenizer fixture during explicit setup
+        run: bash packaging/model/tokenizer-fixture.sh "$RUNNER_TEMP/qwen-tokenizer.json"
+      - name: Exact upstream tokenizer integration
+        env:
+          CW_TOKENIZER_FIXTURE: ${{ runner.temp }}/qwen-tokenizer.json
+        run: cargo test --locked --offline ci_exact_qwen_ -- --ignored
+      - name: Schema parity
+        run: cargo run --bin codewash-schema --locked --offline -- --check
+      - name: Assemble and verify the development distribution
+        run: bash packaging/release.sh "$RUNNER_TEMP/codewash-distribution"
+      - name: Retain the development distribution
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: codewash-development-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/codewash-distribution/
+          if-no-files-found: error
+          retention-days: 14
 
   runner:
     name: Measured rootless runner and wash

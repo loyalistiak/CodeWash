@@ -33,8 +33,8 @@ use super::{
 macro_rules! string_tags {
     ($(#[$meta:meta])* $name:ident { $($variant:ident => $wire:literal),+ $(,)? }) => {
         $(#[$meta])*
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub enum $name { $($variant),+ }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, schemars::JsonSchema)]
+        pub enum $name { $(#[schemars(rename=$wire)] $variant),+ }
 
         impl Serialize for $name {
             fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -109,7 +109,7 @@ where
 }
 
 /// A claim and its declared support, not proof that the support is applicable.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct OriginClaim {
     claim: String,
     value: String,
@@ -198,7 +198,7 @@ impl<'de> Deserialize<'de> for OriginClaim {
 }
 
 /// Native Git identifiers remain opaque observations; no Git command runs here.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct GitObservation {
     commit_id: Option<String>,
     worktree: WorktreeState,
@@ -244,7 +244,7 @@ impl<'de> Deserialize<'de> for GitObservation {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct CapturePayload {
     artifact_hash: Digest,
     source_kind: SourceKind,
@@ -351,7 +351,7 @@ impl<'de> Deserialize<'de> for CapturePayload {
 }
 
 /// Recorded detector/tool identity; missing details stay explicitly unknown.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct ComponentIdentity {
     name: String,
     version: Option<String>,
@@ -411,7 +411,7 @@ impl<'de> Deserialize<'de> for ComponentIdentity {
 
 /// Half-open byte offsets. Empty ranges, including a position at EOF, are valid;
 /// offsets describe bytes rather than UTF-8 characters or source line numbers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct ByteRange {
     start: UInt,
     end_exclusive: UInt,
@@ -460,7 +460,7 @@ impl<'de> Deserialize<'de> for ByteRange {
 
 /// Artifact-wide (all null), path-scoped, or blob-scoped location. Byte ranges
 /// require an exact blob hash; a path alone can also identify a directory.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Location {
     path: Option<RelativePath>,
     file_blob_hash: Option<Digest>,
@@ -590,7 +590,7 @@ impl<'de> Deserialize<'de> for Location {
 
 /// Exactly one selected locator is present. Record and rule resolution require
 /// their respective evidence store and rule registry; a locator grants no rights.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct EvidenceLocator {
     kind: EvidenceKind,
     location: Option<Location>,
@@ -684,7 +684,7 @@ pub struct FindingData {
     pub summary: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct FindingPayload {
     artifact_hash: Digest,
     category: FindingCategory,
@@ -783,7 +783,7 @@ impl<'de> Deserialize<'de> for FindingPayload {
 }
 
 /// An immutable selected policy declaration, not a compiled or authorized policy.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct PolicyPayload {
     policy_id: String,
     policy_version: String,
@@ -856,7 +856,7 @@ pub struct DecisionData {
 }
 
 /// A policy disposition and its evidence. REMOVE does not authorize file deletion.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct DecisionPayload {
     artifact_hash: Digest,
     plan_ref: Option<RecordRef>,
@@ -1008,7 +1008,7 @@ impl<'de> Deserialize<'de> for DecisionPayload {
 // Public construction values are validated at decoding and record/hash boundaries.
 macro_rules! flow_object {
     ($name:ident { $($(#[$attr:meta])* $field:ident:$ty:ty),+ $(,)? })=>{
-        #[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+        #[derive(Clone,Debug,PartialEq,Eq,Serialize, schemars::JsonSchema)]
         pub struct $name { $($(#[$attr])* pub $field:$ty),+ }
         impl<'de> Deserialize<'de> for $name {
             fn deserialize<D:Deserializer<'de>>(d:D)->Result<Self,D::Error>{
@@ -1733,7 +1733,7 @@ flow_payload!(
 
 /// A closed envelope whose tag is fixed by its payload type. CAPTURE remains the
 /// default; other implemented payloads select their own exact tags.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct RecordEnvelope<P = CapturePayload> {
     schema_version: WireVersion,
     record_type: RecordType,
@@ -1875,7 +1875,7 @@ impl<'de, P: RecordPayload> Deserialize<'de> for RecordEnvelope<P> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct StoredRecord<P = CapturePayload> {
     record: RecordEnvelope<P>,
     record_hash: Digest,

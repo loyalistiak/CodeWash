@@ -3,10 +3,6 @@
 //! Replay resolves records and blobs, checks operation bindings, and derives the
 //! candidate and cumulative usage. Stored projections are compared with this
 //! result; neither JSON fields nor a database row supply execution authority.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Foreground evidence composition is pending.")
-)]
 use super::blobs::{BlobStore, invalid};
 use crate::{
     domain::{
@@ -566,12 +562,20 @@ impl History {
         let mut revoked = BTreeSet::new();
         let mut validation_transition = None;
         let mut published_transition = None;
+        let mut reconciled_receipt = None;
         let mut export_manifest = None;
         for event in &self.events {
             projection.push(event).map_err(|_| {
                 invalid("journal sequence, hash, lifecycle or operation pair is invalid")
             })?;
             let e = event.event();
+            if let Some(reference) = reconciled_receipt.take()
+                && (e.event_type() != EventType::ExportPublished || e.record_refs() != [reference])
+            {
+                return Err(invalid(
+                    "reconciled publication must atomically complete its exact receipt",
+                ));
+            }
             if let Some(reference) = published_transition.take() {
                 if e.event_type() != EventType::StateChanged
                     || e.transition().is_none_or(|t| {
@@ -818,20 +822,80 @@ impl History {
                     if pending != Some(op)
                         || e.operation_id() != Some(op)
                         || intent.event_hash() != r.intent_event_hash
-                        || r.disposition != RecoveryDisposition::Unknown
-                        || r.action != RecoveryAction::RestartRequired
-                        || !recovered.insert(op)
                     {
-                        return Err(invalid("recovery attempts unsupported reconciliation"));
+                        return Err(invalid("recovery binding differs from pending intent"));
+                    }
+                    match (r.disposition, r.action) {
+                        (RecoveryDisposition::Unknown, RecoveryAction::RestartRequired)
+                            if recovered.insert(op) => {}
+                        (
+                            RecoveryDisposition::PublishedConfirmed,
+                            RecoveryAction::ReconciledExport,
+                        ) => {
+                            if intent.event().event_type() != EventType::ExportPrepared {
+                                return Err(invalid("only published export can be reconciled"));
+                            }
+                            let receipt = r
+                                .receipt_ref
+                                .ok_or(invalid("reconciliation receipt missing"))?;
+                            let RecordObject::ExportReceipt(stored) = self.resolve(receipt)? else {
+                                return Err(invalid("reconciliation requires EXPORT_RECEIPT"));
+                            };
+                            if stored.record().payload().operation_id != op
+                                || r.observed_artifact_hash
+                                    != Some(stored.record().payload().output_artifact_hash)
+                            {
+                                return Err(invalid(
+                                    "reconciled receipt operation/artifact differs",
+                                ));
+                            }
+                            reconciled_receipt = Some(receipt);
+                        }
+                        _ => return Err(invalid("unsupported recovery disposition")),
                     }
                 }
-                EventType::StateChanged => {}
-                _ => {
-                    return Err(invalid(
-                        "this journal adapter does not support export or retention effects",
-                    ));
+                EventType::RetentionApplied => {
+                    let [reference] = e.record_refs() else {
+                        return Err(invalid("retention event requires one completion"));
+                    };
+                    let RecordObject::Retention(r) = self.resolve(*reference)? else {
+                        return Err(invalid("retention event requires RETENTION"));
+                    };
+                    let p = r.record().payload();
+                    if p.status != RetentionStatus::Completed
+                        || e.operation_id() != Some(p.operation_id)
+                        || r.record().recorded_at() != e.recorded_at()
+                    {
+                        return Err(invalid("retention event is not completed deletion"));
+                    }
+                    let planned = crate::evidence::retention::planned(self, p)?;
+                    if !announced.contains(&planned.record_id) {
+                        return Err(invalid(
+                            "retention intent was not durable before completion",
+                        ));
+                    }
+                    crate::evidence::retention::check(self, p)?;
+                    if self
+                        .events
+                        .iter()
+                        .filter(|v| {
+                            v.event().event_type() == EventType::RetentionApplied
+                                && v.event().operation_id() == Some(p.operation_id)
+                        })
+                        .count()
+                        != 1
+                    {
+                        return Err(invalid("retention completion repeated"));
+                    }
+                    announced.insert(reference.record_id);
                 }
+                EventType::StateChanged => {}
             }
+        }
+        if reconciled_receipt.is_some() {
+            return Err(invalid(
+                "reconciliation lacks atomic publication completion",
+            ));
         }
         if published_transition.is_some() {
             return Err(invalid("publication lacks terminal completion"));

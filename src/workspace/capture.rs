@@ -3,10 +3,6 @@
 //! Inventory preserves explicit exclusions, including untraversed subtrees.
 //! STABLE means the two observed inventories, metadata and selected bytes agree;
 //! filesystem qualification remains separate from this observation.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Foreground capture composition is pending.")
-)]
 use crate::domain::{
     artifact::{ArtifactManifest, CaptureInventory, Entry, InventoryDisposition, InventoryItem},
     error::BuiltinReason,

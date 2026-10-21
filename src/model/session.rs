@@ -43,7 +43,7 @@ impl Session {
         &mut self,
         context: &PreparedContext,
         profile: &ModelDefinition,
-        port: &mut impl ModelPort,
+        port: &mut (impl ModelPort + ?Sized),
         mut guard: impl FnMut() -> Result<(), IdentityError>,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<CallOutcome, IdentityError> {
@@ -107,7 +107,10 @@ impl Session {
                 &profile.model_name,
                 context.request(),
             ) {
-                Ok(p) => (ModelCallResult::ValidProposal, Some(p)),
+                Ok(p) if p.status != crate::domain::model::ProposalStatus::Unsupported => {
+                    (ModelCallResult::ValidProposal, Some(p))
+                }
+                Ok(_) => (ModelCallResult::RejectedResponse, None),
                 Err(_) => (ModelCallResult::RejectedResponse, None),
             },
             ModelStatus::Completed => (ModelCallResult::RejectedResponse, None),

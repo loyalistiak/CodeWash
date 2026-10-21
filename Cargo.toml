@@ -29,7 +29,7 @@ path = "src/bin/codewash-runner-probe.rs"
 [dependencies]
 # Its Unicode 17 tables require the compatible unicode-ident revision in Cargo.lock.
 ra-ap-rustc_lexer = "=0.177.0"
-rustix = { version = "=1.1.5", features = ["fs"] }
+rustix = { version = "=1.1.5", features = ["fs", "net", "process", "event"] }
 rusqlite = { version = "=0.40.2", default-features = false, features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
@@ -39,3 +39,13 @@ time = { version = "0.3.55", default-features = false, features = ["std"] }
 uuid = { version = "1.28.0", default-features = false }
 # Parse captured Cargo/rustfmt configuration before fixed isolated checks.
 toml = "=0.9.8"
+tokenizers = { version = "=0.23.1", default-features = false, features = ["fancy-regex"] }
+signal-hook = "=0.3.18"
+schemars = { version = "1.2.3", features = ["uuid1"] }
+
+[dev-dependencies]
+jsonschema = { version = "0.59.0", default-features = false }
+
+[[bin]]
+name = "codewash-schema"
+path = "src/bin/codewash-schema.rs"

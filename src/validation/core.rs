@@ -2,13 +2,6 @@
 //!
 //! Files are read from verified captured blobs. A trusted profile may select
 //! supported formatting, but cannot enable wrappers, outside paths or skips.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Validation workflow consumers are being integrated."
-    )
-)]
 use crate::{
     analysis::{self, AnalysisLimits, DetectorPack},
     domain::{

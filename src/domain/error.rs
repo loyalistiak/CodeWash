@@ -23,6 +23,7 @@ macro_rules! builtin_reasons {
         pub enum BuiltinReason { $($variant),+ }
 
         impl BuiltinReason {
+            pub const ALL:&'static[Self]=&[$(Self::$variant),+];
             pub const fn as_str(self) -> &'static str {
                 match self { $(Self::$variant => $wire),+ }
             }

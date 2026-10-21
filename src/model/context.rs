@@ -1,7 +1,10 @@
 //! Select complete captured files after secret screening and exact token counting.
 #![cfg_attr(
     not(test),
-    expect(dead_code, reason = "Managed model coordinator is being integrated.")
+    expect(
+        dead_code,
+        reason = "Some context observations are exposed for contract tests."
+    )
 )]
 use crate::{
     analysis::{self, AnalysisLimits, DetectorPack},
@@ -68,7 +71,7 @@ pub struct ContextRequest<'a> {
 }
 pub fn prepare(
     r: ContextRequest<'_>,
-    counter: &mut impl TokenCounter,
+    counter: &mut (impl TokenCounter + ?Sized),
     mut guard: impl FnMut() -> Result<(), IdentityError>,
 ) -> Result<PreparedContext, IdentityError> {
     guard()?;
@@ -130,6 +133,14 @@ pub fn prepare(
             role,
             content_utf8,
         });
+    }
+    let intent_path: RelativePath = "codewash-intent.txt".parse()?;
+    if r.intents.iter().any(|i| {
+        crate::analysis::protections::scan(&intent_path, i.instruction.as_bytes())
+            .iter()
+            .any(|m| m.category == crate::domain::records::FindingCategory::SecretCandidate)
+    }) {
+        return Err(invalid("explicit instruction contains a possible secret"));
     }
     let request = ModelRequest {
         schema_version: WireVersion::V0_1_0,
@@ -248,9 +259,11 @@ pub(crate) mod tests {
             p: &ModelDefinition,
         ) -> Result<TokenObservation, IdentityError> {
             self.calls += 1;
-            assert_eq!(
-                request["messages"][0]["content"],
-                super::super::ollama::SYSTEM
+            assert!(
+                request["messages"][0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(super::super::ollama::SYSTEM)
             );
             assert!(request["format"].is_object());
             assert!(request.get("think").is_none());

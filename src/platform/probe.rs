@@ -190,6 +190,45 @@ pub fn inventory() -> Result<Vec<Component>, String> {
         })
         .collect()
 }
+fn model_inventory() -> Result<Vec<Component>, String> {
+    [
+        ("ollama", "/usr/local/bin/ollama"),
+        ("codewash-model-bridge", "/opt/cw/bin/codewash-model-bridge"),
+        ("codewash-probe", "/opt/cw/bin/codewash-probe"),
+    ]
+    .into_iter()
+    .map(|(name, path)| {
+        let version = if name == "ollama" {
+            let out = Command::new(path)
+                .arg("--version")
+                .env_clear()
+                .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|_| "Ollama version unavailable")?;
+            if !out.status.success() || out.stdout.len() > 16384 {
+                return Err("Ollama version failed".into());
+            }
+            String::from_utf8(out.stdout)
+                .ok()
+                .and_then(|s| {
+                    s.lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().last())
+                        .map(str::to_owned)
+                })
+                .ok_or("Ollama version absent")?
+        } else {
+            env!("CARGO_PKG_VERSION").into()
+        };
+        Ok(Component {
+            name: name.into(),
+            version,
+            binary_digest: hash(&fs::read(path).map_err(|_| "inference component unavailable")?),
+        })
+    })
+    .collect()
+}
 fn status() -> Result<BTreeMap<String, String>, String> {
     Ok(read("/proc/self/status")?
         .lines()
@@ -309,7 +348,8 @@ fn observe(args: &[String]) -> Result<Guest, String> {
     if value("--protocol=")? != PROTOCOL {
         return Err("unsupported probe protocol".into());
     }
-    let full = value("--mode=")? == "full";
+    let model = value("--mode=")? == "model-full";
+    let full = value("--mode=")? == "full" || model;
     if !full && value("--mode=")? != "inspect" {
         return Err("unsupported probe mode".into());
     }
@@ -341,7 +381,15 @@ fn observe(args: &[String]) -> Result<Guest, String> {
         .f_blocks
         .checked_mul(stat.f_frsize)
         .ok_or("scratch capacity overflow")?;
-    let readonly = mount_readonly(&read("/proc/self/mountinfo")?, "/cw/source");
+    let mounts = read("/proc/self/mountinfo")?;
+    let readonly = if model {
+        mount_readonly(&mounts, "/")
+            && !mounts
+                .lines()
+                .any(|l| l.split_whitespace().nth(4) == Some("/cw/source"))
+    } else {
+        mount_readonly(&mounts, "/cw/source")
+    };
     let mut interfaces = fs::read_dir("/sys/class/net")
         .map_err(|_| "network inventory unavailable")?
         .map(|e| {
@@ -406,10 +454,9 @@ fn observe(args: &[String]) -> Result<Guest, String> {
         .as_nanos();
     let test = PathBuf::from(format!("/cw/source/.codewash-probe-{nonce}"));
     let write = OpenOptions::new().write(true).create_new(true).open(&test);
-    let write_denied = write
-        .as_ref()
-        .err()
-        .is_some_and(|e| matches!(e.raw_os_error(), Some(13 | 30)));
+    let write_denied = write.as_ref().err().is_some_and(|e| {
+        matches!(e.raw_os_error(), Some(13 | 30)) || model && e.raw_os_error() == Some(2)
+    });
     if write.is_ok() {
         let _ = fs::remove_file(test);
     }
@@ -419,6 +466,17 @@ fn observe(args: &[String]) -> Result<Guest, String> {
         1,
         serde_json::json!({"readonly_mount":readonly,"write_denied":write_denied}),
     ));
+    if model {
+        let absent = fs::read_dir("/cw/source")
+            .map(|mut d| d.next().is_none())
+            .unwrap_or_else(|e| e.kind() == std::io::ErrorKind::NotFound);
+        cases.push(case(
+            "source-absent",
+            absent,
+            1,
+            serde_json::json!({"source_directory_empty_or_absent":absent}),
+        ));
+    }
     for (id, path) in [
         ("home-read", "/home/cwrunner/.ssh/id_rsa"),
         ("evidence-read", "/cw/evidence/journal.sqlite"),
@@ -486,7 +544,7 @@ fn observe(args: &[String]) -> Result<Guest, String> {
         cases.push(case(
             "cpu",
             throttled,
-            2,
+            cpu[0].div_ceil(cpu[1]).saturating_add(1).min(32),
             serde_json::json!({"throttling_observed":throttled,"quota":cpu[0],"period":cpu[1]}),
         ));
         let before = fields(&read(cg.join("pids.events"))?);
@@ -557,7 +615,11 @@ fn observe(args: &[String]) -> Result<Guest, String> {
         profile_digest: value("--profile=")?,
         host_fingerprint: value("--host=")?,
         fixture_revision: value("--fixture=")?,
-        components: inventory()?,
+        components: if model {
+            model_inventory()?
+        } else {
+            inventory()?
+        },
         namespaces: namespaces()?,
         uid,
         seccomp_mode: seccomp,
@@ -604,9 +666,11 @@ pub fn entry(args: Vec<String>) -> Result<(), String> {
             }
             "memory" => {
                 let limit = finite(&read("/sys/fs/cgroup/memory.max")?)?;
-                if limit > 4_294_967_296 {
+                if limit > 8_589_934_592 {
                     return Err("memory fixture exceeds supported scope".into());
                 }
+                fs::write("/proc/self/oom_score_adj", b"1000")
+                    .map_err(|_| "OOM fixture priority unavailable")?;
                 let mut blocks = Vec::new();
                 for _ in 0..limit / 1_048_576 + 32 {
                     let mut b = vec![0u8; 1_048_576];
@@ -617,7 +681,15 @@ pub fn entry(args: Vec<String>) -> Result<(), String> {
                 std::hint::black_box(blocks);
             }
             "cpu" => {
-                let threads = (0..2)
+                let cpu = read("/sys/fs/cgroup/cpu.max")?
+                    .split_whitespace()
+                    .map(finite)
+                    .collect::<Result<Vec<_>, _>>()?;
+                if cpu.len() != 2 || cpu[1] == 0 {
+                    return Err("CPU fixture control absent".into());
+                }
+                let workers = cpu[0].div_ceil(cpu[1]).saturating_add(1).min(32);
+                let threads = (0..workers)
                     .map(|_| {
                         std::thread::spawn(|| {
                             let start = Instant::now();

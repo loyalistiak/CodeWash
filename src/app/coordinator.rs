@@ -3,10 +3,13 @@
 //! Capture immutable source, persist a proposed plan, then require current
 //! CHANGE authority before private staging. Passing isolated checks lead to an
 //! explicit human review and separately authorized source/evidence publication.
-//! Model dispatch and foreground CLI wiring remain separate consumers.
+//! Managed inference supplies typed proposals through the same policy gates.
 #![cfg_attr(
     not(test),
-    expect(dead_code, reason = "Foreground inspection commands are pending.")
+    expect(
+        dead_code,
+        reason = "Some application entry points are exercised only by contract tests."
+    )
 )]
 use super::{
     authorization::{
@@ -115,12 +118,24 @@ fn add_event(
 }
 pub fn inspect(
     r: SourceRequest<'_>,
+    clock: impl FnMut() -> TimeObservation,
+) -> Result<Inspection, IdentityError> {
+    inspect_controlled(r, clock, || false)
+}
+pub fn inspect_controlled(
+    r: SourceRequest<'_>,
     mut clock: impl FnMut() -> TimeObservation,
+    mut cancelled: impl FnMut() -> bool,
 ) -> Result<Inspection, IdentityError> {
     let budget = RefCell::new(RunBudget::new(r.run, r.policy)?);
-    let mut result = capture_run(&r, RunMode::Inspect, None, &budget, &mut clock, &mut || {
-        false
-    })?;
+    let mut result = capture_run(
+        &r,
+        RunMode::Inspect,
+        None,
+        &budget,
+        &mut clock,
+        &mut cancelled,
+    )?;
     result.journal.finish_inspection(budget.borrow().at())?;
     Ok(result)
 }
@@ -435,6 +450,18 @@ fn finish_wash(
     clock: &mut impl FnMut() -> TimeObservation,
     cancelled: &mut impl FnMut() -> bool,
 ) -> Result<PreparedWash, IdentityError> {
+    finish_selected_wash(p, None, clock, cancelled)
+}
+fn finish_selected_wash(
+    p: Preparation<'_>,
+    model: Option<(
+        crate::domain::model::ModelRequest,
+        crate::domain::model::ModelProposal,
+        StoredRecord<crate::domain::records::ModelCallPayload>,
+    )>,
+    clock: &mut impl FnMut() -> TimeObservation,
+    cancelled: &mut impl FnMut() -> bool,
+) -> Result<PreparedWash, IdentityError> {
     let Preparation {
         source,
         grant,
@@ -464,31 +491,43 @@ fn finish_wash(
         gates.baseline_validated
     };
     let plan_at = budget.borrow().at();
-    let built = plan::build_cleanup(
-        CleanupRequest {
-            run: input.run,
-            compiled: input.compiled,
-            policy: input.policy,
-            capture: &captured.capture,
-            source: &captured.source,
-            findings: &captured.findings,
-            pack: input.pack,
-            analysis_limits: &input.analysis_limits,
-            previous_plan: None,
-            profile_qualified: gates.profile_qualified,
-            budget_available: Gate::Pass,
-            validation_preserved: validation,
-            recorded_at: plan_at,
-        },
-        journal::random_bytes,
-        || {
-            budget
-                .borrow_mut()
-                .observe(clock(), cancelled())
-                .map_err(|stop| stop.error())?;
-            check_run_grant(input, grant, budget.borrow().at())
-        },
-    );
+    let request = CleanupRequest {
+        run: input.run,
+        compiled: input.compiled,
+        policy: input.policy,
+        capture: &captured.capture,
+        source: &captured.source,
+        findings: &captured.findings,
+        pack: input.pack,
+        analysis_limits: &input.analysis_limits,
+        previous_plan: None,
+        profile_qualified: gates.profile_qualified,
+        budget_available: Gate::Pass,
+        validation_preserved: validation,
+        recorded_at: plan_at,
+    };
+    let mut guard = || {
+        budget
+            .borrow_mut()
+            .observe(clock(), cancelled())
+            .map_err(|stop| stop.error())?;
+        check_run_grant(input, grant, budget.borrow().at())
+    };
+    let built = if let Some((request_model, response, call)) = &model {
+        plan::build_model(
+            request,
+            plan::ModelPlanning {
+                request: request_model,
+                response,
+                call,
+            },
+            journal::random_bytes,
+            &mut guard,
+        )
+    } else {
+        plan::build_cleanup(request, journal::random_bytes, &mut guard)
+    };
+
     let built = match built {
         Ok(built) => built,
         Err(error) => {
@@ -617,6 +656,15 @@ impl PreparedWash {
     }
     pub fn journal(&self) -> &SqliteJournal {
         &self.journal
+    }
+    pub fn stop(
+        &mut self,
+        expected: crate::domain::event::Checkpoint,
+        outcome: Outcome,
+        reason: BuiltinReason,
+        at: Timestamp,
+    ) -> Result<(), IdentityError> {
+        self.journal.stop_wash(expected, outcome, reason.into(), at)
     }
     pub fn revoke(
         &mut self,
@@ -854,8 +902,34 @@ fn retain_validation(
 }
 /// Execute and retain real preflight/baseline observations before constructing a
 /// WASH plan. Failed required checks return a durable blocked run without mutation.
+pub struct ModelDispatch<'a> {
+    pub pin: &'a crate::domain::policy::ProfilePin,
+    pub selection: crate::model::context::ContextSelection,
+    pub intents: Vec<crate::domain::model::Intent>,
+    pub counter: &'a mut dyn crate::ports::model::TokenCounter,
+    pub port: &'a mut dyn crate::ports::model::ModelPort,
+    pub qualified: Gate,
+}
 pub fn prepare_checked_wash(
     r: CheckedWashRequest<'_>,
+    runner: &mut impl crate::ports::runner::RunnerPort,
+    clock: impl FnMut() -> TimeObservation,
+    cancelled: impl FnMut() -> bool,
+) -> Result<CheckedWash, IdentityError> {
+    prepare_checked_selected(r, None, runner, clock, cancelled)
+}
+pub fn prepare_checked_model_wash(
+    r: CheckedWashRequest<'_>,
+    model: ModelDispatch<'_>,
+    runner: &mut impl crate::ports::runner::RunnerPort,
+    clock: impl FnMut() -> TimeObservation,
+    cancelled: impl FnMut() -> bool,
+) -> Result<CheckedWash, IdentityError> {
+    prepare_checked_selected(r, Some(model), runner, clock, cancelled)
+}
+fn prepare_checked_selected(
+    r: CheckedWashRequest<'_>,
+    model: Option<ModelDispatch<'_>>,
     runner: &mut impl crate::ports::runner::RunnerPort,
     mut clock: impl FnMut() -> TimeObservation,
     mut cancelled: impl FnMut() -> bool,
@@ -865,27 +939,47 @@ pub fn prepare_checked_wash(
         validation::{Aggregate, ValidationStage},
     };
     let input = &r.source;
-    if input.run.record().payload().mode != RunMode::Wash
-        || input
-            .run
-            .record()
-            .payload()
-            .requested_model_profile
-            .is_some()
-        || input
-            .policy
-            .record()
-            .payload()
-            .configuration()
-            .model
-            .profile
-            .is_some()
-        || input.run.record().payload().limits.max_model_calls.get() != 0
-        || input.run.record().payload().limits.max_context_tokens.get() != 0
-    {
-        return Err(invalid(
-            "checked WASH currently supports the deterministic path",
-        ));
+    let cfg = input.policy.record().payload().configuration();
+    match &model {
+        None if cfg.model.profile.is_some()
+            || input
+                .run
+                .record()
+                .payload()
+                .requested_model_profile
+                .is_some()
+            || input.run.record().payload().limits.max_model_calls.get() != 0
+            || input.run.record().payload().limits.max_context_tokens.get() != 0 =>
+        {
+            return Err(invalid(
+                "model-enabled WASH requires the managed model entry",
+            ));
+        }
+        Some(m)
+            if cfg.model.profile.as_ref() != Some(m.pin)
+                || input
+                    .run
+                    .record()
+                    .payload()
+                    .requested_model_profile
+                    .as_deref()
+                    != Some(m.pin.profile_id.as_str())
+                || m.qualified != Gate::Pass
+                || !r
+                    .run_grant
+                    .record()
+                    .payload()
+                    .permitted_actions
+                    .contains(&AuthorityAction::SendModelContext) =>
+        {
+            return Err(invalid(
+                "qualified pinned model and SEND_MODEL_CONTEXT authority required",
+            ));
+        }
+        _ => {}
+    }
+    if input.run.record().payload().mode != RunMode::Wash {
+        return Err(invalid("WASH mode required"));
     }
     let budget = RefCell::new(RunBudget::new(input.run, input.policy)?);
     budget
@@ -1063,8 +1157,28 @@ pub fn prepare_checked_wash(
         baseline_validated: Gate::Pass,
         validation_preserved: Gate::Pass,
     };
+    let model_plan = if let Some(m) = model {
+        Some(dispatch_model(
+            ModelCallInput {
+                run: input.run,
+                policy: input.policy,
+                session: input.session,
+                grant: r.run_grant,
+                source: &captured.source,
+                pack: input.pack,
+                registry: r.registry,
+                model: m,
+            },
+            &mut captured.journal,
+            &budget,
+            &mut clock,
+            &mut cancelled,
+        )?)
+    } else {
+        None
+    };
     let detector = input.pack.digest();
-    let wash = finish_wash(
+    let wash = finish_selected_wash(
         Preparation {
             source: r.source,
             grant: r.run_grant,
@@ -1073,6 +1187,7 @@ pub fn prepare_checked_wash(
             captured,
             staging,
         },
+        model_plan,
         &mut clock,
         &mut cancelled,
     )?;
@@ -1086,6 +1201,222 @@ pub fn prepare_checked_wash(
             detector,
         }),
     })
+}
+type RecordedModelPlan = (
+    crate::domain::model::ModelRequest,
+    crate::domain::model::ModelProposal,
+    StoredRecord<crate::domain::records::ModelCallPayload>,
+);
+struct ModelCallInput<'a, 'm> {
+    run: &'a StoredRecord<RunPayload>,
+    policy: &'a StoredRecord<PolicyPayload>,
+    session: &'a Actor,
+    grant: &'a StoredRecord<AuthorizationPayload>,
+    source: &'a CapturedSource,
+    pack: &'a DetectorPack,
+    registry: &'a crate::profiles::registry::Registry,
+    model: ModelDispatch<'m>,
+}
+fn dispatch_model(
+    r: ModelCallInput<'_, '_>,
+    store: &mut SqliteJournal,
+    budget: &RefCell<RunBudget>,
+    clock: &mut impl FnMut() -> TimeObservation,
+    cancelled: &mut impl FnMut() -> bool,
+) -> Result<RecordedModelPlan, IdentityError> {
+    use crate::{
+        domain::{
+            profiles::Definition,
+            records::{IdentityStatus, ModelCallPayload, ModelCallResult},
+        },
+        model::{context, session::Session},
+        ports::model::{BoundedPort, ModelPort},
+    };
+    let m = r.model;
+    if r.policy
+        .record()
+        .payload()
+        .configuration()
+        .model
+        .profile
+        .as_ref()
+        != Some(m.pin)
+        || m.qualified != Gate::Pass
+    {
+        return Err(invalid("qualified current model policy required"));
+    }
+    let Definition::Model(profile) = &r.registry.resolve(m.pin)?.definition else {
+        return Err(invalid("MODEL profile required"));
+    };
+    let history = store.history()?;
+    let used = history
+        .records
+        .values()
+        .filter(|r| matches!(r, RecordObject::ModelCall(_)))
+        .count() as u64;
+    let remaining = r
+        .run
+        .record()
+        .payload()
+        .limits
+        .max_model_calls
+        .get()
+        .checked_sub(used)
+        .filter(|n| *n > 0)
+        .ok_or(invalid("remaining model call budget exhausted"))?;
+    let ticks = RefCell::new(clock);
+    let stop = RefCell::new(cancelled);
+    let mut guard = || {
+        budget
+            .borrow_mut()
+            .observe(ticks.borrow_mut()(), stop.borrow_mut()())
+            .map_err(|s| s.error())?;
+        let p = r.grant.record().payload();
+        let at = budget.borrow().at();
+        if p.actor!=*r.session||p.run_request_ref!=r.run.reference()||p.policy_ref!=r.policy.reference()||p.grant_kind!=GrantKind::Run
+            || !p.permitted_actions.contains(&AuthorityAction::ReadSource)||!p.permitted_actions.contains(&AuthorityAction::SendModelContext)
+            ||r.grant.record().recorded_at()>at||p.valid_until.is_some_and(|t|at>=t)
+            ||history.records.values().any(|o|matches!(o,RecordObject::Revocation(v)if v.record().payload().authorization_ref==r.grant.reference())){return Err(invalid("live SEND_MODEL_CONTEXT authority required"));}
+        Ok(())
+    };
+    guard()?;
+    let prepared = context::prepare(
+        context::ContextRequest {
+            source: r.source,
+            pack: r.pack,
+            selection: m.selection,
+            intents: m.intents,
+            call_id: OperationId::from_random_bytes(journal::random_bytes()?),
+            profile,
+            run_token_cap: r.run.record().payload().limits.max_context_tokens.get(),
+        },
+        m.counter,
+        &mut guard,
+    )?;
+    let started = budget.borrow().at();
+    let measured = std::time::Instant::now();
+    let mut session = Session::new(remaining);
+    let mut bounded = BoundedPort {
+        inner: m.port,
+        max_response_bytes: r
+            .policy
+            .record()
+            .payload()
+            .configuration()
+            .budget_caps
+            .max_model_response_bytes
+            .get()
+            .min(262144),
+    };
+    let mut should_stop = || {
+        let time = ticks.borrow_mut()();
+        let requested = stop.borrow_mut()();
+        let expired = r
+            .grant
+            .record()
+            .payload()
+            .valid_until
+            .is_some_and(|t| time.wall >= t);
+        budget.borrow_mut().observe(time, requested).is_err() || expired
+    };
+    let outcome = session.execute(
+        &prepared,
+        profile,
+        &mut bounded,
+        &mut guard,
+        &mut should_stop,
+    );
+    let result = outcome
+        .as_ref()
+        .map(|o| o.result)
+        .unwrap_or(ModelCallResult::Error);
+    let stopped = outcome
+        .as_ref()
+        .map(|o| o.termination_confirmed)
+        .unwrap_or_else(|_| bounded.stop_and_confirm())
+        && !session.quarantined();
+    let actual = crate::validation::core::identity()
+        .ok_or(invalid("local model adapter identity unavailable"))?;
+    let call = validation_record(
+        r.run,
+        budget.borrow().at(),
+        ModelCallPayload {
+            call_id: prepared.request().call_id,
+            adapter: ComponentIdentity::new(
+                "ollama-chat-v1".into(),
+                actual.version().map(str::to_owned),
+                actual.binary_digest(),
+                IdentityStatus::Observed,
+            ),
+            model_name: profile.model_name.clone(),
+            model_revision: None,
+            model_digest: Some(profile.model_manifest_digest),
+            identity_status: if result == ModelCallResult::Unavailable {
+                IdentityStatus::Declared
+            } else {
+                IdentityStatus::Observed
+            },
+            serving_profile: r.registry.resolve(m.pin)?.reference(m.pin.digest),
+            context_artifact_hash: prepared.request().artifact_hash,
+            context_paths: prepared
+                .request()
+                .files
+                .iter()
+                .map(|f| f.path.clone())
+                .collect(),
+            request_template_version: profile.request_template.digest.to_string(),
+            started_at: started,
+            duration_ms: UInt::new(
+                measured
+                    .elapsed()
+                    .as_millis()
+                    .try_into()
+                    .unwrap_or(u64::MAX),
+            ),
+            result,
+        },
+    )?;
+    store.record_model_call(
+        store.view()?.journal,
+        &call,
+        r.registry,
+        m.pin,
+        budget.borrow().at(),
+    )?;
+    let proposal = outcome.ok().and_then(|o| o.proposal);
+    if !stopped || proposal.is_none() {
+        close_wash(
+            store,
+            &budget.borrow(),
+            if stopped {
+                Outcome::Blocked
+            } else {
+                Outcome::Incomplete
+            },
+            if stopped {
+                if r.grant
+                    .record()
+                    .payload()
+                    .valid_until
+                    .is_some_and(|t| budget.borrow().at() >= t)
+                {
+                    BuiltinReason::AuthExpired
+                } else {
+                    BuiltinReason::ProfileUnqualified
+                }
+            } else {
+                BuiltinReason::EffectUncertain
+            },
+        )?;
+        return Err(invalid(
+            "model call produced no usable proposal; failure observation retained",
+        ));
+    }
+    Ok((
+        prepared.request().clone(),
+        proposal.expect("checked proposal"),
+        call,
+    ))
 }
 pub struct CandidateValidationRequest<'a> {
     pub validation: &'a ValidationSession,
@@ -1392,6 +1723,7 @@ impl PreparedWash {
             |hash| self.journal.blob(hash),
         )?;
         let operation = OperationId::from_random_bytes(journal::random_bytes()?);
+        self.journal.publication_locator(&destination, operation)?;
         self.journal.prepare_export(
             checkpoint,
             &bundle.manifest,
@@ -1523,6 +1855,216 @@ mod validation_tests {
     }
     fn component() -> ComponentIdentity {
         crate::wash::plan::tests::component()
+    }
+    #[test]
+    fn model_dispatch_retains_each_call_and_assets_and_failed_stop_cannot_plan() {
+        use crate::{
+            domain::{
+                identity::{WireVersion, canonical_json},
+                model::{
+                    Intent, IntentKind, ModelProposal, ModelRequest, ProposalStatus, ProposedChange,
+                },
+                profiles::{Definition, ModelDefinition, ProfileDocument, ProfileKind},
+                records::{ModelCallPayload, ModelCallResult},
+            },
+            policy::compile::{CompileLimits, compile},
+            ports::model::{ModelIdentity, ModelObservation, ModelPort, ModelStatus},
+            validation::plan::tests::{doc, install},
+            wash::plan::tests::record,
+        };
+        struct Port {
+            status: ModelStatus,
+            stop: bool,
+            calls: usize,
+            stops: usize,
+        }
+        impl ModelPort for Port {
+            fn identity(&mut self, p: &ModelDefinition) -> Result<ModelIdentity, IdentityError> {
+                Ok(ModelIdentity {
+                    model: p.model_manifest_digest,
+                    template: p.template.digest,
+                    tokenizer: p.tokenizer.digest,
+                    image: p.runtime.image_digest,
+                })
+            }
+            fn complete(
+                &mut self,
+                api: &serde_json::Value,
+                p: &ModelDefinition,
+                _: &mut dyn FnMut() -> bool,
+            ) -> ModelObservation {
+                self.calls += 1;
+                let r: ModelRequest = crate::domain::identity::decode_json(
+                    api["messages"][1]["content"].as_str().unwrap().as_bytes(),
+                )
+                .unwrap();
+                let f = &r.files[0];
+                let proposal = ModelProposal {
+                    schema_version: WireVersion::V0_1_0,
+                    call_id: r.call_id,
+                    artifact_hash: r.artifact_hash,
+                    status: ProposalStatus::Proposal,
+                    changes: vec![ProposedChange {
+                        intent_ids: vec![r.intents[0].intent_id],
+                        path: f.path.clone(),
+                        before_blob_hash: f.blob_hash,
+                        replacement_utf8: f.content_utf8.replace("// Generated by Sample\n", ""),
+                    }],
+                    limitations: vec![],
+                };
+                ModelObservation{status:self.status,body:serde_json::to_vec(&serde_json::json!({"model":p.model_name,"done":true,"done_reason":"stop","message":{"role":"assistant","content":serde_json::to_string(&proposal).unwrap()}})).unwrap(),duration_ms:1}
+            }
+            fn stop_and_confirm(&mut self) -> bool {
+                self.stops += 1;
+                self.stop
+            }
+        }
+        for (status, stopped, expected) in [
+            (ModelStatus::Completed, true, ModelCallResult::ValidProposal),
+            (ModelStatus::Timeout, true, ModelCallResult::Timeout),
+            (ModelStatus::Cancelled, false, ModelCallResult::Error),
+        ] {
+            let mut f = Fixture::new();
+            let mut p = crate::model::context::tests::profile(&f);
+            p.weight_manifest = doc(&mut f.registry, "model-weights", b"weights");
+            p.template = doc(&mut f.registry, "model-template", b"template");
+            p.tokenizer = doc(&mut f.registry, "model-tokenizer", b"tokenizer");
+            p.request_template = doc(
+                &mut f.registry,
+                "model-request",
+                &crate::model::ollama::template_bytes().unwrap(),
+            );
+            p.response_schema = doc(
+                &mut f.registry,
+                "model-response",
+                &crate::model::ollama::schema_bytes().unwrap(),
+            );
+            let pin = install(
+                &mut f.registry,
+                ProfileDocument {
+                    schema_version: WireVersion::V0_1_0,
+                    profile_id: "fixture-model".into(),
+                    profile_version: "0.1.0".into(),
+                    kind: ProfileKind::Model,
+                    definition: Definition::Model(Box::new(p)),
+                },
+            );
+            let mut cfg = f.policy.record().payload().configuration().clone();
+            cfg.inherited_policy_refs.clear();
+            cfg.model.profile = Some(pin.clone());
+            cfg.budget_caps.max_context_tokens = UInt::new(6144);
+            cfg.budget_caps.max_model_calls = UInt::new(1);
+            cfg.budget_caps.max_model_response_bytes = UInt::new(262144);
+            f.root = record(
+                2,
+                PolicyPayload::new("root".into(), "1".into(), cfg).unwrap(),
+            );
+            f.compiled = compile(
+                f.root.reference(),
+                run_id(),
+                CompileLimits {
+                    max_records: 8,
+                    max_edges: 8,
+                },
+                |_| Ok(f.root.clone()),
+            )
+            .unwrap();
+            f.policy = StoredRecord::new(
+                f.compiled
+                    .clone()
+                    .into_record(
+                        "effective".into(),
+                        "1".into(),
+                        id(3),
+                        crate::wash::plan::tests::now(0),
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+            let mut run = f.run.record().payload().clone();
+            run.policy_ref = f.policy.reference();
+            run.requested_model_profile = Some(pin.profile_id.clone());
+            run.limits.max_model_calls = UInt::new(1);
+            run.limits.max_context_tokens = UInt::new(6144);
+            f.run = record(1, run);
+            let mut grant = f.grant.record().payload().clone();
+            grant.policy_ref = f.policy.reference();
+            grant.run_request_ref = f.run.reference();
+            grant
+                .permitted_actions
+                .push(AuthorityAction::SendModelContext);
+            f.grant = record(90, grant);
+            let mut port = Port {
+                status,
+                stop: stopped,
+                calls: 0,
+                stops: 0,
+            };
+            let mut counter = crate::model::context::tests::Counter::default();
+            let mut runner = ScriptedRunner::default();
+            let mut clock = clock();
+            let result = prepare_checked_model_wash(
+                CheckedWashRequest {
+                    source: f.source_request(),
+                    run_grant: &f.grant,
+                    profiles: &f.profiles,
+                    registry: &f.registry,
+                },
+                ModelDispatch {
+                    pin: &pin,
+                    selection: crate::model::context::ContextSelection {
+                        editable: vec!["src/lib.rs".parse().unwrap()],
+                        read_only: vec![],
+                    },
+                    intents: vec![Intent {
+                        intent_id: OperationId::from_random_bytes([80; 16]),
+                        kind: IntentKind::RemoveMarker,
+                        instruction: "Remove only the registered optional marker.".into(),
+                        target_paths: vec!["src/lib.rs".parse().unwrap()],
+                    }],
+                    counter: &mut counter,
+                    port: &mut port,
+                    qualified: Gate::Pass,
+                },
+                &mut runner,
+                &mut clock,
+                || false,
+            );
+            assert_eq!(port.calls, 1);
+            assert!(port.stops > 0);
+            let h = if let Ok(CheckedWash::Ready { wash, .. }) = result {
+                assert_eq!(status, ModelStatus::Completed);
+                wash.journal.history().unwrap()
+            } else {
+                assert_ne!(status, ModelStatus::Completed);
+                SqliteJournal::snapshot(&f.disk.state).unwrap()
+            };
+            let calls = h
+                .records
+                .values()
+                .filter_map(|r| {
+                    if let RecordObject::ModelCall(r) = r {
+                        Some(r)
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(calls.len(), 1);
+            let call: &ModelCallPayload = calls[0].record().payload();
+            assert_eq!(call.result, expected);
+            assert_eq!(call.context_paths, vec!["src/lib.rs".parse().unwrap()]);
+            let blobs = crate::evidence::blobs::BlobStore::open(&f.disk.state, false).unwrap();
+            for (hash, bytes) in f.registry.attachments(&pin).unwrap() {
+                assert_eq!(blobs.read(hash).unwrap(), bytes);
+            }
+            assert!(
+                !canonical_json(&serde_json::to_vec(calls[0]).unwrap())
+                    .unwrap()
+                    .windows(b"content_utf8".len())
+                    .any(|w| w == b"content_utf8")
+            );
+        }
     }
     #[test]
     fn scripted_validation_reaches_review_with_exact_durable_reports_and_unchanged_source() {
@@ -2196,6 +2738,310 @@ mod validation_tests {
                 .outcome,
             Some(Outcome::Incomplete)
         );
+    }
+    #[test]
+    fn rework_repeats_checks_binds_fresh_plan_and_exports_with_original_input_history() {
+        let f = Fixture::new();
+        let original = f.source.manifest().digest().unwrap();
+        let original_bytes = std::fs::read(f.disk.source.join("src/lib.rs")).unwrap();
+        let mut runner = ScriptedRunner::default();
+        let mut clock = clock();
+        let CheckedWash::Ready {
+            mut wash,
+            validation,
+        } = prepare(&f, &mut runner, &mut clock)
+        else {
+            panic!("fixture blocked")
+        };
+        let old_plan = wash.plan().plan().reference();
+        let old_grant = approval(&wash);
+        let applied = wash
+            .apply(Some(&old_grant), component(), &mut clock, || false)
+            .unwrap();
+        wash.validate_candidate(
+            CandidateValidationRequest {
+                validation: &validation,
+                applied: &applied,
+                registry: &f.registry,
+                pack: &f.pack,
+                limits: &crate::analysis::tests::limits(),
+            },
+            &mut runner,
+            &mut clock,
+            || false,
+        )
+        .unwrap();
+        wash.review(
+            wash.journal.view().unwrap().journal,
+            &actor(),
+            crate::domain::records::ReviewDecision::Rework,
+            vec![],
+            &mut clock,
+            || false,
+        )
+        .unwrap();
+        let validation = wash
+            .rework(
+                ReworkRequest {
+                    expected: wash.journal.view().unwrap().journal,
+                    applied: &applied,
+                    profiles: &f.profiles,
+                    registry: &f.registry,
+                    pack: &f.pack,
+                    limits: &crate::analysis::tests::limits(),
+                },
+                &mut runner,
+                &mut clock,
+                || false,
+            )
+            .unwrap();
+        let new_plan = wash.plan().plan().reference();
+        assert_ne!(old_plan, new_plan);
+        assert_eq!(
+            wash.plan().plan().record().payload().previous_plan_ref,
+            Some(old_plan)
+        );
+        assert_ne!(
+            old_grant.record().payload().bindings.plan_ref,
+            Some(new_plan)
+        );
+        let change = StoredRecord::new(
+            RecordEnvelope::new(
+                id(94),
+                run_id(),
+                wash.budget.borrow().at(),
+                None,
+                approval(&wash).record().payload().clone(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let next = wash
+            .apply(Some(&change), component(), &mut clock, || false)
+            .unwrap();
+        wash.validate_candidate(
+            CandidateValidationRequest {
+                validation: &validation,
+                applied: &next,
+                registry: &f.registry,
+                pack: &f.pack,
+                limits: &crate::analysis::tests::limits(),
+            },
+            &mut runner,
+            &mut clock,
+            || false,
+        )
+        .unwrap();
+        let review = wash
+            .review(
+                wash.journal.view().unwrap().journal,
+                &actor(),
+                crate::domain::records::ReviewDecision::ApproveExport,
+                vec![],
+                &mut clock,
+                || false,
+            )
+            .unwrap();
+        let path = f.disk.root.join("reworked-export");
+        let grant = export_grant(&f, &review, wash.destination_token(&path).unwrap());
+        let published = wash
+            .export(
+                ExportRequest {
+                    expected: wash.journal.view().unwrap().journal,
+                    session: &actor(),
+                    grant: &grant,
+                    destination: &path,
+                    registry: &f.registry,
+                },
+                &mut clock,
+                || false,
+            )
+            .unwrap();
+        let verified = crate::export::verify::inspect(published.path(), true).unwrap();
+        assert!(verified.receipt_verified);
+        let h = wash.journal.history().unwrap();
+        assert_eq!(
+            crate::evidence::closure::original_input(&h).unwrap(),
+            original
+        );
+        assert_eq!(
+            std::fs::read(f.disk.source.join("src/lib.rs")).unwrap(),
+            original_bytes
+        );
+        assert_eq!(h.records.values().filter(|r|matches!(r,RecordObject::ValidationReport(r)if r.record().payload().stage==ValidationStage::Baseline)).count(),2);
+    }
+    #[test]
+    fn terminal_orphan_retention_records_intent_and_result_and_keeps_export_verifiable() {
+        use crate::domain::records::{RetentionPayload, RetentionReason, RetentionStatus};
+        let (f, mut wash, published) = exported();
+        let blobs = crate::evidence::blobs::BlobStore::open(&f.disk.state, false).unwrap();
+        let orphan = Digest::of_bytes(b"unreferenced failed staging bytes");
+        blobs
+            .put(orphan, b"unreferenced failed staging bytes")
+            .unwrap();
+        assert!(wash.journal.orphan_blobs().unwrap().contains(&orphan));
+        let pinned = crate::evidence::retention::pinned(&wash.journal.history().unwrap())
+            .unwrap()
+            .into_iter()
+            .find(|h| wash.journal.blob(*h).is_ok())
+            .unwrap();
+        let make = |hash, owner: Actor| {
+            let at = journal::now().unwrap();
+            (
+                StoredRecord::new(
+                    RecordEnvelope::new(
+                        RecordId::from_random_bytes(journal::random_bytes().unwrap()),
+                        run_id(),
+                        at,
+                        None,
+                        RetentionPayload {
+                            operation_id: OperationId::from_random_bytes(
+                                journal::random_bytes().unwrap(),
+                            ),
+                            actor: owner,
+                            affected_record_refs: vec![],
+                            affected_blob_hashes: vec![hash],
+                            reason: RetentionReason::OrphanCleanup,
+                            status: RetentionStatus::Planned,
+                            effective_at: None,
+                        },
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+                at,
+            )
+        };
+        let (p, at) = make(pinned, actor());
+        assert!(
+            wash.journal
+                .retain(wash.journal.view().unwrap().journal, &p, at)
+                .is_err()
+        );
+        let mut foreign = actor();
+        foreign.subject = "another-owner".into();
+        let (p, at) = make(orphan, foreign);
+        assert!(
+            wash.journal
+                .retain(wash.journal.view().unwrap().journal, &p, at)
+                .is_err()
+        );
+        let (p, at) = make(orphan, actor());
+        let cp = wash.journal.view().unwrap().journal;
+        let done = wash.journal.retain(cp, &p, at).unwrap();
+        assert_eq!(done.record().payload().status, RetentionStatus::Completed);
+        assert_eq!(done.record().supersedes(), Some(p.reference()));
+        assert!(wash.journal.blob(orphan).is_err());
+        assert!(wash.journal.blob(pinned).is_ok());
+        assert!(wash.journal.retain(cp, &p, at).is_err());
+        assert!(
+            crate::export::verify::inspect(published.path(), true)
+                .unwrap()
+                .receipt_verified
+        );
+        let cp = wash.journal.view().unwrap().journal;
+        drop(wash);
+        let recovered = SqliteJournal::open(&f.disk.state, Some(cp)).unwrap();
+        assert_eq!(recovered.view().unwrap().outcome, Some(Outcome::Exported));
+        assert_eq!(
+            recovered
+                .history()
+                .unwrap()
+                .records
+                .values()
+                .filter(|r| matches!(r, RecordObject::Retention(_)))
+                .count(),
+            2
+        );
+    }
+    #[test]
+    fn recovery_reconciles_only_a_fully_published_matching_receipt_without_reexecuting() {
+        for corrupt in [false, true] {
+            let (f, mut wash, mut clock) = reviewed();
+            let review = wash
+                .review(
+                    wash.journal.view().unwrap().journal,
+                    &actor(),
+                    crate::domain::records::ReviewDecision::ApproveExport,
+                    vec![],
+                    &mut clock,
+                    || false,
+                )
+                .unwrap();
+            let path = f.disk.root.join("reconciled");
+            let destination =
+                crate::export::publish::Destination::new(&f.disk.source, &f.disk.state, &path)
+                    .unwrap();
+            let grant = export_grant(&f, &review, destination.token().into());
+            let cp = wash
+                .journal
+                .authorize_export(
+                    wash.journal.view().unwrap().journal,
+                    &grant,
+                    &actor(),
+                    clock().wall,
+                )
+                .unwrap();
+            let bundle = crate::export::bundle::build(
+                &wash.journal.history().unwrap(),
+                &f.registry,
+                review.reference(),
+                grant.reference(),
+                id(130),
+                clock().wall,
+                |d| wash.journal.blob(d),
+            )
+            .unwrap();
+            let op = OperationId::from_random_bytes([131; 16]);
+            wash.journal.publication_locator(&destination, op).unwrap();
+            wash.journal
+                .prepare_export(cp, &bundle.manifest, op, clock().wall)
+                .unwrap();
+            let published = crate::export::publish::publish(
+                &bundle,
+                destination,
+                op,
+                id(132),
+                actor(),
+                &mut || Ok(clock().wall),
+            )
+            .unwrap();
+            assert!(published.verify().is_ok());
+            if corrupt {
+                let receipt = path.join("evidence/export-receipt.json");
+                std::fs::set_permissions(
+                    &receipt,
+                    std::os::unix::fs::PermissionsExt::from_mode(0o600),
+                )
+                .unwrap();
+                std::fs::write(receipt, b"{}").unwrap();
+            }
+            let cp = wash.journal.view().unwrap().journal;
+            drop(wash);
+            let recovered = SqliteJournal::recover(&f.disk.state, Some(cp)).unwrap();
+            assert_eq!(
+                recovered.view().unwrap().outcome,
+                Some(if corrupt {
+                    Outcome::Incomplete
+                } else {
+                    Outcome::Exported
+                })
+            );
+            assert_eq!(
+                recovered
+                    .history()
+                    .unwrap()
+                    .records
+                    .values()
+                    .filter(|r| matches!(r, RecordObject::Recovery(_)))
+                    .count(),
+                1
+            );
+            let cp = recovered.view().unwrap().journal;
+            drop(recovered);
+            let again = SqliteJournal::recover(&f.disk.state, Some(cp)).unwrap();
+            assert_eq!(again.view().unwrap().journal, cp);
+        }
     }
     #[test]
     fn reopening_prepared_export_quarantines_without_repeating_publication() {
@@ -3316,5 +4162,321 @@ mod tests {
                 view
             );
         }
+    }
+}
+
+pub struct ReworkRequest<'a> {
+    pub expected: crate::domain::event::Checkpoint,
+    pub applied: &'a AppliedRevision,
+    pub profiles: &'a ValidationProfiles,
+    pub registry: &'a crate::profiles::registry::Registry,
+    pub pack: &'a DetectorPack,
+    pub limits: &'a AnalysisLimits,
+}
+impl PreparedWash {
+    /// Rework starts from the exact current immutable candidate, preserves the
+    /// original source, and repeats preflight/baseline before a fresh plan grant.
+    pub fn rework(
+        &mut self,
+        r: ReworkRequest<'_>,
+        runner: &mut impl crate::ports::runner::RunnerPort,
+        clock: impl FnMut() -> TimeObservation,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<ValidationSession, IdentityError> {
+        self.rework_selected(r, None, runner, clock, cancelled)
+    }
+    pub fn rework_model(
+        &mut self,
+        r: ReworkRequest<'_>,
+        model: ModelDispatch<'_>,
+        runner: &mut impl crate::ports::runner::RunnerPort,
+        clock: impl FnMut() -> TimeObservation,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<ValidationSession, IdentityError> {
+        self.rework_selected(r, Some(model), runner, clock, cancelled)
+    }
+    fn rework_selected(
+        &mut self,
+        r: ReworkRequest<'_>,
+        model: Option<ModelDispatch<'_>>,
+        runner: &mut impl crate::ports::runner::RunnerPort,
+        mut clock: impl FnMut() -> TimeObservation,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<ValidationSession, IdentityError> {
+        use crate::domain::{
+            profiles::Comparison,
+            validation::{Aggregate, ValidationStage},
+        };
+        let view = self.journal.view()?;
+        if view.journal != r.expected
+            || view.writer.stage != Stage::Planning
+            || view.writer.active_artifact != r.applied.candidate.manifest().digest()?
+        {
+            return Err(invalid("stale rework candidate"));
+        }
+        if self
+            .policy
+            .record()
+            .payload()
+            .configuration()
+            .model
+            .profile
+            .is_some()
+            != model.is_some()
+        {
+            return Err(invalid(
+                "rework must use the unchanged selected model policy",
+            ));
+        }
+        r.applied
+            .candidate
+            .verify()
+            .map_err(|_| invalid("rework candidate integrity failed"))?;
+        self.budget
+            .borrow_mut()
+            .observe(clock(), cancelled())
+            .map_err(|s| s.error())?;
+        let revoked = self.journal.revocations()?;
+        if revoked
+            .iter()
+            .any(|r| r.record().payload().authorization_ref == self.run_grant.reference())
+        {
+            return Err(invalid("rework RUN authority revoked"));
+        }
+        let source = capture::capture(
+            r.applied.candidate.path(),
+            &self.run.record().payload().requested_scope,
+            &CaptureLimits {
+                max_files: self.run.record().payload().limits.max_files.get(),
+                max_bytes: self.run.record().payload().limits.max_input_bytes.get(),
+                max_entries: 200000,
+                max_depth: 128,
+            },
+            || {
+                self.budget
+                    .borrow_mut()
+                    .observe(clock(), cancelled())
+                    .map_err(|s| s.error())
+            },
+        )?;
+        if source.manifest().digest()? != view.writer.active_artifact {
+            return Err(invalid("rework snapshot differs from active artifact"));
+        }
+        let capture = source.record(
+            self.run.record().run_id(),
+            RecordId::from_random_bytes(journal::random_bytes()?),
+            self.budget.borrow().at(),
+        )?;
+        let analysis = analysis::analyze(&source, r.pack, r.limits, || {
+            self.budget
+                .borrow_mut()
+                .observe(clock(), cancelled())
+                .map_err(|s| s.error())
+        })?;
+        let findings = analysis
+            .findings()
+            .iter()
+            .map(|f| validation_record(&self.run, self.budget.borrow().at(), f.payload().clone()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut records = vec![RecordObject::new(&capture)?];
+        records.extend(
+            findings
+                .iter()
+                .map(RecordObject::new)
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+        self.journal.rework_capture(
+            view.journal,
+            EvidenceBatch {
+                records,
+                manifests: vec![source.manifest().clone()],
+                blobs: source.blobs().clone(),
+            },
+            self.budget.borrow().at(),
+        )?;
+        let mut reports = vec![];
+        let mut plans = vec![];
+        for (pins, comparison, stage) in [
+            (
+                &r.profiles.preflight,
+                Comparison::None,
+                ValidationStage::Preflight,
+            ),
+            (
+                &r.profiles.comparison,
+                Comparison::SamePlanBaseline,
+                ValidationStage::Baseline,
+            ),
+        ] {
+            let plan = validation_record(
+                &self.run,
+                self.budget.borrow().at(),
+                crate::validation::plan::freeze(
+                    &self.policy,
+                    &source,
+                    pins,
+                    r.registry,
+                    comparison,
+                    r.profiles.doctest_applicable && stage == ValidationStage::Baseline,
+                    r.profiles.revision.clone(),
+                )?,
+            )?;
+            let evidence = crate::validation::plan::execute(
+                crate::validation::plan::ValidationRequest {
+                    run: &self.run,
+                    policy: &self.policy,
+                    run_grant: &self.run_grant,
+                    session: &self.session,
+                    plan: &plan,
+                    stage,
+                    source: &source,
+                    source_root: r.applied.candidate.path(),
+                    baseline_source: None,
+                    baseline: None,
+                    registry: r.registry,
+                    pack: r.pack,
+                    analysis_limits: r.limits,
+                    record_id: RecordId::from_random_bytes(journal::random_bytes()?),
+                    operation_id: OperationId::from_random_bytes(journal::random_bytes()?),
+                },
+                &mut self.budget.borrow_mut(),
+                runner,
+                &mut clock,
+                &mut cancelled,
+            )?;
+            let (report, confirmed) = retain_validation(
+                &mut self.journal,
+                &plan,
+                evidence,
+                r.registry,
+                self.budget.borrow().at(),
+            )?;
+            if !confirmed || report.record().payload().aggregate != Aggregate::Pass {
+                close_wash(
+                    &mut self.journal,
+                    &self.budget.borrow(),
+                    if confirmed {
+                        Outcome::Blocked
+                    } else {
+                        Outcome::Incomplete
+                    },
+                    if confirmed {
+                        BuiltinReason::CheckFailed
+                    } else {
+                        BuiltinReason::EffectUncertain
+                    },
+                )?;
+                return Err(invalid("rework preflight/baseline did not pass"));
+            }
+            reports.push(report);
+            plans.push(plan);
+        }
+        if reports[0].record().payload().environment != reports[1].record().payload().environment {
+            return Err(invalid("rework validation environment changed"));
+        }
+        let previous = self.built.plan().clone();
+        let root = self
+            .policy
+            .record()
+            .payload()
+            .configuration()
+            .inherited_policy_refs
+            .first()
+            .copied()
+            .ok_or(invalid("effective policy root missing"))?;
+        let h = self.journal.history()?;
+        let compiled = crate::policy::compile::compile(
+            root,
+            h.run_id,
+            crate::policy::compile::CompileLimits {
+                max_records: 64,
+                max_edges: 128,
+            },
+            |reference| match h.resolve(*reference)? {
+                RecordObject::Policy(p) => Ok(p.clone()),
+                _ => Err(invalid("policy root has wrong type")),
+            },
+        )?;
+        let model_plan = if let Some(model) = model {
+            Some(dispatch_model(
+                ModelCallInput {
+                    run: &self.run,
+                    policy: &self.policy,
+                    session: &self.session,
+                    grant: &self.run_grant,
+                    source: &source,
+                    pack: r.pack,
+                    registry: r.registry,
+                    model,
+                },
+                &mut self.journal,
+                &self.budget,
+                &mut clock,
+                &mut cancelled,
+            )?)
+        } else {
+            None
+        };
+        let request = CleanupRequest {
+            run: &self.run,
+            compiled: &compiled,
+            policy: &self.policy,
+            capture: &capture,
+            source: &source,
+            findings: &findings,
+            pack: r.pack,
+            analysis_limits: r.limits,
+            previous_plan: Some(&previous),
+            profile_qualified: Gate::Pass,
+            budget_available: Gate::Pass,
+            validation_preserved: Gate::Pass,
+            recorded_at: self.budget.borrow().at(),
+        };
+        let mut guard = || {
+            self.budget
+                .borrow_mut()
+                .observe(clock(), cancelled())
+                .map_err(|s| s.error())
+        };
+        let built = if let Some((model_request, response, call)) = &model_plan {
+            plan::build_model(
+                request,
+                plan::ModelPlanning {
+                    request: model_request,
+                    response,
+                    call,
+                },
+                journal::random_bytes,
+                &mut guard,
+            )?
+        } else {
+            plan::build_cleanup(request, journal::random_bytes, &mut guard)?
+        };
+        let mut records = vec![RecordObject::new(built.plan())?];
+        records.extend(
+            built
+                .decisions()
+                .iter()
+                .map(RecordObject::new)
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+        self.journal.record_wash_plan(
+            self.journal.view()?.journal,
+            EvidenceBatch {
+                records,
+                manifests: vec![built.expected().clone()],
+                blobs: built.blobs().clone(),
+            },
+            built.plan(),
+            self.budget.borrow().at(),
+        )?;
+        self.built = built;
+        Ok(ValidationSession {
+            preflight: reports.remove(0),
+            baseline: reports.remove(0),
+            plan: plans.remove(1),
+            source,
+            detector: r.pack.digest(),
+        })
     }
 }

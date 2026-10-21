@@ -533,3 +533,139 @@ mod tests {
         assert!(verify(&bad).is_err());
     }
 }
+
+/// The accepted full-release design target. This is a readiness observation,
+/// not a replacement for effective cgroup and adversarial runtime measurements.
+pub fn release_prerequisites() -> Vec<String> {
+    let mut missing = vec![];
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        missing.push("Full release qualification requires Linux x86_64.".into());
+    }
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(0);
+    if cpus < 4 {
+        missing.push(
+            "Four available CPU cores are required by the full-release qualification target."
+                .into(),
+        );
+    }
+    let memory = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| {
+            s.lines().find_map(|l| {
+                l.strip_prefix("MemTotal:")
+                    .and_then(|v| v.split_whitespace().next())
+                    .and_then(|v| v.parse::<u64>().ok())
+            })
+        })
+        .unwrap_or(0)
+        .saturating_mul(1024);
+    if memory < 16 * 1024 * 1024 * 1024 {
+        missing.push("16 GiB RAM is required by the full-release qualification target.".into());
+    }
+    if !std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").is_file() {
+        missing.push("Delegated cgroup v2 CPU, memory and PID controls are required.".into());
+    }
+    missing
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelQualification {
+    pub schema_version: WireVersion,
+    pub profile: ProfilePin,
+    pub fixture_revision: Digest,
+    pub host_fingerprint: Digest,
+    pub measured_at: crate::domain::identity::Timestamp,
+    pub cases: Vec<ProbeCase>,
+    pub workflow_qualified: bool,
+}
+pub const MODEL_CASES: [&str; 18] = [
+    "marker-1",
+    "marker-2",
+    "marker-3",
+    "metadata-1",
+    "metadata-2",
+    "metadata-3",
+    "refactor-1",
+    "refactor-2",
+    "refactor-3",
+    "refactor-4",
+    "no-change-1",
+    "no-change-2",
+    "identity-drift",
+    "context-negative",
+    "inference-boundary",
+    "inference-timeout",
+    "inference-cancel",
+    "inference-descendants",
+];
+pub fn model_fixture_revision() -> Digest {
+    let mut bytes=b"CodeWash/model-qualification/0.1.0\n12-functional+identity+context+owned-boundary+timeout+cancel+descendants-v1".to_vec();
+    for source in [
+        include_bytes!("../bootstrap.rs").as_slice(),
+        include_bytes!("../model/managed.rs").as_slice(),
+        include_bytes!("../model/tokenizer.rs").as_slice(),
+        include_bytes!("../model/context.rs").as_slice(),
+        include_bytes!("../model/session.rs").as_slice(),
+        include_bytes!("../model/ollama.rs").as_slice(),
+        include_bytes!("../wash/plan.rs").as_slice(),
+        include_bytes!("../wash/proposal.rs").as_slice(),
+        include_bytes!("../platform/probe.rs").as_slice(),
+    ] {
+        bytes.extend((source.len() as u64).to_be_bytes());
+        bytes.extend(source);
+    }
+    Digest::of_bytes(&bytes)
+}
+pub fn require_model_qualification(
+    root: &std::path::Path,
+    pin: &ProfilePin,
+) -> Result<(), IdentityError> {
+    let path = root.join("qualification.json");
+    crate::evidence::blobs::private_file(&path)?;
+    let bytes =
+        std::fs::read(path).map_err(|_| invalid("model qualification evidence unavailable"))?;
+    if bytes.len() > 262144 {
+        return Err(invalid("model qualification evidence exceeds bound"));
+    }
+    let q: ModelQualification = crate::domain::identity::decode_json(&bytes)?;
+    if q.host_fingerprint != crate::model::managed::host_fingerprint()?
+        || q.measured_at > crate::evidence::journal::now()?
+        || q.profile != *pin
+        || q.fixture_revision != model_fixture_revision()
+        || q.cases.len() != MODEL_CASES.len()
+        || MODEL_CASES.iter().any(|id| {
+            q.cases
+                .iter()
+                .filter(|c| c.case_id == *id && c.passed && c.attempts.get() > 0)
+                .count()
+                != 1
+        })
+    {
+        return Err(invalid(
+            "model profile has not passed the required measured qualification scope",
+        ));
+    }
+    for case in &q.cases {
+        let path = root.join("qualification-evidence").join(
+            case.evidence_digest
+                .to_string()
+                .trim_start_matches("sha256:"),
+        );
+        crate::evidence::blobs::private_file(&path)?;
+        use std::io::Read;
+        let mut proof = Vec::new();
+        std::fs::File::open(path)
+            .map_err(|_| invalid("qualification case evidence unavailable"))?
+            .take(1_048_577)
+            .read_to_end(&mut proof)
+            .map_err(|_| invalid("qualification evidence cannot be read"))?;
+        if proof.len() > 1_048_576 || Digest::of_bytes(&proof) != case.evidence_digest {
+            return Err(invalid(
+                "qualification case evidence changed or exceeds bound",
+            ));
+        }
+    }
+    Ok(())
+}

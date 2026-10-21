@@ -28,8 +28,8 @@ use super::{
 macro_rules! string_tags {
     ($(#[$meta:meta])* $name:ident { $($variant:ident => $wire:literal),+ $(,)? }) => {
         $(#[$meta])*
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub enum $name { $($variant),+ }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, schemars::JsonSchema)]
+        pub enum $name { $(#[schemars(rename=$wire)] $variant),+ }
 
         impl Serialize for $name {
             fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -92,7 +92,7 @@ where
 }
 
 /// Only captured directories and regular files can appear in a manifest.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Entry {
     Directory {
@@ -163,7 +163,7 @@ impl Entry {
 
 /// A closed, versioned snapshot. Empty manifests are valid content identities;
 /// deciding whether an empty requested scope may run belongs to the workflow.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct ArtifactManifest {
     manifest_version: WireVersion,
     path_profile: PathProfile,
@@ -303,7 +303,7 @@ impl<'de> Deserialize<'de> for ArtifactManifest {
 }
 
 /// One inventory observation, kept outside the artifact's content identity.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct InventoryItem {
     path: RelativePath,
     disposition: InventoryDisposition,
@@ -369,7 +369,7 @@ impl<'de> Deserialize<'de> for InventoryItem {
 /// A unique, path-ordered inventory array for a CAPTURE record. Its included
 /// paths must match the manifest, including directories. This cannot prove the
 /// capture adapter discovered every source entry or applied the correct policy.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(transparent)]
 pub struct CaptureInventory {
     items: Vec<InventoryItem>,

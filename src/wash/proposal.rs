@@ -111,15 +111,11 @@ pub fn verify_bytes(
                     "invalid protected byte span",
                 ));
             }
-            if proposal.action == ProposalAction::Remove {
-                protected_ranges.push((start as u64, end as u64));
-            } else if before.get(start..end) != after.get(start..end) {
-                return Err(IdentityError::InvalidDocument(
-                    "proposal changes protected bytes or their bound position",
-                ));
-            }
+            protected_ranges.push((start as u64, end as u64));
         }
-        if proposal.action == ProposalAction::Remove && referenced {
+        if referenced
+            && (proposal.action == ProposalAction::Remove || proposal.refactor_request.is_some())
+        {
             if !matches!(
                 f.category(),
                 FindingCategory::ExplicitMarker | FindingCategory::Metadata
@@ -139,8 +135,33 @@ pub fn verify_bytes(
             "proposal finding evidence is missing or stale",
         ));
     }
+    if proposal.action == ProposalAction::Transform {
+        if !removals.is_empty() {
+            remove_ranges(before, &removals, &protected_ranges)?;
+        }
+        for (start, end) in &protected_ranges {
+            let removed = removals
+                .iter()
+                .filter(|(_, b)| b <= start)
+                .map(|(a, b)| b - a)
+                .sum::<u64>();
+            let a = start
+                .checked_sub(removed)
+                .ok_or(IdentityError::InvalidUInt)? as usize;
+            let b = end.checked_sub(removed).ok_or(IdentityError::InvalidUInt)? as usize;
+            if before.get(*start as usize..*end as usize) != after.get(a..b) {
+                return Err(IdentityError::InvalidDocument(
+                    "refactor changes protected bytes or their position after authorized marker removal",
+                ));
+            }
+        }
+    }
     if proposal.action == ProposalAction::Remove {
-        let expected = remove_ranges(before, &removals, &protected_ranges)?;
+        let expected = if proposal.path.as_str().ends_with(".json") {
+            crate::analysis::metadata::remove_fields(before, &removals, &protected_ranges)?
+        } else {
+            remove_ranges(before, &removals, &protected_ranges)?
+        };
         if expected != after {
             return Err(IdentityError::InvalidDocument(
                 "removal changes bytes outside identified spans",

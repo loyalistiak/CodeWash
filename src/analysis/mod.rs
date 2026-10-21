@@ -135,6 +135,21 @@ impl DetectorPack {
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
+    pub fn marker_removed(
+        &self,
+        path: &RelativePath,
+        after: &[u8],
+        rule_ids: &BTreeSet<String>,
+        mut guard: impl FnMut() -> Result<(), IdentityError>,
+    ) -> Result<bool, IdentityError> {
+        let text = std::str::from_utf8(after).map_err(|_| invalid("replacement is not UTF8"))?;
+        let scan = rust::scan(text, path, &self.data.markers, &mut guard)?;
+        Ok(scan.complete
+            && !scan
+                .marks
+                .iter()
+                .any(|m| m.rule_id.as_ref().is_some_and(|id| rule_ids.contains(id))))
+    }
     pub fn identity(&self) -> ComponentIdentity {
         ComponentIdentity::new(
             format!(

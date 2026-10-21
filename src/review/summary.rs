@@ -1,9 +1,5 @@
 //! Diffs, findings, validation coverage, and limitations.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Foreground review panels are pending.")
-)]
 use crate::{
     domain::{
         identity::{IdentityError, RecordRef},
@@ -66,6 +62,10 @@ pub fn build(
         })
         .collect();
     disposition_refs.sort_by_key(|r| r.record_id);
+    let mut limitations = limitations;
+    limitations.extend(plan.limitations.iter().cloned());
+    limitations.sort();
+    limitations.dedup();
     Ok(ReviewPayload {
         artifact_hash: view.writer.active_artifact,
         plan_ref,

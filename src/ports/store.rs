@@ -4,10 +4,6 @@
 //! intent and prerequisite records/manifests durable before returning, and commit
 //! APPLIED + MUTATION_COMPLETED + candidate projection atomically. Method names
 //! are obligations, not proof of SQLite/filesystem qualification.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Foreground store composition is pending.")
-)]
 use crate::{
     domain::{
         identity::{Digest, IdentityError, OperationId, RecordRef, RunId, Timestamp, UInt},

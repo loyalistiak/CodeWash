@@ -1,8 +1,4 @@
 //! Construct a portable source/evidence bundle from one approved checkpoint.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Foreground export command is pending.")
-)]
 use crate::{
     domain::{
         artifact::Entry,
@@ -53,7 +49,7 @@ pub fn build(
         return Err(invalid("bundle requires REVIEW"));
     };
     let p = r.record().payload();
-    let plan = h.plan(p.plan_ref)?.record().payload();
+    h.plan(p.plan_ref)?;
     let token = h
         .authorization(grant)?
         .record()
@@ -148,7 +144,7 @@ pub fn build(
                 .get(&h.run_id.record_id())
                 .ok_or(invalid("bundle RUN missing"))?
                 .reference(),
-            input_artifact_hash: plan.input_artifact_hash,
+            input_artifact_hash: crate::evidence::closure::original_input(h)?,
             output_artifact_hash: p.artifact_hash,
             review_ref: review,
             export_authorization_ref: grant,

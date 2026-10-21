@@ -160,7 +160,7 @@ impl RunnerDefinition {
         Ok(())
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", deny_unknown_fields)]
 pub enum Settings {
     #[serde(rename = "RUST")]
@@ -303,7 +303,7 @@ impl CheckConfiguration {
         self.profile.validate()
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum Definition {
     Model(Box<ModelDefinition>),
