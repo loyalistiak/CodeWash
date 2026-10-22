@@ -1,0 +1,274 @@
+//! Versioned desktop messages. These types contain no control token or receipt secret.
+
+use crate::domain::{
+    event::Checkpoint,
+    identity::{Digest, ProposalId, RecordRef, RelativePath, RunId},
+    lifecycle::{Outcome, RunMode, Stage},
+    records::{ProposalAction, ReviewDecision},
+};
+use serde::{Deserialize, Serialize};
+
+pub const UI_VERSION: &str = "codewash.ui/0.1.0";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiRequest {
+    pub schema_version: String,
+    pub request_id: String,
+    pub operation: UiOperation,
+}
+
+impl UiRequest {
+    pub fn validate(&self) -> Result<(), UiFailure> {
+        if self.schema_version != UI_VERSION {
+            return Err(UiFailure::new(UiCode::InvalidRequest, "Unsupported UI protocol version"));
+        }
+        if self.request_id.is_empty()
+            || self.request_id.len() > 128
+            || !self.request_id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        {
+            return Err(UiFailure::new(UiCode::InvalidRequest, "Invalid request identity"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE", deny_unknown_fields)]
+pub enum UiOperation {
+    ReadRun { run_id: RunId },
+    ReadHistory {},
+    ReadPlan { run_id: RunId },
+    ReadCandidate { run_id: RunId },
+    ReadReadiness {},
+    VerifyBundle { path: String },
+    Decide { run_id: RunId, binding: UiBinding, decision: UiDecision },
+    Reconcile { run_id: RunId },
+}
+
+/// Full immutable binding shown to the person before one gate decision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiBinding {
+    pub run_id: RunId,
+    pub stage: Stage,
+    pub policy_ref: RecordRef,
+    #[serde(deserialize_with = "crate::domain::validation::nullable")]
+    pub checkpoint: Option<Checkpoint>,
+    #[serde(deserialize_with = "crate::domain::validation::nullable")]
+    pub artifact_hash: Option<Digest>,
+    #[serde(deserialize_with = "crate::domain::validation::nullable")]
+    pub plan_ref: Option<RecordRef>,
+    #[serde(deserialize_with = "crate::domain::validation::nullable")]
+    pub review_ref: Option<RecordRef>,
+}
+
+impl From<&crate::app::control::View> for UiBinding {
+    fn from(v: &crate::app::control::View) -> Self {
+        Self {
+            run_id: v.run_id,
+            stage: v.stage,
+            policy_ref: v.policy_ref,
+            checkpoint: v.checkpoint,
+            artifact_hash: v.artifact_hash,
+            plan_ref: v.plan_ref,
+            review_ref: v.review_ref,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE", deny_unknown_fields)]
+pub enum UiDecision {
+    AuthorizeRun {},
+    ApproveChange {},
+    Review { decision: ReviewDecision },
+    Export { destination: String },
+    Cancel {},
+    Revoke { grant: RecordRef },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum UiGate {
+    Run,
+    Change,
+    Review,
+    Export,
+    Cancel,
+    Revoke,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiRunView {
+    pub run_id: RunId,
+    pub mode: RunMode,
+    pub stage: Stage,
+    #[serde(deserialize_with = "crate::domain::validation::nullable")]
+    pub outcome: Option<Outcome>,
+    pub source_label: String,
+    pub policy_ref: RecordRef,
+    #[serde(deserialize_with = "crate::domain::validation::nullable")]
+    pub predecessor_run_id: Option<RunId>,
+    #[serde(deserialize_with = "crate::domain::validation::nullable")]
+    pub checkpoint: Option<Checkpoint>,
+    #[serde(deserialize_with = "crate::domain::validation::nullable")]
+    pub active_artifact: Option<Digest>,
+    #[serde(deserialize_with = "crate::domain::validation::nullable")]
+    pub binding: Option<UiBinding>,
+    pub allowed_gates: Vec<UiGate>,
+    pub owner_online: bool,
+    pub quarantined: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiHistoryItem {
+    pub run_id: RunId,
+    pub mode: RunMode,
+    pub source_label: String,
+    pub stage: Stage,
+    #[serde(deserialize_with = "crate::domain::validation::nullable")]
+    pub outcome: Option<Outcome>,
+    pub checkpoint: Checkpoint,
+    #[serde(deserialize_with = "crate::domain::validation::nullable")]
+    pub predecessor_run_id: Option<RunId>,
+    pub quarantined: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiProposal {
+    pub proposal_id: ProposalId,
+    pub action: ProposalAction,
+    pub path: RelativePath,
+    pub before_hash: Digest,
+    pub after_hash: Digest,
+    pub finding_refs: Vec<RecordRef>,
+    #[serde(deserialize_with = "crate::domain::validation::nullable")]
+    pub before_utf8: Option<String>,
+    #[serde(deserialize_with = "crate::domain::validation::nullable")]
+    pub after_utf8: Option<String>,
+    #[serde(deserialize_with = "crate::domain::validation::nullable")]
+    pub withheld_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiPlanView {
+    pub run_id: RunId,
+    pub plan_ref: RecordRef,
+    pub input_artifact_hash: Digest,
+    pub expected_output_artifact_hash: Digest,
+    pub policy_ref: RecordRef,
+    pub proposals: Vec<UiProposal>,
+    pub model_call_refs: Vec<RecordRef>,
+    pub limitations: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiCandidateView {
+    pub run_id: RunId,
+    pub candidate_artifact_hash: Digest,
+    pub plan: UiPlanView,
+    pub validation_refs: Vec<RecordRef>,
+    #[serde(deserialize_with = "crate::domain::validation::nullable")]
+    pub review_ref: Option<RecordRef>,
+    pub limitations: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiReadiness {
+    pub installed_runner_profile: Option<String>,
+    pub installed_model_count: usize,
+    pub qualification: String,
+    pub limitations: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiVerification {
+    pub output_artifact_hash: Digest,
+    pub manifest_ref: RecordRef,
+    #[serde(deserialize_with = "crate::domain::validation::nullable")]
+    pub receipt_ref: Option<RecordRef>,
+    pub checkpoint: Checkpoint,
+    pub record_consistency: bool,
+    pub source_verified: bool,
+    pub receipt_verified: bool,
+    pub full_history_replayable: bool,
+    pub limitations: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE", deny_unknown_fields)]
+pub enum UiData {
+    Run { view: UiRunView },
+    History { items: Vec<UiHistoryItem> },
+    Plan { view: UiPlanView },
+    Candidate { view: UiCandidateView },
+    Readiness { view: UiReadiness },
+    Verification { view: UiVerification },
+    Decision { status: UiDecisionStatus, view: UiRunView },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum UiDecisionStatus {
+    Committed,
+    Pending,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum UiCode {
+    InvalidRequest,
+    InvalidEvidence,
+    StaleView,
+    Pending,
+    EffectUncertain,
+    OwnerUnavailable,
+    Blocked,
+    RecoveryRequired,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiFailure {
+    pub code: UiCode,
+    pub message: String,
+}
+
+impl UiFailure {
+    pub fn new(code: UiCode, message: impl Into<String>) -> Self {
+        Self { code, message: message.into() }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "SCREAMING_SNAKE_CASE", deny_unknown_fields)]
+pub enum UiOutcome {
+    Success { data: UiData },
+    Error { error: UiFailure },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiReply {
+    pub schema_version: String,
+    pub request_id: String,
+    pub outcome: UiOutcome,
+}
+
+impl UiReply {
+    pub fn from_result(request_id: String, result: Result<UiData, UiFailure>) -> Self {
+        let outcome = match result {
+            Ok(data) => UiOutcome::Success { data },
+            Err(error) => UiOutcome::Error { error },
+        };
+        Self { schema_version: UI_VERSION.into(), request_id, outcome }
+    }
+}

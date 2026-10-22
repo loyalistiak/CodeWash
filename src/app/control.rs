@@ -476,25 +476,32 @@ impl Drop for Server {
     }
 }
 
-pub fn client(
+pub(crate) fn prepare(
     root: &Path,
     run_id: RunId,
     expected: Option<View>,
     command: Action,
-) -> Result<Response, IdentityError> {
+    operation_id: OperationId,
+) -> Result<Request, IdentityError> {
     owned(root)?;
-    let directory = fs::File::open(root).map_err(|_| invalid("control directory unavailable"))?;
-    let request = Request {
+    Ok(Request {
         schema_version: WireVersion::V0_1_0,
         run_id,
-        operation_id: OperationId::from_random_bytes(random_bytes()?),
+        operation_id,
         token: token(root)?,
         expected,
         command,
-    };
+    })
+}
+
+/// Reuse an exact request after a lost reply. A durable result is checked before
+/// connecting, including after the foreground owner has exited.
+pub(crate) fn send(root: &Path, request: &Request) -> Result<Response, IdentityError> {
+    owned(root)?;
+    let directory = fs::File::open(root).map_err(|_| invalid("control directory unavailable"))?;
     let started = std::time::Instant::now();
     loop {
-        if let Some(response) = load_result(root, &request)? {
+        if let Some(response) = load_result(root, request)? {
             return Ok(response);
         }
         let exchanged = (|| {
@@ -510,20 +517,20 @@ pub fn client(
             stream
                 .set_write_timeout(Some(Duration::from_secs(2)))
                 .map_err(|_| invalid("control timeout unavailable"))?;
-            frame::write(&request, &mut stream)?;
+            frame::write(request, &mut stream)?;
             stream
                 .shutdown(std::net::Shutdown::Write)
                 .map_err(|_| invalid("control request closed"))?;
             let response: Response = frame::read(&mut stream)?;
             response.message.validate()?;
-            if response.view.run_id != run_id {
+            if response.view.run_id != request.run_id {
                 return Err(invalid("control response run differs"));
             }
             Ok::<_, IdentityError>(response)
         })();
         let response = match exchanged {
             Ok(response) => response,
-            Err(error) => return load_result(root, &request)?.ok_or(error),
+            Err(error) => return load_result(root, request)?.ok_or(error),
         };
         if response.message.code.as_deref() != Some("CW_OPERATION_PENDING")
             || started.elapsed() >= Duration::from_secs(25)
@@ -532,6 +539,22 @@ pub fn client(
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+pub fn client(
+    root: &Path,
+    run_id: RunId,
+    expected: Option<View>,
+    command: Action,
+) -> Result<Response, IdentityError> {
+    let request = prepare(
+        root,
+        run_id,
+        expected,
+        command,
+        OperationId::from_random_bytes(random_bytes()?),
+    )?;
+    send(root, &request)
 }
 #[cfg(test)]
 mod tests {

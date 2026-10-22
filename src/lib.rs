@@ -19,3 +19,5 @@ pub(crate) mod review;
 pub(crate) mod validation;
 pub(crate) mod wash;
 pub(crate) mod workspace;
+#[cfg(target_os = "linux")]
+pub mod ui;
