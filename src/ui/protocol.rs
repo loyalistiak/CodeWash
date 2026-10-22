@@ -325,10 +325,7 @@ impl UiReply {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        app::control::View,
-        domain::identity::RecordId,
-    };
+    use crate::{app::control::View, domain::identity::RecordId};
 
     #[test]
     fn full_binding_rejects_each_stale_authority_component() {
