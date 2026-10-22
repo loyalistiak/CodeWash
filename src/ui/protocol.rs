@@ -321,3 +321,63 @@ impl UiReply {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        app::control::View,
+        domain::identity::RecordId,
+    };
+
+    #[test]
+    fn full_binding_rejects_each_stale_authority_component() {
+        let reference = RecordRef {
+            record_id: RecordId::from_random_bytes([2; 16]),
+            record_hash: Digest::of_bytes(b"policy"),
+        };
+        let view = View {
+            run_id: RunId::from_random_bytes([1; 16]),
+            stage: Stage::AwaitingReview,
+            policy_ref: reference,
+            checkpoint: Some(
+                serde_json::from_value(serde_json::json!({
+                    "sequence": "1",
+                    "event_hash": Digest::of_bytes(b"checkpoint")
+                }))
+                .unwrap(),
+            ),
+            artifact_hash: Some(Digest::of_bytes(b"candidate")),
+            plan_ref: Some(reference),
+            review_ref: None,
+            summary: "Review the candidate".into(),
+        };
+        let bound = UiBinding::from(&view);
+
+        let mut changed = view.clone();
+        changed.policy_ref.record_hash = Digest::of_bytes(b"other-policy");
+        assert_ne!(bound, UiBinding::from(&changed));
+
+        changed = view.clone();
+        changed.checkpoint = Some(
+            serde_json::from_value(serde_json::json!({
+                "sequence": "2",
+                "event_hash": Digest::of_bytes(b"new-checkpoint")
+            }))
+            .unwrap(),
+        );
+        assert_ne!(bound, UiBinding::from(&changed));
+
+        changed = view.clone();
+        changed.plan_ref = None;
+        assert_ne!(bound, UiBinding::from(&changed));
+
+        changed = view.clone();
+        changed.artifact_hash = Some(Digest::of_bytes(b"other-candidate"));
+        assert_ne!(bound, UiBinding::from(&changed));
+
+        changed = view;
+        changed.review_ref = Some(reference);
+        assert_ne!(bound, UiBinding::from(&changed));
+    }
+}

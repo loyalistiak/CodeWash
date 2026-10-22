@@ -220,3 +220,73 @@ fn result(
         view,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        app::control::View,
+        domain::{
+            identity::{Digest, RecordId, RecordRef, WireVersion},
+            lifecycle::Stage,
+        },
+    };
+    use std::{
+        os::unix::fs::DirBuilderExt,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    #[test]
+    #[ignore = "Requires local Unix control files; exercised separately in CI"]
+    fn ci_local_control_ui_interrupted_decision_retains_exact_operation() {
+        let run_id = RunId::from_random_bytes([11; 16]);
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let state = std::env::temp_dir().join(format!("codewash-ui-{nonce}"));
+        let root = history::run_root(&state, run_id).unwrap();
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let view = View {
+            run_id,
+            stage: Stage::Preparing,
+            policy_ref: RecordRef {
+                record_id: RecordId::from_random_bytes([12; 16]),
+                record_hash: Digest::of_bytes(b"policy"),
+            },
+            checkpoint: None,
+            artifact_hash: None,
+            plan_ref: None,
+            review_ref: None,
+            summary: "Waiting for RUN".into(),
+        };
+        let operation_id = OperationId::from_random_bytes([13; 16]);
+        let request = Request {
+            schema_version: WireVersion::V0_1_0,
+            run_id,
+            operation_id,
+            token: "a".repeat(64),
+            expected: Some(view.clone()),
+            command: Action::Cancel {},
+        };
+        save_pending(&root, &request).unwrap();
+        let result = decide(
+            &state,
+            run_id,
+            UiBinding::from(&view),
+            UiDecision::Cancel {},
+        );
+        assert_eq!(result.unwrap_err().code, UiCode::Pending);
+        let saved = read_pending(&root).unwrap().unwrap();
+        assert_eq!(saved.operation_id, operation_id);
+        assert_eq!(saved.token, request.token);
+        assert_eq!(saved.expected, request.expected);
+
+        // An absent owner cannot confirm the effect. Reconcile leaves the
+        // exact request in place and never creates a different operation ID.
+        assert_eq!(reconcile(&state, run_id).unwrap_err().code, UiCode::EffectUncertain);
+        assert_eq!(read_pending(&root).unwrap().unwrap().operation_id, operation_id);
+        fs::remove_dir_all(&state).unwrap();
+    }
+}
