@@ -5,7 +5,6 @@
 //! formatting never includes the underlying diagnostic, which may contain code
 //! or secrets; access to `Error::source` is an explicit diagnostic decision.
 
-
 use std::{error::Error, fmt, str::FromStr};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
