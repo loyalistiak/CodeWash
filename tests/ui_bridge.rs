@@ -2,7 +2,7 @@
 
 #![cfg(target_os = "linux")]
 
-use codewash::ui::{UiBridge, UiCode, UiData, UiOperation, UiOutcome, UiRequest, UI_VERSION};
+use codewash::ui::{UI_VERSION, UiBridge, UiCode, UiData, UiOperation, UiOutcome, UiRequest};
 use serde_json::{Value, json};
 
 fn request() -> Value {
@@ -30,16 +30,31 @@ fn request() -> Value {
 #[test]
 fn ui_wire_rejects_unknown_and_missing_authority_fields() {
     let value = request();
-    assert!(serde_json::from_value::<UiRequest>(value.clone()).unwrap().validate().is_ok());
+    assert!(
+        serde_json::from_value::<UiRequest>(value.clone())
+            .unwrap()
+            .validate()
+            .is_ok()
+    );
     let mut unknown = value.clone();
     unknown["operation"]["shell"] = json!("execute");
     assert!(serde_json::from_value::<UiRequest>(unknown).is_err());
     let mut missing = value.clone();
-    missing["operation"]["binding"].as_object_mut().unwrap().remove("review_ref");
+    missing["operation"]["binding"]
+        .as_object_mut()
+        .unwrap()
+        .remove("review_ref");
     assert!(serde_json::from_value::<UiRequest>(missing).is_err());
     let mut stale_version = value;
     stale_version["schema_version"] = json!("codewash.ui/0.2.0");
-    assert_eq!(serde_json::from_value::<UiRequest>(stale_version).unwrap().validate().unwrap_err().code, UiCode::InvalidRequest);
+    assert_eq!(
+        serde_json::from_value::<UiRequest>(stale_version)
+            .unwrap()
+            .validate()
+            .unwrap_err()
+            .code,
+        UiCode::InvalidRequest
+    );
 }
 
 #[test]
@@ -52,7 +67,10 @@ fn checked_in_schema_matches_closed_request_examples() {
     unknown["operation"]["decision"]["run_shell"] = json!(true);
     assert!(!validator.is_valid(&unknown));
     let mut missing = valid;
-    missing["operation"]["binding"].as_object_mut().unwrap().remove("policy_ref");
+    missing["operation"]["binding"]
+        .as_object_mut()
+        .unwrap()
+        .remove("policy_ref");
     assert!(!validator.is_valid(&missing));
 }
 
@@ -65,7 +83,12 @@ fn missing_installation_is_not_reported_as_qualified() {
         request_id: "readiness-1".into(),
         operation: UiOperation::ReadReadiness {},
     });
-    let UiOutcome::Success { data: UiData::Readiness { view } } = reply.outcome else { panic!("readiness projection missing") };
+    let UiOutcome::Success {
+        data: UiData::Readiness { view },
+    } = reply.outcome
+    else {
+        panic!("readiness projection missing")
+    };
     assert_eq!(view.qualification, "NOT_INSTALLED");
     assert!(view.installed_runner_profile.is_none());
 }
@@ -76,8 +99,12 @@ fn relative_bundle_path_never_reaches_portable_verifier() {
     let reply = bridge.dispatch(UiRequest {
         schema_version: UI_VERSION.into(),
         request_id: "verify-1".into(),
-        operation: UiOperation::VerifyBundle { path: "relative/bundle".into() },
+        operation: UiOperation::VerifyBundle {
+            path: "relative/bundle".into(),
+        },
     });
-    let UiOutcome::Error { error } = reply.outcome else { panic!("relative path accepted") };
+    let UiOutcome::Error { error } = reply.outcome else {
+        panic!("relative path accepted")
+    };
     assert_eq!(error.code, UiCode::InvalidRequest);
 }

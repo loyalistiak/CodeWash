@@ -368,7 +368,10 @@ fn load(root: &Path) -> Result<Setup, IdentityError> {
 pub(crate) fn ui_readiness(root: &Path) -> Result<(String, usize), IdentityError> {
     let setup = load(root)?;
     Ok((
-        format!("{}@{}", setup.runner.profile_id, setup.runner.profile_version),
+        format!(
+            "{}@{}",
+            setup.runner.profile_id, setup.runner.profile_version
+        ),
         setup.models.len(),
     ))
 }

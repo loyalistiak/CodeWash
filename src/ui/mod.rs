@@ -7,21 +7,26 @@ mod authority;
 mod evidence;
 mod history;
 mod projection;
+pub mod protocol;
 mod readiness;
 mod verify;
-pub mod protocol;
 
-pub use protocol::{UI_VERSION, UiBinding, UiCandidateView, UiCode, UiData, UiDecision,
-    UiDecisionStatus, UiFailure, UiGate, UiHistoryItem, UiOperation, UiOutcome, UiPlanView,
-    UiProposal, UiReadiness, UiReply, UiRequest, UiRunView, UiVerification};
 pub use crate::domain::{
     event::Checkpoint,
     identity::{Digest, ProposalId, RecordRef, RelativePath, RunId},
     lifecycle::{Outcome, RunMode, Stage},
     records::{ProposalAction, ReviewDecision},
 };
+pub use protocol::{
+    UI_VERSION, UiBinding, UiCandidateView, UiCode, UiData, UiDecision, UiDecisionStatus,
+    UiFailure, UiGate, UiHistoryItem, UiOperation, UiOutcome, UiPlanView, UiProposal, UiReadiness,
+    UiReply, UiRequest, UiRunView, UiVerification,
+};
 
-use std::{path::{Path, PathBuf}, sync::Mutex};
+use std::{
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 /// One desktop bridge instance serializes gate decisions for its state directory.
 pub struct UiBridge {
@@ -32,30 +37,57 @@ pub struct UiBridge {
 impl UiBridge {
     pub fn new(state: &Path) -> Result<Self, UiFailure> {
         if !state.is_absolute() {
-            return Err(UiFailure::new(UiCode::InvalidRequest, "State path must be absolute"));
+            return Err(UiFailure::new(
+                UiCode::InvalidRequest,
+                "State path must be absolute",
+            ));
         }
-        Ok(Self { state: state.to_path_buf(), decisions: Mutex::new(()) })
+        Ok(Self {
+            state: state.to_path_buf(),
+            decisions: Mutex::new(()),
+        })
     }
 
     /// Dispatch a strict versioned request. Human decisions require an exact live binding.
     pub fn dispatch(&self, request: UiRequest) -> UiReply {
         let id = request.request_id.clone();
-        let result = request.validate().and_then(|()| match request.operation {
-            UiOperation::ReadRun { run_id } => projection::read(&self.state, run_id).map(|view| UiData::Run { view }),
-            UiOperation::ReadHistory {} => history::list(&self.state).map(|items| UiData::History { items }),
-            UiOperation::ReadPlan { run_id } => evidence::plan(&self.state, run_id).map(|view| UiData::Plan { view }),
-            UiOperation::ReadCandidate { run_id } => evidence::candidate(&self.state, run_id).map(|view| UiData::Candidate { view }),
-            UiOperation::ReadReadiness {} => readiness::read(&self.state).map(|view| UiData::Readiness { view }),
-            UiOperation::VerifyBundle { path } => verify::read(&path).map(|view| UiData::Verification { view }),
-            UiOperation::Decide { run_id, binding, decision } => {
-                let _guard = self.decisions.lock().map_err(|_| UiFailure::new(UiCode::Blocked, "Decision state unavailable"))?;
-                authority::decide(&self.state, run_id, binding, decision)
-            }
-            UiOperation::Reconcile { run_id } => {
-                let _guard = self.decisions.lock().map_err(|_| UiFailure::new(UiCode::Blocked, "Decision state unavailable"))?;
-                authority::reconcile(&self.state, run_id)
-            }
-        });
+        let result =
+            request.validate().and_then(|()| match request.operation {
+                UiOperation::ReadRun { run_id } => {
+                    projection::read(&self.state, run_id).map(|view| UiData::Run { view })
+                }
+                UiOperation::ReadHistory {} => {
+                    history::list(&self.state).map(|items| UiData::History { items })
+                }
+                UiOperation::ReadPlan { run_id } => {
+                    evidence::plan(&self.state, run_id).map(|view| UiData::Plan { view })
+                }
+                UiOperation::ReadCandidate { run_id } => {
+                    evidence::candidate(&self.state, run_id).map(|view| UiData::Candidate { view })
+                }
+                UiOperation::ReadReadiness {} => {
+                    readiness::read(&self.state).map(|view| UiData::Readiness { view })
+                }
+                UiOperation::VerifyBundle { path } => {
+                    verify::read(&path).map(|view| UiData::Verification { view })
+                }
+                UiOperation::Decide {
+                    run_id,
+                    binding,
+                    decision,
+                } => {
+                    let _guard = self.decisions.lock().map_err(|_| {
+                        UiFailure::new(UiCode::Blocked, "Decision state unavailable")
+                    })?;
+                    authority::decide(&self.state, run_id, binding, decision)
+                }
+                UiOperation::Reconcile { run_id } => {
+                    let _guard = self.decisions.lock().map_err(|_| {
+                        UiFailure::new(UiCode::Blocked, "Decision state unavailable")
+                    })?;
+                    authority::reconcile(&self.state, run_id)
+                }
+            });
         UiReply::from_result(id, result)
     }
 }

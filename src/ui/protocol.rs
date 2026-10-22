@@ -21,13 +21,22 @@ pub struct UiRequest {
 impl UiRequest {
     pub fn validate(&self) -> Result<(), UiFailure> {
         if self.schema_version != UI_VERSION {
-            return Err(UiFailure::new(UiCode::InvalidRequest, "Unsupported UI protocol version"));
+            return Err(UiFailure::new(
+                UiCode::InvalidRequest,
+                "Unsupported UI protocol version",
+            ));
         }
         if self.request_id.is_empty()
             || self.request_id.len() > 128
-            || !self.request_id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+            || !self
+                .request_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
         {
-            return Err(UiFailure::new(UiCode::InvalidRequest, "Invalid request identity"));
+            return Err(UiFailure::new(
+                UiCode::InvalidRequest,
+                "Invalid request identity",
+            ));
         }
         Ok(())
     }
@@ -36,14 +45,28 @@ impl UiRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE", deny_unknown_fields)]
 pub enum UiOperation {
-    ReadRun { run_id: RunId },
+    ReadRun {
+        run_id: RunId,
+    },
     ReadHistory {},
-    ReadPlan { run_id: RunId },
-    ReadCandidate { run_id: RunId },
+    ReadPlan {
+        run_id: RunId,
+    },
+    ReadCandidate {
+        run_id: RunId,
+    },
     ReadReadiness {},
-    VerifyBundle { path: String },
-    Decide { run_id: RunId, binding: UiBinding, decision: UiDecision },
-    Reconcile { run_id: RunId },
+    VerifyBundle {
+        path: String,
+    },
+    Decide {
+        run_id: RunId,
+        binding: UiBinding,
+        decision: UiDecision,
+    },
+    Reconcile {
+        run_id: RunId,
+    },
 }
 
 /// Full immutable binding shown to the person before one gate decision.
@@ -206,13 +229,28 @@ pub struct UiVerification {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE", deny_unknown_fields)]
 pub enum UiData {
-    Run { view: UiRunView },
-    History { items: Vec<UiHistoryItem> },
-    Plan { view: UiPlanView },
-    Candidate { view: UiCandidateView },
-    Readiness { view: UiReadiness },
-    Verification { view: UiVerification },
-    Decision { status: UiDecisionStatus, view: UiRunView },
+    Run {
+        view: UiRunView,
+    },
+    History {
+        items: Vec<UiHistoryItem>,
+    },
+    Plan {
+        view: UiPlanView,
+    },
+    Candidate {
+        view: UiCandidateView,
+    },
+    Readiness {
+        view: UiReadiness,
+    },
+    Verification {
+        view: UiVerification,
+    },
+    Decision {
+        status: UiDecisionStatus,
+        view: UiRunView,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,12 +282,19 @@ pub struct UiFailure {
 
 impl UiFailure {
     pub fn new(code: UiCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into() }
+        Self {
+            code,
+            message: message.into(),
+        }
     }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "SCREAMING_SNAKE_CASE", deny_unknown_fields)]
+#[serde(
+    tag = "status",
+    rename_all = "SCREAMING_SNAKE_CASE",
+    deny_unknown_fields
+)]
 pub enum UiOutcome {
     Success { data: UiData },
     Error { error: UiFailure },
@@ -269,6 +314,10 @@ impl UiReply {
             Ok(data) => UiOutcome::Success { data },
             Err(error) => UiOutcome::Error { error },
         };
-        Self { schema_version: UI_VERSION.into(), request_id, outcome }
+        Self {
+            schema_version: UI_VERSION.into(),
+            request_id,
+            outcome,
+        }
     }
 }

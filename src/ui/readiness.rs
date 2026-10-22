@@ -5,10 +5,16 @@ use std::path::Path;
 
 pub(crate) fn read(state: &Path) -> Result<UiReadiness, UiFailure> {
     if !state.is_absolute() {
-        return Err(UiFailure::new(UiCode::InvalidRequest, "State path must be absolute"));
+        return Err(UiFailure::new(
+            UiCode::InvalidRequest,
+            "State path must be absolute",
+        ));
     }
     let installed = state.join("installation.json");
-    if !installed.try_exists().map_err(|_| UiFailure::new(UiCode::InvalidEvidence, "Installation status unavailable"))? {
+    if !installed
+        .try_exists()
+        .map_err(|_| UiFailure::new(UiCode::InvalidEvidence, "Installation status unavailable"))?
+    {
         return Ok(UiReadiness {
             installed_runner_profile: None,
             installed_model_count: 0,

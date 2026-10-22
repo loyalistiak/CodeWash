@@ -1,7 +1,13 @@
 //! Run projection from verified evidence and the live owner, with no prose parsing.
 
-use super::{history, protocol::{UiBinding, UiCode, UiFailure, UiGate, UiRunView}};
-use crate::{app::control::{self, Action}, domain::{identity::RunId, lifecycle::Stage}};
+use super::{
+    history,
+    protocol::{UiBinding, UiCode, UiFailure, UiGate, UiRunView},
+};
+use crate::{
+    app::control::{self, Action},
+    domain::{identity::RunId, lifecycle::Stage},
+};
 use std::path::Path;
 
 pub(crate) fn gates(v: &control::View) -> Vec<UiGate> {
@@ -9,7 +15,9 @@ pub(crate) fn gates(v: &control::View) -> Vec<UiGate> {
         Stage::Preparing => vec![UiGate::Run],
         Stage::AwaitingAuthorization if v.plan_ref.is_some() => vec![UiGate::Change],
         Stage::AwaitingReview if v.review_ref.is_some() => vec![UiGate::Export],
-        Stage::AwaitingReview if v.plan_ref.is_some() && v.artifact_hash.is_some() => vec![UiGate::Review],
+        Stage::AwaitingReview if v.plan_ref.is_some() && v.artifact_hash.is_some() => {
+            vec![UiGate::Review]
+        }
         _ => Vec::new(),
     };
     if v.stage != Stage::Terminal {
@@ -22,12 +30,20 @@ pub(crate) fn read(state: &Path, run_id: RunId) -> Result<UiRunView, UiFailure> 
     let h = history::load(state, run_id)?;
     let item = history::item(&h)?;
     let run = history::run_record(&h)?.record().payload();
-    let replay = h.replay().map_err(|e| UiFailure::new(UiCode::InvalidEvidence, e.to_string()))?;
+    let replay = h
+        .replay()
+        .map_err(|e| UiFailure::new(UiCode::InvalidEvidence, e.to_string()))?;
     let live = if item.stage == Stage::Terminal {
         None
     } else {
-        control::client(&history::run_root(state, run_id)?, run_id, None, Action::Show {})
-            .ok().filter(|response| response.accepted)
+        control::client(
+            &history::run_root(state, run_id)?,
+            run_id,
+            None,
+            Action::Show {},
+        )
+        .ok()
+        .filter(|response| response.accepted)
     };
     // A concurrent journal transition invalidates an otherwise valid owner view.
     let current = live.as_ref().filter(|response| {

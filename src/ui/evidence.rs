@@ -1,9 +1,18 @@
 //! Whole-plan and candidate projections from verified records, with secret-aware text.
 
-use super::{history, protocol::{UiCandidateView, UiCode, UiFailure, UiPlanView, UiProposal}};
+use super::{
+    history,
+    protocol::{UiCandidateView, UiCode, UiFailure, UiPlanView, UiProposal},
+};
 use crate::{
-    domain::{identity::{RecordRef, RunId}, records::{FindingCategory, RecordType}},
-    evidence::{blobs::BlobStore, journal::{History, RecordObject}},
+    domain::{
+        identity::{RecordRef, RunId},
+        records::{FindingCategory, RecordType},
+    },
+    evidence::{
+        blobs::BlobStore,
+        journal::{History, RecordObject},
+    },
 };
 use std::path::Path;
 
@@ -12,18 +21,27 @@ const MAX_TEXT_BYTES: usize = 262_144;
 fn latest_plan(h: &History) -> Result<RecordRef, UiFailure> {
     for event in h.events.iter().rev() {
         for reference in event.event().record_refs().iter().rev() {
-            let record = h.resolve(*reference)
+            let record = h
+                .resolve(*reference)
                 .map_err(|e| UiFailure::new(UiCode::InvalidEvidence, e.to_string()))?;
             if record.record_type() == RecordType::Plan {
                 return Ok(*reference);
             }
         }
     }
-    Err(UiFailure::new(UiCode::Blocked, "No complete plan is recorded"))
+    Err(UiFailure::new(
+        UiCode::Blocked,
+        "No complete plan is recorded",
+    ))
 }
 
-fn proposal_text(store: &BlobStore, hash: crate::domain::identity::Digest) -> Result<Option<String>, UiFailure> {
-    let bytes = store.read(hash).map_err(|e| UiFailure::new(UiCode::InvalidEvidence, e.to_string()))?;
+fn proposal_text(
+    store: &BlobStore,
+    hash: crate::domain::identity::Digest,
+) -> Result<Option<String>, UiFailure> {
+    let bytes = store
+        .read(hash)
+        .map_err(|e| UiFailure::new(UiCode::InvalidEvidence, e.to_string()))?;
     if bytes.len() > MAX_TEXT_BYTES {
         return Ok(None);
     }
@@ -31,9 +49,12 @@ fn proposal_text(store: &BlobStore, hash: crate::domain::identity::Digest) -> Re
 }
 
 fn from_history(h: &History, root: &Path, reference: RecordRef) -> Result<UiPlanView, UiFailure> {
-    let record = h.plan(reference).map_err(|e| UiFailure::new(UiCode::InvalidEvidence, e.to_string()))?;
+    let record = h
+        .plan(reference)
+        .map_err(|e| UiFailure::new(UiCode::InvalidEvidence, e.to_string()))?;
     let plan = record.record().payload();
-    let store = BlobStore::open(root, false).map_err(|e| UiFailure::new(UiCode::InvalidEvidence, e.to_string()))?;
+    let store = BlobStore::open(root, false)
+        .map_err(|e| UiFailure::new(UiCode::InvalidEvidence, e.to_string()))?;
     let mut proposals = Vec::with_capacity(plan.proposals.len());
     for p in &plan.proposals {
         let secret = h.records.values().any(|record| matches!(record,
@@ -45,7 +66,11 @@ fn from_history(h: &History, root: &Path, reference: RecordRef) -> Result<UiPlan
         } else {
             let before = proposal_text(&store, p.before_blob_hash)?;
             let after = proposal_text(&store, p.after_blob_hash)?;
-            let reason = if before.is_none() || after.is_none() { Some("TEXT_UNAVAILABLE_OR_TOO_LARGE".into()) } else { None };
+            let reason = if before.is_none() || after.is_none() {
+                Some("TEXT_UNAVAILABLE_OR_TOO_LARGE".into())
+            } else {
+                None
+            };
             (before, after, reason)
         };
         proposals.push(UiProposal {
@@ -79,21 +104,33 @@ pub(crate) fn plan(state: &Path, run_id: RunId) -> Result<UiPlanView, UiFailure>
 
 pub(crate) fn candidate(state: &Path, run_id: RunId) -> Result<UiCandidateView, UiFailure> {
     let h = history::load(state, run_id)?;
-    let replay = h.replay().map_err(|e| UiFailure::new(UiCode::InvalidEvidence, e.to_string()))?;
+    let replay = h
+        .replay()
+        .map_err(|e| UiFailure::new(UiCode::InvalidEvidence, e.to_string()))?;
     let plan_ref = latest_plan(&h)?;
     let plan = from_history(&h, &history::run_root(state, run_id)?, plan_ref)?;
-    let hash = replay.writer.active_artifact
+    let hash = replay
+        .writer
+        .active_artifact
         .ok_or_else(|| UiFailure::new(UiCode::Blocked, "Candidate artifact is unavailable"))?;
     if hash != plan.expected_output_artifact_hash {
-        return Err(UiFailure::new(UiCode::InvalidEvidence, "Candidate differs from the recorded plan"));
+        return Err(UiFailure::new(
+            UiCode::InvalidEvidence,
+            "Candidate differs from the recorded plan",
+        ));
     }
     let mut validation_refs = Vec::new();
     let mut review_ref = None;
     let mut limitations = plan.limitations.clone();
     for event in &h.events {
         for reference in event.event().record_refs() {
-            match h.resolve(*reference).map_err(|e| UiFailure::new(UiCode::InvalidEvidence, e.to_string()))? {
-                RecordObject::ValidationReport(r) if r.record().payload().artifact_hash == Some(hash) => {
+            match h
+                .resolve(*reference)
+                .map_err(|e| UiFailure::new(UiCode::InvalidEvidence, e.to_string()))?
+            {
+                RecordObject::ValidationReport(r)
+                    if r.record().payload().artifact_hash == Some(hash) =>
+                {
                     validation_refs.push(*reference);
                 }
                 RecordObject::Review(r) if r.record().payload().artifact_hash == hash => {
@@ -107,7 +144,17 @@ pub(crate) fn candidate(state: &Path, run_id: RunId) -> Result<UiCandidateView, 
     validation_refs.sort_by_key(|r| r.record_id);
     validation_refs.dedup();
     if validation_refs.is_empty() {
-        return Err(UiFailure::new(UiCode::Blocked, "Candidate validation is not recorded"));
+        return Err(UiFailure::new(
+            UiCode::Blocked,
+            "Candidate validation is not recorded",
+        ));
     }
-    Ok(UiCandidateView { run_id, candidate_artifact_hash: hash, plan, validation_refs, review_ref, limitations })
+    Ok(UiCandidateView {
+        run_id,
+        candidate_artifact_hash: hash,
+        plan,
+        validation_refs,
+        review_ref,
+        limitations,
+    })
 }
