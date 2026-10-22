@@ -364,6 +364,17 @@ fn load(root: &Path) -> Result<Setup, IdentityError> {
     setup.models = load_models(root, &mut setup.registry)?;
     Ok(setup)
 }
+/// Validate the installed profile before presenting local setup status.
+pub(crate) fn ui_readiness(root: &Path) -> Result<(String, usize), IdentityError> {
+    let setup = load(root)?;
+    Ok((
+        format!(
+            "{}@{}",
+            setup.runner.profile_id, setup.runner.profile_version
+        ),
+        setup.models.len(),
+    ))
+}
 fn policy(root: &Path, setup: &Setup, name: &str) -> Result<PolicyConfiguration, IdentityError> {
     if name == "approved-cleanup" {
         return Ok(setup.policy.clone());

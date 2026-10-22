@@ -14,14 +14,20 @@ on:
       - 'packaging/release.sh'
       - 'schemas/**'
       - 'README.md'
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/runner-qualification.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'src/**'
+      - 'tests/**'
+      - 'schemas/**'
   workflow_dispatch:
 
 permissions:
   contents: read
-
-concurrency:
-  group: codewash-runner-${{ github.ref }}
-  cancel-in-progress: false
 
 jobs:
   backend:
@@ -66,6 +72,9 @@ jobs:
 
   runner:
     name: Measured rootless runner and wash
+    concurrency:
+      group: codewash-runner-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

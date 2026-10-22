@@ -2,10 +2,6 @@
 //!
 //! Checks application evidence consistency at the included checkpoint. It cannot
 //! establish later revocations, external authorship or reproduce omitted history.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Foreground verify command is pending.")
-)]
 use crate::{
     domain::{
         artifact::{ArtifactManifest, Entry},

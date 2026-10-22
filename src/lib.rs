@@ -16,6 +16,8 @@ pub(crate) mod policy;
 pub(crate) mod ports;
 pub(crate) mod profiles;
 pub(crate) mod review;
+#[cfg(target_os = "linux")]
+pub mod ui;
 pub(crate) mod validation;
 pub(crate) mod wash;
 pub(crate) mod workspace;
