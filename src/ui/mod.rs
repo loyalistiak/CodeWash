@@ -79,7 +79,7 @@ impl UiBridge {
                     let _guard = self.decisions.lock().map_err(|_| {
                         UiFailure::new(UiCode::Blocked, "Decision state unavailable")
                     })?;
-                    authority::decide(&self.state, run_id, binding, decision)
+                    authority::decide(&self.state, run_id, *binding, decision)
                 }
                 UiOperation::Reconcile { run_id } => {
                     let _guard = self.decisions.lock().map_err(|_| {

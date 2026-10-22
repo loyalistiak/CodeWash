@@ -83,10 +83,10 @@ fn missing_installation_is_not_reported_as_qualified() {
         request_id: "readiness-1".into(),
         operation: UiOperation::ReadReadiness {},
     });
-    let UiOutcome::Success {
-        data: UiData::Readiness { view },
-    } = reply.outcome
-    else {
+    let UiOutcome::Success { data } = reply.outcome else {
+        panic!("readiness projection missing")
+    };
+    let UiData::Readiness { view } = *data else {
         panic!("readiness projection missing")
     };
     assert_eq!(view.qualification, "NOT_INSTALLED");

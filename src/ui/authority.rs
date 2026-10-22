@@ -189,7 +189,7 @@ fn result(
                 status: UiDecisionStatus::Pending,
                 view,
             })
-            .or_else(|_| Err(UiFailure::new(UiCode::Pending, "Decision is still pending")));
+            .map_err(|_| UiFailure::new(UiCode::Pending, "Decision is still pending"));
     }
     if code == Some("CW_STALE_VIEW") {
         clear_pending(root)?;

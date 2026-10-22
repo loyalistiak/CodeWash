@@ -5,10 +5,6 @@
 //! formatting never includes the underlying diagnostic, which may contain code
 //! or secrets; access to `Error::source` is an explicit diagnostic decision.
 
-#![expect(
-    dead_code,
-    reason = "Failure contracts are not yet consumed by application modules."
-)]
 
 use std::{error::Error, fmt, str::FromStr};
 

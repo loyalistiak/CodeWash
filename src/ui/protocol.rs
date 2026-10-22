@@ -61,7 +61,7 @@ pub enum UiOperation {
     },
     Decide {
         run_id: RunId,
-        binding: UiBinding,
+        binding: Box<UiBinding>,
         decision: UiDecision,
     },
     Reconcile {
@@ -296,7 +296,7 @@ impl UiFailure {
     deny_unknown_fields
 )]
 pub enum UiOutcome {
-    Success { data: UiData },
+    Success { data: Box<UiData> },
     Error { error: UiFailure },
 }
 
@@ -311,7 +311,9 @@ pub struct UiReply {
 impl UiReply {
     pub fn from_result(request_id: String, result: Result<UiData, UiFailure>) -> Self {
         let outcome = match result {
-            Ok(data) => UiOutcome::Success { data },
+            Ok(data) => UiOutcome::Success {
+                data: Box::new(data),
+            },
             Err(error) => UiOutcome::Error { error },
         };
         Self {
