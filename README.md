@@ -25,15 +25,21 @@ The Linux native desktop lives in `desktop/`. It keeps the existing CLI as
 the sole foreground wash owner sidecar and routes typed requests to the Rust
 UI bridge. The webview displays verified readiness, run history, plan and
 candidate text when available, and separate run, change, review and export
-decisions bound to the current view. It can start a pending wash and verify
-an exported bundle. First use opens Setup for explicit local bundle import,
-host checks and measured profile qualification through a restricted native
-sidecar command. An interrupted offline run can be recovered from its exact
-retained checkpoint; recovery closes the old attempt without replay. A new
-linked attempt requires fresh source, policy and authority. Policy derivation
-and bundle preparation remain CLI workflows. Build the real CLI sidecar and
-check the host with the pinned Rust toolchain, Node dependencies and
-WebKitGTK 4.1 development packages installed:
+decisions bound to the current view. Policy Studio lists the validated local
+policy catalog and derives immutable policies from a registered base, including
+optional marker/metadata actions and an explicitly installed local model
+profile. New Wash selects from that catalog and shows the selected policy's
+rules and model binding. Setup lists installed model, profile and tokenizer
+digests; plan review shows the exact model-call identity recorded for that run.
+Installed profiles are not treated as qualified models. The desktop can start a
+pending wash and verify an exported bundle. First use opens Setup for explicit
+local bundle import, host checks and measured profile qualification through a
+restricted native sidecar command. An interrupted offline run can be recovered
+from its exact retained checkpoint; recovery closes the old attempt without
+replay. A new linked attempt requires fresh source, policy and authority.
+Bundle preparation remains a CLI workflow. Build the real CLI sidecar and check
+the host with the pinned Rust toolchain, Node dependencies and WebKitGTK 4.1
+development packages installed:
 
 ```sh
 bash packaging/desktop/build.sh --check

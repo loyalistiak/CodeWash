@@ -23,10 +23,10 @@ function fixture() {
     proposals: [{ proposal_id: runId, action: 'REMOVE', path: 'src/lib.rs',
       before_hash: digest('c'), after_hash: digest('e'), finding_refs: [],
       before_utf8: '<script>alert(1)</script>', after_utf8: 'fn safe() {}',
-      withheld_reason: null }], model_call_refs: [], limitations: [],
+      withheld_reason: null }], model_call_refs: [], model_calls: [], limitations: [],
   };
   const state = {
-    owner: { running: true, status: 'RUNNING' }, readiness: null, history: [],
+    owner: { running: true, status: 'RUNNING' }, readiness: null, policies: [], history: [],
     selected: run, plan, candidate: null, verification: null, verificationPath: null,
     preferences: { theme: 'dark', sidebar_collapsed: false }, loading: false,
     busy: false, error: null, notice: null, reconciliationNeeded: false, setupResult: null,
@@ -61,7 +61,7 @@ test('missing live binding or withheld replacement blocks plan approval', () => 
 test('first use presents local setup actions without claiming a qualified model', () => {
   const { state, context } = fixture();
   state.readiness = { installed_runner_profile: null, installed_model_count: 0,
-    qualification: 'NOT_INSTALLED', limitations: ['Explicit local setup is required'] };
+    model_profiles: [], qualification: 'NOT_INSTALLED', limitations: ['Explicit local setup is required'] };
   assert.equal(landing({ ...state, selected: null }), 'setup');
   assert.equal(landing(state), 'monitor');
   context.screen = 'setup';
@@ -76,11 +76,50 @@ test('first use presents local setup actions without claiming a qualified model'
   assert.match(html, /Inspect or recover it before changing local setup/);
 });
 
+test('Policy Studio shows the registered cleanup controls and derives a fresh immutable policy', () => {
+  const { state, context } = fixture();
+  const profile = { profile_id: 'cw-qwen-coder-small-v1', profile_version: '1.0.0',
+    profile_digest: digest('1'), model_name: 'qwen-coder:1.5b', model_digest: digest('2'),
+    tokenizer_digest: digest('3') };
+  state.readiness = { installed_runner_profile: 'runner@1', installed_model_count: 1,
+    model_profiles: [profile], qualification: 'NOT_MEASURED', limitations: [] };
+  state.policies = [{ policy_id: 'approved-cleanup', configuration_digest: digest('4'),
+    model_profile_id: null, model_name: null, automation_mode: 'REVIEW_EACH_PLAN',
+    rules: [{ rule_id: 'registered-markers', category: 'EXPLICIT_MARKER', action: 'REMOVE', reason_code: 'PROFILE_OPTIONAL_MARKER' },
+      { rule_id: 'registered-metadata', category: 'METADATA', action: 'REMOVE', reason_code: 'PROFILE_OPTIONAL_METADATA' }],
+    protected_paths: ['LICENSE'], max_model_calls: '0', max_context_tokens: '0', max_changed_files: '8' }];
+  context.screen = 'policies';
+  const html = renderApp(context);
+  assert.match(html, /Policy Studio/);
+  assert.match(html, /data-action="create-policy"/);
+  assert.match(html, /registered-markers/);
+  assert.match(html, /optional generator metadata/i);
+  assert.match(html, /qwen-coder:1\.5b/);
+  assert.match(html, new RegExp(digest('3')));
+  assert.match(html, /immutable policy/i);
+  assert.match(html, /attribution, secrets, and protected content retain their own policy/);
+});
+
+test('plan review identifies the exact model call and its recorded identity status', () => {
+  const { state, context } = fixture();
+  const modelRef = reference('f');
+  state.plan.model_call_refs = [modelRef];
+  state.plan.model_calls = [{ record_ref: modelRef, serving_profile: 'cw-qwen-coder-small-v1',
+    model_name: 'qwen-coder:1.5b', model_revision: 'rev-7', model_digest: digest('7'),
+    identity_status: 'OBSERVED' }];
+  const html = renderApp(context);
+  assert.match(html, /Model used for this plan/);
+  assert.match(html, /cw-qwen-coder-small-v1/);
+  assert.match(html, /qwen-coder:1\.5b/);
+  assert.match(html, /OBSERVED/);
+  assert.match(html, new RegExp(digest('7')));
+});
+
 test('primary navigation exposes labeled keyboard controls and one current location', () => {
   const { context } = fixture();
   context.screen = 'setup';
   const html = renderApp(context);
-  for (const action of ['wash', 'runs', 'setup']) {
+  for (const action of ['wash', 'policies', 'runs', 'setup']) {
     assert.match(html, new RegExp(`<button type="button" data-action="${action}" aria-label="${action}"`));
   }
   assert.match(html, /<nav id="cw-nav" class="cw-nav" aria-label="Primary navigation">[\s\S]*data-action="setup"/);

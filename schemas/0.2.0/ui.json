@@ -1,0 +1,525 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:codewash:ui:0.2.0",
+  "$comment": "Structural UI envelope only. Rust semantic validation, owner binding and verified evidence are authoritative.",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "const": "codewash.ui/0.2.0"
+        },
+        "request_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        },
+        "operation": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "READ_RUN"
+                },
+                "run_id": {
+                  "$ref": "#/$defs/RunId"
+                }
+              },
+              "required": [
+                "kind",
+                "run_id"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "READ_HISTORY"
+                }
+              },
+              "required": [
+                "kind"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "READ_PLAN"
+                },
+                "run_id": {
+                  "$ref": "#/$defs/RunId"
+                }
+              },
+              "required": [
+                "kind",
+                "run_id"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "READ_CANDIDATE"
+                },
+                "run_id": {
+                  "$ref": "#/$defs/RunId"
+                }
+              },
+              "required": [
+                "kind",
+                "run_id"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "READ_READINESS"
+                }
+              },
+              "required": [
+                "kind"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "VERIFY_BUNDLE"
+                },
+                "path": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                }
+              },
+              "required": [
+                "kind",
+                "path"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "DECIDE"
+                },
+                "run_id": {
+                  "$ref": "#/$defs/RunId"
+                },
+                "binding": {
+                  "$ref": "#/$defs/UiBinding"
+                },
+                "decision": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "kind": {
+                          "const": "AUTHORIZE_RUN"
+                        }
+                      },
+                      "required": [
+                        "kind"
+                      ]
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "kind": {
+                          "const": "APPROVE_CHANGE"
+                        }
+                      },
+                      "required": [
+                        "kind"
+                      ]
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "kind": {
+                          "const": "REVIEW"
+                        },
+                        "decision": {
+                          "enum": [
+                            "APPROVE_EXPORT",
+                            "REWORK",
+                            "REJECT"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "decision"
+                      ]
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "kind": {
+                          "const": "EXPORT"
+                        },
+                        "destination": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 4096
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "destination"
+                      ]
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "kind": {
+                          "const": "CANCEL"
+                        }
+                      },
+                      "required": [
+                        "kind"
+                      ]
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "kind": {
+                          "const": "REVOKE"
+                        },
+                        "grant": {
+                          "$ref": "#/$defs/RecordRef"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "grant"
+                      ]
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "kind",
+                "run_id",
+                "binding",
+                "decision"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "RECONCILE"
+                },
+                "run_id": {
+                  "$ref": "#/$defs/RunId"
+                }
+              },
+              "required": [
+                "kind",
+                "run_id"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "RECOVER"
+                },
+                "run_id": {
+                  "$ref": "#/$defs/RunId"
+                },
+                "checkpoint": {
+                  "$ref": "#/$defs/Checkpoint"
+                }
+              },
+              "required": [
+                "kind",
+                "run_id",
+                "checkpoint"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "READ_POLICIES"
+                }
+              },
+              "required": [
+                "kind"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "CREATE_POLICY"
+                },
+                "from": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "name": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"
+                },
+                "model_profile": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "marker_action": {
+                  "enum": [
+                    "PRESERVE",
+                    "REMOVE",
+                    "BLOCK",
+                    "HUMAN_REVIEW"
+                  ]
+                },
+                "metadata_action": {
+                  "enum": [
+                    "PRESERVE",
+                    "REMOVE",
+                    "BLOCK",
+                    "HUMAN_REVIEW"
+                  ]
+                }
+              },
+              "required": [
+                "kind",
+                "from",
+                "name",
+                "model_profile",
+                "marker_action",
+                "metadata_action"
+              ]
+            }
+          ]
+        }
+      },
+      "required": [
+        "schema_version",
+        "request_id",
+        "operation"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "const": "codewash.ui/0.2.0"
+        },
+        "request_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        },
+        "outcome": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "status": {
+                  "const": "SUCCESS"
+                },
+                "data": {
+                  "type": "object"
+                }
+              },
+              "required": [
+                "status",
+                "data"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "status": {
+                  "const": "ERROR"
+                },
+                "error": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "INVALID_REQUEST",
+                        "INVALID_EVIDENCE",
+                        "STALE_VIEW",
+                        "PENDING",
+                        "EFFECT_UNCERTAIN",
+                        "OWNER_UNAVAILABLE",
+                        "BLOCKED",
+                        "RECOVERY_REQUIRED"
+                      ]
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message"
+                  ]
+                }
+              },
+              "required": [
+                "status",
+                "error"
+              ]
+            }
+          ]
+        }
+      },
+      "required": [
+        "schema_version",
+        "request_id",
+        "outcome"
+      ]
+    }
+  ],
+  "$defs": {
+    "RunId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "Digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "RecordRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "record_id": {
+          "$ref": "#/$defs/RunId"
+        },
+        "record_hash": {
+          "$ref": "#/$defs/Digest"
+        }
+      },
+      "required": [
+        "record_id",
+        "record_hash"
+      ]
+    },
+    "Checkpoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sequence": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*$"
+        },
+        "event_hash": {
+          "$ref": "#/$defs/Digest"
+        }
+      },
+      "required": [
+        "sequence",
+        "event_hash"
+      ]
+    },
+    "UiBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "$ref": "#/$defs/RunId"
+        },
+        "stage": {
+          "enum": [
+            "PREPARING",
+            "CAPTURING",
+            "ANALYZING",
+            "PLANNING",
+            "AWAITING_AUTHORIZATION",
+            "TRANSFORMING",
+            "VALIDATING",
+            "AWAITING_REVIEW",
+            "EXPORTING",
+            "TERMINAL"
+          ]
+        },
+        "policy_ref": {
+          "$ref": "#/$defs/RecordRef"
+        },
+        "checkpoint": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Checkpoint"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "artifact_hash": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Digest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "plan_ref": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/RecordRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "review_ref": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/RecordRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "run_id",
+        "stage",
+        "policy_ref",
+        "checkpoint",
+        "artifact_hash",
+        "plan_ref",
+        "review_ref"
+      ]
+    }
+  }
+}

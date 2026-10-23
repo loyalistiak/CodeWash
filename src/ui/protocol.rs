@@ -4,11 +4,11 @@ use crate::domain::{
     event::Checkpoint,
     identity::{Digest, ProposalId, RecordRef, RelativePath, RunId},
     lifecycle::{Outcome, RunMode, Stage},
-    records::{ProposalAction, ReviewDecision},
+    records::{IdentityStatus, ProposalAction, ReviewDecision},
 };
 use serde::{Deserialize, Serialize};
 
-pub const UI_VERSION: &str = "codewash.ui/0.1.0";
+pub const UI_VERSION: &str = "codewash.ui/0.2.0";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,6 +56,15 @@ pub enum UiOperation {
         run_id: RunId,
     },
     ReadReadiness {},
+    ReadPolicies {},
+    CreatePolicy {
+        from: String,
+        name: String,
+        #[serde(default, deserialize_with = "crate::domain::validation::nullable")]
+        model_profile: Option<String>,
+        marker_action: UiCleanupAction,
+        metadata_action: UiCleanupAction,
+    },
     VerifyBundle {
         path: String,
     },
@@ -192,7 +201,65 @@ pub struct UiPlanView {
     pub policy_ref: RecordRef,
     pub proposals: Vec<UiProposal>,
     pub model_call_refs: Vec<RecordRef>,
+    pub model_calls: Vec<UiModelCall>,
     pub limitations: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum UiCleanupAction {
+    Preserve,
+    Remove,
+    Block,
+    HumanReview,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiModelProfile {
+    pub profile_id: String,
+    pub profile_version: String,
+    pub profile_digest: Digest,
+    pub model_name: String,
+    pub model_digest: Digest,
+    pub tokenizer_digest: Digest,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiModelCall {
+    pub record_ref: RecordRef,
+    pub serving_profile: String,
+    pub model_name: String,
+    #[serde(deserialize_with = "crate::domain::validation::nullable")]
+    pub model_revision: Option<String>,
+    #[serde(deserialize_with = "crate::domain::validation::nullable")]
+    pub model_digest: Option<Digest>,
+    pub identity_status: IdentityStatus,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiPolicyRule {
+    pub rule_id: String,
+    pub category: String,
+    pub action: String,
+    pub reason_code: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiPolicy {
+    pub policy_id: String,
+    pub configuration_digest: Digest,
+    pub model_profile_id: Option<String>,
+    pub model_name: Option<String>,
+    pub automation_mode: String,
+    pub rules: Vec<UiPolicyRule>,
+    pub protected_paths: Vec<String>,
+    pub max_model_calls: String,
+    pub max_context_tokens: String,
+    pub max_changed_files: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -212,6 +279,7 @@ pub struct UiCandidateView {
 pub struct UiReadiness {
     pub installed_runner_profile: Option<String>,
     pub installed_model_count: usize,
+    pub model_profiles: Vec<UiModelProfile>,
     pub qualification: String,
     pub limitations: Vec<String>,
 }
@@ -245,6 +313,9 @@ pub enum UiData {
     },
     Candidate {
         view: UiCandidateView,
+    },
+    Policies {
+        policies: Vec<UiPolicy>,
     },
     Readiness {
         view: UiReadiness,
@@ -333,6 +404,38 @@ impl UiReply {
 mod tests {
     use super::*;
     use crate::{app::control::View, domain::identity::RecordId};
+
+    #[test]
+    fn policy_studio_requests_accept_only_the_typed_cleanup_actions() {
+        let request = serde_json::from_value::<UiRequest>(serde_json::json!({
+            "schema_version": UI_VERSION,
+            "request_id": "desktop-policy-1",
+            "operation": {
+                "kind": "CREATE_POLICY",
+                "from": "approved-cleanup",
+                "name": "local-refactor",
+                "model_profile": null,
+                "marker_action": "REMOVE",
+                "metadata_action": "HUMAN_REVIEW"
+            }
+        }))
+        .unwrap();
+        request.validate().unwrap();
+
+        let invalid = serde_json::from_value::<UiRequest>(serde_json::json!({
+            "schema_version": UI_VERSION,
+            "request_id": "desktop-policy-2",
+            "operation": {
+                "kind": "CREATE_POLICY",
+                "from": "approved-cleanup",
+                "name": "unsafe",
+                "model_profile": null,
+                "marker_action": "TRANSFORM",
+                "metadata_action": "REMOVE"
+            }
+        }));
+        assert!(invalid.is_err());
+    }
 
     #[test]
     fn full_binding_rejects_each_stale_authority_component() {

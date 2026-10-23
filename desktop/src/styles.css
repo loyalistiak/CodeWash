@@ -96,6 +96,11 @@ html, body { margin: 0; min-height: 100%; }
 #codewash-preview .cw-history-controls .cw-field:first-child { flex:1; }
 #codewash-preview .cw-history-controls .cw-field + .cw-field { margin:0; }
 #codewash-preview .cw-state-box { padding:20px; border:1px dashed var(--cw-line); border-radius:10px; color:var(--cw-muted); }
+#codewash-preview .cw-policy-card, #codewash-preview .cw-profile-card, #codewash-preview .cw-model-call { min-width:0; padding:16px; border:1px solid var(--cw-line); border-radius:10px; background:var(--cw-field); }
+#codewash-preview .cw-policy-card h2 { margin-top:7px; }
+#codewash-preview .cw-policy-card .cw-summary, #codewash-preview .cw-profile-card .cw-summary, #codewash-preview .cw-model-call .cw-summary { margin-top:12px; }
+#codewash-preview .cw-profile-card + .cw-profile-card, #codewash-preview .cw-model-call + .cw-model-call { margin-top:12px; }
+#codewash-preview .cw-policy-rules { margin-top:10px; }
 #codewash-preview .cw-callout { margin-bottom:18px; padding:13px 16px; border-left:2px solid var(--cw-accent); background:var(--cw-field); }
 #codewash-preview .cw-callout.cw-error { border-color:var(--cw-error); }
 #codewash-preview .cw-callout p { margin-top:4px; color:inherit; }

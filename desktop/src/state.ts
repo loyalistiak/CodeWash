@@ -1,12 +1,13 @@
 // F160: Live native projections and explicit gate actions. Progress is only a refresh hint.
 import { listen } from '@tauri-apps/api/event';
 import { bridge, BridgeError, request, type Binding, type Candidate, type Checkpoint, type Decision,
-  type HistoryItem, type OwnerStatus, type Plan, type Preferences, type Readiness, type RunView,
+  type CleanupAction, type HistoryItem, type OwnerStatus, type Plan, type Policy, type Preferences, type Readiness, type RunView,
   type SetupReport, type SetupRequest, type Verification } from './bridge';
 
 export type Snapshot = {
   owner: OwnerStatus | null;
   readiness: Readiness | null;
+  policies: Policy[];
   history: HistoryItem[];
   selected: RunView | null;
   plan: Plan | null;
@@ -22,7 +23,7 @@ export type Snapshot = {
   setupResult: SetupReport | null;
 };
 const current: Snapshot = {
-  owner: null, readiness: null, history: [], selected: null, plan: null, candidate: null,
+  owner: null, readiness: null, policies: [], history: [], selected: null, plan: null, candidate: null,
   verification: null, verificationPath: null, preferences: null, loading: true,
   busy: false, error: null, notice: null, reconciliationNeeded: false, setupResult: null,
 };
@@ -49,12 +50,14 @@ export async function refresh(): Promise<void> {
   const mine = ++generation;
   current.loading = true; publish();
   try {
-    const [owner, readiness, history, preferences] = await Promise.all([
+    const [owner, readiness, history, preferences, policies] = await Promise.all([
       bridge.ownerStatus(), request({ kind: 'READ_READINESS' }),
-      request({ kind: 'READ_HISTORY' }), bridge.getPreferences(),
+      request({ kind: 'READ_HISTORY' }), bridge.getPreferences(), request({ kind: 'READ_POLICIES' }),
     ]);
     if (mine !== generation) return;
-    if (readiness.kind !== 'READINESS' || history.kind !== 'HISTORY') throw Error('Unexpected native view');
+    if (readiness.kind !== 'READINESS' || history.kind !== 'HISTORY' || policies.kind !== 'POLICIES') {
+      throw Error('Unexpected native view');
+    }
     const active = history.items.find(item => item.stage !== 'TERMINAL');
     const chosen = history.items.find(item => item.run_id === selectedRunId) ?? active ?? history.items.at(-1);
     let selected: RunView | null = null;
@@ -79,7 +82,7 @@ export async function refresh(): Promise<void> {
       candidate = candidateData?.view ?? null;
       selectedRunId = chosen.run_id;
     } else selectedRunId = null;
-    Object.assign(current, { owner, readiness: readiness.view, history: history.items,
+    Object.assign(current, { owner, readiness: readiness.view, policies: policies.policies, history: history.items,
       preferences, selected, plan, candidate, loading: false, error: null,
       reconciliationNeeded: selected?.pending_decision ?? false });
   } catch (error) {
@@ -114,12 +117,29 @@ async function action(fn: () => Promise<void>): Promise<void> {
 }
 export async function startWash(startRequest: Parameters<typeof bridge.start>[0]): Promise<void> {
   await action(async () => {
+    if (!current.policies.some(policy => policy.policy_id === startRequest.policy)) {
+      throw Error('Choose a policy from the verified local catalog.');
+    }
     await bridge.start(startRequest);
     selectedRunId = null;
     current.verification = null;
     current.verificationPath = null;
     await refresh();
     current.notice = 'Owner started. Review the current run before authorizing execution.';
+  });
+}
+export async function createPolicy(requestData: {
+  from: string; name: string; model_profile: string | null;
+  marker_action: CleanupAction; metadata_action: CleanupAction;
+}): Promise<void> {
+  await action(async () => {
+    const result = await request({ kind: 'CREATE_POLICY', ...requestData });
+    if (result.kind !== 'POLICIES' || !result.policies.some(policy => policy.policy_id === requestData.name)) {
+      throw Error('Native policy derivation did not return the new policy.');
+    }
+    current.policies = result.policies;
+    await refresh();
+    current.notice = `Created immutable policy ${requestData.name}. Existing policies and runs keep their recorded bindings.`;
   });
 }
 export async function decide(runId: string, binding: Binding, decision: Decision): Promise<void> {

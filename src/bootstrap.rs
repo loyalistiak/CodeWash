@@ -21,7 +21,7 @@ use crate::{
             WireVersion, canonical_json, decode_json,
         },
         lifecycle::{Outcome, RunMode, Stage},
-        policy::{Action, AutomationMode, PolicyConfiguration, ProfilePin},
+        policy::{Action, AutomationMode, PolicyConfiguration, ProfilePin, RuleCategory},
         profiles::*,
         records::*,
         validation::invalid,
@@ -365,15 +365,179 @@ fn load(root: &Path) -> Result<Setup, IdentityError> {
     Ok(setup)
 }
 /// Validate the installed profile before presenting local setup status.
-pub(crate) fn ui_readiness(root: &Path) -> Result<(String, usize), IdentityError> {
+pub(crate) fn ui_readiness(
+    root: &Path,
+) -> Result<(String, Vec<UiModelProfileData>), IdentityError> {
     let setup = load(root)?;
+    let models = ui_model_profiles(&setup)?;
     Ok((
         format!(
             "{}@{}",
             setup.runner.profile_id, setup.runner.profile_version
         ),
-        setup.models.len(),
+        models,
     ))
+}
+
+fn ui_model_profiles(setup: &Setup) -> Result<Vec<UiModelProfileData>, IdentityError> {
+    let mut profiles = setup
+        .models
+        .iter()
+        .map(|(_, bundle)| {
+            let definition = match &setup.registry.resolve(&bundle.profile)?.definition {
+                Definition::Model(definition) => definition,
+                _ => return Err(invalid("installed model profile is not MODEL")),
+            };
+            Ok(UiModelProfileData {
+                profile_id: bundle.profile.profile_id.clone(),
+                profile_version: bundle.profile.profile_version.clone(),
+                profile_digest: bundle.profile.digest,
+                model_name: definition.model_name.clone(),
+                model_digest: definition.model_manifest_digest,
+                tokenizer_digest: definition.tokenizer.digest,
+            })
+        })
+        .collect::<Result<Vec<_>, IdentityError>>()?;
+    profiles.sort_by(|a, b| a.profile_id.cmp(&b.profile_id));
+    Ok(profiles)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct UiModelProfileData {
+    pub profile_id: String,
+    pub profile_version: String,
+    pub profile_digest: Digest,
+    pub model_name: String,
+    pub model_digest: Digest,
+    pub tokenizer_digest: Digest,
+}
+
+/// Return the built-in policy and every validated, immutable user policy.
+pub(crate) fn ui_policy_configs(
+    root: &Path,
+) -> Result<(Vec<PolicyConfiguration>, Vec<UiModelProfileData>), IdentityError> {
+    if !root
+        .join("installation.json")
+        .try_exists()
+        .map_err(|_| invalid("installation status unavailable"))?
+    {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let setup = load(root)?;
+    let model_profiles = ui_model_profiles(&setup)?;
+    let mut configs = vec![setup.policy];
+    let directory = root.join("policies");
+    if !directory.try_exists().map_err(|_| invalid("policy registry unavailable"))? {
+        return Ok((configs, model_profiles));
+    }
+    blobs::private_directory(&directory)?;
+    for entry in ioerr(fs::read_dir(&directory))? {
+        let entry = ioerr(entry)?;
+        let path = entry.path();
+        let Some(file) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some(name) = file.strip_suffix(".json") else {
+            continue;
+        };
+        if name.is_empty()
+            || name == "approved-cleanup"
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        {
+            return Err(invalid("policy registry contains an invalid file name"));
+        }
+        let config = PolicyConfiguration::from_json(&read_file(&path, 1_048_576)?)?;
+        if config.profile_id != name || configs.iter().any(|old| old.profile_id == name) {
+            return Err(invalid("policy registry identity is inconsistent"));
+        }
+        configs.push(config);
+    }
+    configs.sort_by(|a, b| a.profile_id.cmp(&b.profile_id));
+    Ok((configs, model_profiles))
+}
+
+/// Derive a new immutable policy using the same validated path as the CLI.
+pub(crate) fn ui_create_policy(
+    root: &Path,
+    from: &str,
+    name: &str,
+    model_profile: Option<&str>,
+    marker_action: Action,
+    metadata_action: Action,
+) -> Result<(), IdentityError> {
+    if name.is_empty()
+        || name.len() > 128
+        || name == "approved-cleanup"
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+    {
+        return Err(invalid("invalid new policy name"));
+    }
+    for action in [marker_action, metadata_action] {
+        if !matches!(
+            action,
+            Action::Preserve | Action::Remove | Action::Block | Action::HumanReview
+        ) {
+            return Err(invalid("policy cleanup action is not supported by the dashboard"));
+        }
+    }
+    let mut setup = load(root)?;
+    let mut config = policy(root, &setup, from)?;
+    config.profile_id = name.to_owned();
+    let mut marker_found = false;
+    let mut metadata_found = false;
+    for rule in &mut config.rules {
+        match rule.rule_id.as_str() {
+            "registered-markers" => {
+                if rule.matcher.category != RuleCategory::Finding(FindingCategory::ExplicitMarker) {
+                    return Err(invalid("registered marker policy rule has the wrong category"));
+                }
+                rule.action = marker_action;
+                marker_found = true;
+            }
+            "registered-metadata" => {
+                if rule.matcher.category != RuleCategory::Finding(FindingCategory::Metadata) {
+                    return Err(invalid("registered metadata policy rule has the wrong category"));
+                }
+                rule.action = metadata_action;
+                metadata_found = true;
+            }
+            _ => {}
+        }
+    }
+    if !marker_found || !metadata_found {
+        return Err(invalid("base policy lacks the registered marker or metadata rule"));
+    }
+    if let Some(profile_id) = model_profile {
+        let models = load_models(root, &mut setup.registry)?;
+        let matches = models
+            .iter()
+            .filter(|(_, bundle)| bundle.profile.profile_id == profile_id)
+            .collect::<Vec<_>>();
+        if matches.len() != 1 {
+            return Err(invalid("selected model is absent or ambiguous"));
+        }
+        config.model.profile = Some(matches[0].1.profile.clone());
+        config.budget_caps.max_context_tokens = UInt::new(6144);
+        config.budget_caps.max_model_calls = UInt::new(4);
+        config.budget_caps.max_repair_attempts = UInt::new(1);
+        config.budget_caps.max_model_response_bytes = UInt::new(262144);
+    } else {
+        config.model.profile = None;
+        config.budget_caps.max_context_tokens = UInt::new(0);
+        config.budget_caps.max_model_calls = UInt::new(0);
+        config.budget_caps.max_repair_attempts = UInt::new(0);
+        config.budget_caps.max_model_response_bytes = UInt::new(0);
+    }
+    config.validate()?;
+    let destination = root.join("policies").join(format!("{name}.json"));
+    if destination.try_exists().map_err(|_| invalid("policy registry unavailable"))? {
+        return Err(invalid("policy name already exists; policies are immutable"));
+    }
+    save_new(&destination, &canonical_json(&serde_json::to_vec(&config)?)?)
 }
 fn policy(root: &Path, setup: &Setup, name: &str) -> Result<PolicyConfiguration, IdentityError> {
     if name == "approved-cleanup" {

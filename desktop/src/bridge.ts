@@ -1,7 +1,7 @@
 // F159: Versioned IPC client. A progress event cannot be used as an authority source.
 import { invoke } from '@tauri-apps/api/core';
 
-export const UI_VERSION = 'codewash.ui/0.1.0';
+export const UI_VERSION = 'codewash.ui/0.2.0';
 export type UiErrorCode = 'INVALID_REQUEST' | 'INVALID_EVIDENCE' | 'STALE_VIEW' | 'PENDING' |
   'EFFECT_UNCERTAIN' | 'OWNER_UNAVAILABLE' | 'BLOCKED' | 'RECOVERY_REQUIRED';
 export type Gate = 'RUN' | 'CHANGE' | 'REVIEW' | 'EXPORT' | 'CANCEL' | 'REVOKE';
@@ -25,7 +25,24 @@ export type HistoryItem = {
 };
 export type Readiness = {
   installed_runner_profile: string | null; installed_model_count: number;
-  qualification: string; limitations: string[];
+  model_profiles: ModelProfile[]; qualification: string; limitations: string[];
+};
+export type ModelProfile = {
+  profile_id: string; profile_version: string; profile_digest: string;
+  model_name: string; model_digest: string; tokenizer_digest: string;
+};
+export type ModelCall = {
+  record_ref: RecordRef; serving_profile: string; model_name: string;
+  model_revision: string | null; model_digest: string | null;
+  identity_status: 'OBSERVED' | 'DECLARED' | 'UNKNOWN';
+};
+export type CleanupAction = 'PRESERVE' | 'REMOVE' | 'BLOCK' | 'HUMAN_REVIEW';
+export type PolicyRule = { rule_id: string; category: string; action: string; reason_code: string };
+export type Policy = {
+  policy_id: string; configuration_digest: string; model_profile_id: string | null;
+  model_name: string | null; automation_mode: string; rules: PolicyRule[];
+  protected_paths: string[]; max_model_calls: string; max_context_tokens: string;
+  max_changed_files: string;
 };
 export type Proposal = {
   proposal_id: string; action: string; path: string; before_hash: string; after_hash: string;
@@ -35,7 +52,7 @@ export type Proposal = {
 export type Plan = {
   run_id: string; plan_ref: RecordRef; input_artifact_hash: string;
   expected_output_artifact_hash: string; policy_ref: RecordRef; proposals: Proposal[];
-  model_call_refs: RecordRef[]; limitations: string[];
+  model_call_refs: RecordRef[]; model_calls: ModelCall[]; limitations: string[];
 };
 export type Candidate = {
   run_id: string; candidate_artifact_hash: string; plan: Plan;
@@ -50,12 +67,16 @@ export type UiData =
   | { kind: 'RUN'; view: RunView }
   | { kind: 'HISTORY'; items: HistoryItem[] }
   | { kind: 'READINESS'; view: Readiness }
+  | { kind: 'POLICIES'; policies: Policy[] }
   | { kind: 'PLAN'; view: Plan }
   | { kind: 'CANDIDATE'; view: Candidate }
   | { kind: 'VERIFICATION'; view: Verification }
   | { kind: 'DECISION'; status: 'COMMITTED' | 'PENDING'; view: RunView };
 export type Operation =
   | { kind: 'READ_HISTORY' | 'READ_READINESS' }
+  | { kind: 'READ_POLICIES' }
+  | { kind: 'CREATE_POLICY'; from: string; name: string; model_profile: string | null;
+      marker_action: CleanupAction; metadata_action: CleanupAction }
   | { kind: 'READ_RUN' | 'READ_PLAN' | 'READ_CANDIDATE' | 'RECONCILE'; run_id: string }
   | { kind: 'RECOVER'; run_id: string; checkpoint: Checkpoint }
   | { kind: 'VERIFY_BUNDLE'; path: string }
@@ -161,11 +182,28 @@ function plan(value: unknown): Plan {
   const v = object(value);
   id(v.run_id); reference(v.plan_ref); reference(v.policy_ref);
   hash(v.input_artifact_hash); hash(v.expected_output_artifact_hash);
-  if (!Array.isArray(v.proposals) || !Array.isArray(v.model_call_refs) || !Array.isArray(v.limitations) ||
+  if (!Array.isArray(v.proposals) || !Array.isArray(v.model_call_refs) || !Array.isArray(v.model_calls) ||
+      !Array.isArray(v.limitations) ||
       v.limitations.some((item: unknown) => typeof item !== 'string')) {
     throw new BridgeError('INVALID_EVIDENCE', 'Invalid plan projection');
   }
   for (const value of v.model_call_refs) reference(value);
+  if (v.model_calls.length !== v.model_call_refs.length) {
+    throw new BridgeError('INVALID_EVIDENCE', 'Model identity evidence is incomplete');
+  }
+  for (let i = 0; i < v.model_calls.length; i += 1) {
+    const call = object(v.model_calls[i]);
+    const ref = reference(call.record_ref);
+    const expected = object(v.model_call_refs[i]);
+    if (ref.record_id !== expected.record_id || ref.record_hash !== expected.record_hash) {
+      throw new BridgeError('INVALID_EVIDENCE', 'Model identity is not bound to the plan');
+    }
+    string(call.serving_profile); string(call.model_name);
+    optional(call.model_revision, string); optional(call.model_digest, hash);
+    if (!['OBSERVED', 'DECLARED', 'UNKNOWN'].includes(string(call.identity_status))) {
+      throw new BridgeError('INVALID_EVIDENCE', 'Unknown model identity status');
+    }
+  }
   for (const item of v.proposals) {
     const p = object(item);
     id(p.proposal_id); string(p.path); string(p.action); hash(p.before_hash); hash(p.after_hash);
@@ -244,10 +282,44 @@ function decode(raw: unknown, requestId: string): UiData {
       const value = object(data.view);
       string(value.qualification);
       if (!Number.isSafeInteger(value.installed_model_count) || Number(value.installed_model_count) < 0 ||
+          !Array.isArray(value.model_profiles) || value.installed_model_count !== value.model_profiles.length ||
           !Array.isArray(value.limitations) || value.limitations.some((item: unknown) => typeof item !== 'string')) {
         throw new BridgeError('INVALID_EVIDENCE', 'Invalid readiness');
       }
+      optional(value.installed_runner_profile, string);
+      for (const raw of value.model_profiles) {
+        const profile = object(raw);
+        for (const key of ['profile_id', 'profile_version', 'model_name']) string(profile[key]);
+        for (const key of ['profile_digest', 'model_digest', 'tokenizer_digest']) hash(profile[key]);
+      }
       return { kind: 'READINESS', view: value as Readiness };
+    }
+    case 'POLICIES': {
+      if (!Array.isArray(data.policies)) throw new BridgeError('INVALID_EVIDENCE', 'Invalid policy catalog');
+      const policies = data.policies.map((raw: unknown) => {
+        const policy = object(raw);
+        string(policy.policy_id); hash(policy.configuration_digest);
+        optional(policy.model_profile_id, string); optional(policy.model_name, string);
+        string(policy.automation_mode);
+        for (const key of ['max_model_calls', 'max_context_tokens', 'max_changed_files']) {
+          if (!/^(0|[1-9][0-9]*)$/.test(string(policy[key]))) {
+            throw new BridgeError('INVALID_EVIDENCE', 'Invalid policy budget');
+          }
+        }
+        if (!Array.isArray(policy.rules) || !Array.isArray(policy.protected_paths) ||
+            policy.protected_paths.some((path: unknown) => typeof path !== 'string')) {
+          throw new BridgeError('INVALID_EVIDENCE', 'Invalid policy details');
+        }
+        for (const rawRule of policy.rules) {
+          const rule = object(rawRule);
+          for (const key of ['rule_id', 'category', 'action', 'reason_code']) string(rule[key]);
+        }
+        return policy as Policy;
+      });
+      if (new Set(policies.map(policy => policy.policy_id)).size !== policies.length) {
+        throw new BridgeError('INVALID_EVIDENCE', 'Duplicate policy identity');
+      }
+      return { kind: 'POLICIES', policies };
     }
     case 'PLAN': return { kind: 'PLAN', view: plan(data.view) };
     case 'CANDIDATE': return { kind: 'CANDIDATE', view: candidate(data.view) };

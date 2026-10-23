@@ -2,7 +2,7 @@
 import './styles.css';
 import type { Binding, Decision, Gate, RunView, SetupRequest } from './bridge';
 import { blankDraft, escape, landing, renderApp, type Draft, type Screen } from './screens';
-import { decide, initialize, reconcile, recoverRun, refresh, runSetup, selectRun, setTheme,
+import { createPolicy as derivePolicy, decide, initialize, reconcile, recoverRun, refresh, runSetup, selectRun, setTheme,
   snapshot, startWash, subscribe, toggleSidebar, verifyBundle } from './state';
 
 const root = document.querySelector<HTMLElement>('#codewash-preview');
@@ -64,7 +64,8 @@ function render(): void {
     if (!next) {
       pendingButtonFocus = null;
       shell.querySelector<HTMLElement>('.cw-heading h1')?.focus({ preventScroll: true });
-    } else if (!next.disabled) {
+    }
+    else if (!next.disabled) {
       next.focus({ preventScroll: true });
       pendingButtonFocus = null;
     }
@@ -121,7 +122,7 @@ function gate(gateName: Gate, decision: Decision, title: string, description: st
 async function interact(action: string): Promise<void> {
   const s = snapshot();
   if (s.busy) return;
-  if (['wash', 'runs', 'setup', 'settings', 'monitor', 'detail', 'verify', 'recovery'].includes(action)) {
+  if (['wash', 'policies', 'runs', 'setup', 'settings', 'monitor', 'detail', 'verify', 'recovery'].includes(action)) {
     go(action as Screen); return;
   }
   if (action === 'toggle-sidebar') { await toggleSidebar(); return; }
@@ -136,6 +137,36 @@ async function interact(action: string): Promise<void> {
     draft.source = '';
     draft.policy = '';
     go('wash');
+    return;
+  }
+  if (action === 'create-policy') {
+    const name = draft.policyName.trim();
+    const base = s.policies.find(policy => policy.policy_id === draft.policyBase);
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(name) || name === 'approved-cleanup') {
+      fail('Choose a new policy ID using letters, numbers, underscore or hyphen.'); return;
+    }
+    if (!base) { fail('Choose a registered base policy.'); return; }
+    if (s.policies.some(policy => policy.policy_id === name)) { fail('That policy ID already exists. Policies are immutable.'); return; }
+    const modelProfile = draft.policyModel === 'none' ? null : draft.policyModel;
+    if (modelProfile && !s.readiness?.model_profiles.some(profile => profile.profile_id === modelProfile)) {
+      fail('Choose a model profile from the installed local identity list.'); return;
+    }
+    const actions = new Set(['REMOVE', 'PRESERVE', 'HUMAN_REVIEW', 'BLOCK']);
+    if (!actions.has(draft.markerAction) || !actions.has(draft.metadataAction)) {
+      fail('Choose a supported registered cleanup action.'); return;
+    }
+    const policyRequest = { from: base.policy_id, name, model_profile: modelProfile,
+      marker_action: draft.markerAction as 'REMOVE' | 'PRESERVE' | 'HUMAN_REVIEW' | 'BLOCK',
+      metadata_action: draft.metadataAction as 'REMOVE' | 'PRESERVE' | 'HUMAN_REVIEW' | 'BLOCK' };
+    confirm('Create immutable policy',
+      'CodeWash will validate and save a new policy derived from the selected base. Existing policies and runs keep their exact recorded bindings.',
+      [['NEW POLICY', name], ['BASE POLICY', base.policy_id], ['LOCAL MODEL', modelProfile ?? 'None'],
+        ['OPTIONAL MARKERS', draft.markerAction], ['OPTIONAL METADATA', draft.metadataAction],
+        ['ATTRIBUTION', 'Preserved by the policy and validation controls']],
+      'Create policy', async () => {
+        await derivePolicy(policyRequest);
+        if (!snapshot().error) { draft.policy = name; draft.policyName = ''; go('policies'); }
+      });
     return;
   }
   if (action.startsWith('setup-')) {
@@ -258,8 +289,10 @@ root.addEventListener('input', event => {
 });
 root.addEventListener('change', event => {
   const target = event.target;
-  if (target instanceof HTMLSelectElement && target.id === 'historyFilter') {
-    historyFilter = target.value as 'all' | 'active' | 'terminal'; render();
+  if (target instanceof HTMLSelectElement) {
+    if (target.id === 'historyFilter') historyFilter = target.value as 'all' | 'active' | 'terminal';
+    else if (draftKeys.has(target.id as keyof Draft)) draft[target.id as keyof Draft] = target.value;
+    render();
   }
 });
 root.addEventListener('focusin', event => {

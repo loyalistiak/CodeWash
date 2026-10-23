@@ -3,11 +3,13 @@ import type { Candidate, Gate, Plan, RunView } from './bridge';
 import type { Snapshot } from './state';
 
 export type Screen = 'wash' | 'runs' | 'setup' | 'settings' | 'monitor' | 'plan' |
-  'review' | 'export' | 'detail' | 'verify' | 'recovery';
+  'review' | 'export' | 'detail' | 'verify' | 'recovery' | 'policies';
 export type Draft = {
   source: string; policy: string; include: string; exclude: string; refactor: string;
   targets: string; contexts: string; destination: string; verifyPath: string;
   setupProfile: string; setupBundle: string; predecessor: string;
+  policyName: string; policyBase: string; policyModel: string;
+  markerAction: string; metadataAction: string;
 };
 export type ViewContext = {
   screen: Screen; state: Snapshot; draft: Draft; proposalIndex: number;
@@ -16,7 +18,8 @@ export type ViewContext = {
 export const blankDraft: Draft = {
   source: '', policy: 'approved-cleanup', include: '', exclude: '', refactor: '',
   targets: '', contexts: '', destination: '', verifyPath: '',
-  setupProfile: '', setupBundle: '', predecessor: '',
+  setupProfile: '', setupBundle: '', predecessor: '', policyName: '',
+  policyBase: 'approved-cleanup', policyModel: 'none', markerAction: 'REMOVE', metadataAction: 'REMOVE',
 };
 
 export function landing(state: Snapshot): Screen {
@@ -28,6 +31,7 @@ export function landing(state: Snapshot): Screen {
 const glyphs: Record<string, string> = {
   wash: '<path d="m7 4-4 4 4 4m10-8 4 4-4 4M3 17c5 3 11 2 17-3M8 21c4 0 8-1 11-3"/>',
   runs: '<path d="M4 9a8 8 0 1 1 .5 7M3 4v5h5M12 7v5l3.5 2"/>',
+  policies: '<path d="M12 3 20 6v5c0 4.4-3.2 8-8 10-4.8-2-8-5.6-8-10V6l8-3Z M8 9h8M8 12h6M8 15h4"/>',
   setup: '<path d="M8 3v5m8-5v5M5 8h14v4a7 7 0 0 1-7 7h0a7 7 0 0 1-7-7V8Zm7 11v3M9 12h6"/>',
   settings: '<path d="m10 2-.6 3-2 .9-2.6-1.1-2 3.4 2 1.9v3.8l-2 1.9 2 3.4 2.6-1.1 2 .9.6 3h4l.6-3 2-.9 2.6 1.1 2-3.4-2-1.9v-3.8l2-1.9-2-3.4-2.6 1.1-2-.9-.6-3Z"/><circle cx="12" cy="12" r="3.1"/>',
 };
@@ -74,6 +78,16 @@ const runRows = (run: RunView) => rows([
 
 function wash(ctx: ViewContext): string {
   const { draft, state: s } = ctx;
+  const policy = s.policies.find(item => item.policy_id === draft.policy) ?? s.policies[0];
+  const modelReady = !!policy?.model_profile_id && !!policy.model_name;
+  const policyDetails = policy ? rows([
+    ['CONFIGURATION', policy.configuration_digest],
+    ['LOCAL MODEL', policy.model_name ? `${policy.model_name} · ${policy.model_profile_id}` : policy.model_profile_id ?? 'No model bound'],
+    ['AUTOMATION', policy.automation_mode],
+    ['MODEL BUDGET', `${policy.max_model_calls} calls · ${policy.max_context_tokens} context tokens`],
+    ['PROTECTED PATHS', policy.protected_paths.join(', ') || 'None configured'],
+  ]) + `<div class="cw-policy-rules">${policy.rules.map(rule => `<div class="cw-rule"><span>${escape(rule.category)} · ${escape(rule.rule_id)}</span><em>${escape(rule.action)}</em></div>`).join('')}</div>` :
+    '<div class="cw-callout"><p>No local policy is available yet. Import the runner, then create or select a policy in Policy Studio.</p></div>';
   return header('WASH / NEW REQUEST', 'New wash', 'Select a Rust Cargo workspace and a registered policy.') +
     (draft.predecessor ? `<div class="cw-callout"><strong>New linked attempt</strong><p>Predecessor ${escape(draft.predecessor)} is retained. Select the source and policy again; this never resumes the old run.</p>
       ${button('Clear predecessor link', 'clear-link', 'cw-ghost')}</div>` : '') +
@@ -83,18 +97,53 @@ function wash(ctx: ViewContext): string {
       <label class="cw-field">Exclude patterns, one per line<input class="cw-input cw-mono" id="exclude" value="${escape(draft.exclude)}"></label></div>
       <p class="cw-note">The original source remains unchanged. Scope is bound when the owner captures it.</p></section>
       <section class="cw-panel"><div class="cw-panel-head"><span class="cw-number">02</span><h2>Processing policy</h2></div>
-      <label class="cw-field">Registered policy name<input class="cw-input cw-mono" id="policy" value="${escape(draft.policy)}" spellcheck="false"></label>
-      <div class="cw-rule"><span>Registered optional markers</span><em>POLICY DECIDES</em></div>
-      <div class="cw-rule"><span>Required attribution</span><em>PRESERVE</em></div>
-      <label class="cw-field cw-section-gap">Optional local model instruction<textarea class="cw-textarea" id="refactor" placeholder="Requires a qualified model-bound policy">${escape(draft.refactor)}</textarea></label>
-      <label class="cw-field">Model target paths, one per line<input class="cw-input cw-mono" id="targets" value="${escape(draft.targets)}"></label>
-      <label class="cw-field">Model context paths, one per line<input class="cw-input cw-mono" id="contexts" value="${escape(draft.contexts)}"></label></section></div>
+      <label class="cw-field">Registered policy<select class="cw-select" id="policy" ${s.policies.length ? '' : 'disabled'}>${s.policies.map(item => `<option value="${escape(item.policy_id)}" ${item.policy_id === (policy?.policy_id ?? draft.policy) ? 'selected' : ''}>${escape(item.policy_id)}</option>`).join('')}</select></label>
+      ${policyDetails}
+      <div class="cw-rule"><span>Required attribution and protected notices</span><em>PRESERVE</em></div>
+      <label class="cw-field cw-section-gap">Local model instruction<textarea class="cw-textarea" id="refactor" placeholder="Create/select a model-bound policy first" ${modelReady ? '' : 'disabled'}>${escape(draft.refactor)}</textarea></label>
+      <label class="cw-field">Model target paths, one per line<input class="cw-input cw-mono" id="targets" value="${escape(draft.targets)}" ${modelReady ? '' : 'disabled'}></label>
+      <label class="cw-field">Model context paths, one per line<input class="cw-input cw-mono" id="contexts" value="${escape(draft.contexts)}" ${modelReady ? '' : 'disabled'}></label>
+      ${!modelReady ? '<p class="cw-note">Refactoring is enabled only for a policy bound to an installed model profile.</p>' : `<p class="cw-note">The selected policy binds ${escape(policy!.model_name)}. Qualification status is shown under Setup.</p>`}</section></div>
       <aside class="cw-aside"><section class="cw-panel"><span class="cw-caps">Execution contract</span>${rows([
         ['RUN AUTHORITY', 'Explicit permission after the owner records the run'],
         ['CHANGE', 'Separate exact-plan approval'], ['REVIEW', 'Validated candidate decision'],
         ['EXPORT', 'Separate destination and confirmation'],
       ])}</section><p class="cw-quiet">A model name or profile presence alone does not qualify inference.</p></aside></div>
-      <div class="cw-actions"><span class="cw-small">Starting creates a pending run; it does not grant execution.</span>${button('Start pending wash', 'start', 'cw-primary', s.busy || s.owner?.running === true || s.history.some(item => item.stage !== 'TERMINAL'))}</div>`;
+      <div class="cw-actions"><span class="cw-small">Starting creates a pending run; it does not grant execution.</span>${button('Start pending wash', 'start', 'cw-primary', s.busy || !policy || s.owner?.running === true || s.history.some(item => item.stage !== 'TERMINAL'))}</div>`;
+}
+
+function policyStudio(ctx: ViewContext): string {
+  const { state: s, draft } = ctx;
+  const profiles = s.readiness?.model_profiles ?? [];
+  const actionOptions = (selectedAction: string) => [
+    ['REMOVE', 'Remove optional marker / metadata'], ['PRESERVE', 'Preserve'],
+    ['HUMAN_REVIEW', 'Require human review'], ['BLOCK', 'Block the wash'],
+  ].map(([value, label]) => `<option value="${value}" ${value === selectedAction ? 'selected' : ''}>${label}</option>`).join('');
+  const catalog = s.policies.length ? s.policies.map(policy => `<article class="cw-policy-card"><span class="cw-caps">IMMUTABLE POLICY</span>
+    <h2>${escape(policy.policy_id)}</h2>${rows([
+      ['CONFIGURATION SHA-256', policy.configuration_digest],
+      ['MODEL PROFILE', policy.model_profile_id ?? 'None'],
+      ['MODEL', policy.model_name ?? (policy.model_profile_id ? 'Profile not installed' : 'Not bound')],
+      ['AUTOMATION', policy.automation_mode],
+      ['BUDGET', `${policy.max_model_calls} calls · ${policy.max_context_tokens} context tokens · ${policy.max_changed_files} changed files`],
+      ['PROTECTED PATHS', policy.protected_paths.join(', ') || 'None'],
+    ])}<div class="cw-policy-rules">${policy.rules.map(rule => `<div class="cw-rule"><span>${escape(rule.category)} · ${escape(rule.rule_id)}</span><em>${escape(rule.action)}</em></div>`).join('')}</div>
+    <p class="cw-note">A wash records the exact selected policy in its provenance chain. Deriving another policy leaves this one unchanged.</p></article>`).join('') :
+    '<div class="cw-state-box"><h2>Policies need a local runner setup</h2><p>Import the pinned runner bundle first. The built-in cleanup policy will then appear here.</p></div>';
+  return header('POLICY / LOCAL RULES', 'Policy Studio', 'Choose what CodeWash may propose, bind a local model profile, and keep each policy version immutable.') +
+    `<div class="cw-columns"><div class="cw-stack">${catalog}</div><aside class="cw-aside"><section class="cw-panel"><span class="cw-caps">DERIVE POLICY</span><h2>Create a new policy</h2>
+      <p class="cw-note">This creates a validated copy from a registered policy. Existing policy IDs cannot be overwritten.</p>
+      <label class="cw-field cw-section-gap">New policy ID<input class="cw-input cw-mono" id="policyName" value="${escape(draft.policyName)}" placeholder="e.g. local-refactor" spellcheck="false"></label>
+      <label class="cw-field">Base policy<select class="cw-select" id="policyBase" ${s.policies.length ? '' : 'disabled'}>${s.policies.map(policy => `<option value="${escape(policy.policy_id)}" ${policy.policy_id === draft.policyBase ? 'selected' : ''}>${escape(policy.policy_id)}</option>`).join('')}</select></label>
+      <label class="cw-field">Local model profile<select class="cw-select" id="policyModel"><option value="none" ${draft.policyModel === 'none' ? 'selected' : ''}>No model</option>${profiles.map(profile => `<option value="${escape(profile.profile_id)}" ${profile.profile_id === draft.policyModel ? 'selected' : ''}>${escape(profile.profile_id)} · ${escape(profile.model_name)} · ${escape(profile.profile_version)}</option>`).join('')}</select></label>
+      <label class="cw-field">Optional code markers<select class="cw-select" id="markerAction">${actionOptions(draft.markerAction)}</select></label>
+      <label class="cw-field">Optional generator metadata<select class="cw-select" id="metadataAction">${actionOptions(draft.metadataAction)}</select></label>
+      <p class="cw-note">These controls apply only to registered optional markers and metadata. License notices, attribution, secrets, and protected content retain their own policy and validation controls.</p>
+      <div class="cw-controls">${button('Create immutable policy', 'create-policy', 'cw-primary', s.busy || !s.policies.length)}</div></section>
+      <section class="cw-panel cw-section-gap"><h2>Local model profiles</h2>${profiles.length ? profiles.map(profile => `<div class="cw-profile-card"><strong>${escape(profile.profile_id)}</strong>${rows([
+        ['MODEL', profile.model_name], ['PROFILE VERSION', profile.profile_version],
+        ['PROFILE DIGEST', profile.profile_digest], ['MODEL DIGEST', profile.model_digest], ['TOKENIZER DIGEST', profile.tokenizer_digest],
+      ])}</div>`).join('') : '<p class="cw-note">No model profile is installed. Setup imports pinned local bundles only; it does not download or select a model automatically.</p>'}</section></aside></div>`;
 }
 
 function runs(ctx: ViewContext): string {
@@ -172,7 +221,13 @@ function plan(ctx: ViewContext): string {
       ['RUN', item.run_id], ['PLAN', item.plan_ref.record_hash], ['POLICY', item.policy_ref.record_hash],
       ['INPUT', item.input_artifact_hash], ['EXPECTED OUTPUT', item.expected_output_artifact_hash],
       ['PROPOSALS', String(item.proposals.length)], ['MODEL CALLS', String(item.model_call_refs.length)],
-    ])}</section><div class="cw-section-gap">${proposalList(item, ctx.proposalIndex)}</div>${limitations(item.limitations)}
+    ])}</section>
+    <section class="cw-panel cw-section-gap"><h2>Model used for this plan</h2>${item.model_calls.length ? item.model_calls.map(call => `<article class="cw-model-call">${rows([
+      ['PROFILE', call.serving_profile], ['MODEL', call.model_name], ['REVISION', call.model_revision ?? 'Not recorded'],
+      ['MODEL DIGEST', call.model_digest ?? 'Not recorded'], ['IDENTITY BASIS', call.identity_status],
+      ['MODEL CALL RECORD', call.record_ref.record_hash],
+    ])}</article>`).join('') : '<p class="cw-note">This plan has no model-call records. Cleanup was performed by registered deterministic rules.</p>'}</section>
+    <div class="cw-section-gap">${proposalList(item, ctx.proposalIndex)}</div>${limitations(item.limitations)}
     ${withheld ? '<div class="cw-callout cw-error">Some replacement text is withheld or unavailable. This screen cannot authorize a blind plan.</div>' : ''}
     <div class="cw-actions">${button('Back to run', 'monitor')}${button('Approve complete plan', 'approve-plan', 'cw-primary', !has(run, 'CHANGE') || s.busy || withheld)}</div>`;
 }
@@ -237,6 +292,10 @@ function setup(ctx: ViewContext): string {
       <p class="cw-note">1. Choose an explicitly provisioned local runner or model bundle and its exact profile name.</p>
       <p class="cw-note">2. Import it, run a read-only host check, then measure qualification for the same profile.</p>
       <p class="cw-note">Provisioning and one profile measurement do not certify a full wash or release.</p></section></aside></div>
+      <section class="cw-panel cw-section-gap"><h2>Installed model identities</h2>${readiness?.model_profiles.length ? readiness.model_profiles.map(profile => `<article class="cw-profile-card"><strong>${escape(profile.profile_id)} · ${escape(profile.model_name)}</strong>${rows([
+        ['PROFILE VERSION', profile.profile_version], ['PROFILE DIGEST', profile.profile_digest],
+        ['MODEL DIGEST', profile.model_digest], ['TOKENIZER DIGEST', profile.tokenizer_digest],
+      ])}</article>`).join('') : '<p class="cw-note">No installed model profile is available. Import a pinned model bundle to use local inference.</p>'}</section>
       ${limitations(readiness?.limitations ?? [])}
       <section class="cw-panel cw-section-gap"><h2>Selected local profile</h2>
         <label class="cw-field cw-section-gap">Profile name<input class="cw-input cw-mono" id="setupProfile" value="${escape(draft.setupProfile)}" placeholder="Exact profile ID from the bundle" spellcheck="false"></label>
@@ -265,16 +324,16 @@ function settings(s: Snapshot): string {
 export function renderApp(ctx: ViewContext): string {
   const { state: s, screen } = ctx;
   const active = screen === 'runs' || screen === 'detail' || screen === 'verify' || screen === 'recovery' ? 'runs' :
-    screen === 'setup' ? 'setup' : screen === 'settings' ? 'settings' : 'wash';
-  const nav = (['wash', 'runs', 'setup'] as const).map(key =>
-    `<button type="button" data-action="${key}" aria-label="${key}" ${active === key ? 'aria-current="page"' : ''}>${icon(key)}<span class="cw-nav-label">${key === 'wash' ? 'Wash' : key === 'runs' ? 'Runs' : 'Setup'}</span></button>`).join('');
+    screen === 'setup' ? 'setup' : screen === 'policies' ? 'policies' : screen === 'settings' ? 'settings' : 'wash';
+  const nav = (['wash', 'policies', 'runs', 'setup'] as const).map(key =>
+    `<button type="button" data-action="${key}" aria-label="${key}" ${active === key ? 'aria-current="page"' : ''}>${icon(key)}<span class="cw-nav-label">${key === 'wash' ? 'Wash' : key === 'runs' ? 'Runs' : key === 'policies' ? 'Policies' : 'Setup'}</span></button>`).join('');
   const label: Record<Screen, string> = { wash: 'New wash', runs: 'Run history', setup: 'Runtime setup',
     settings: 'Preferences', monitor: 'Run monitor', plan: 'Plan review', review: 'Candidate review',
-    export: 'Export', detail: 'Run detail', verify: 'Bundle verification', recovery: 'Run recovery' };
+    export: 'Export', detail: 'Run detail', verify: 'Bundle verification', recovery: 'Run recovery', policies: 'Policy Studio' };
   const body = { wash: () => wash(ctx), runs: () => runs(ctx), setup: () => setup(ctx),
     settings: () => settings(s), monitor: () => monitor(ctx), plan: () => plan(ctx),
     review: () => review(ctx), export: () => exportScreen(ctx), detail: () => detail(ctx),
-    verify: () => verify(ctx), recovery: () => recovery(ctx) }[screen]();
+    verify: () => verify(ctx), recovery: () => recovery(ctx), policies: () => policyStudio(ctx) }[screen]();
   return `<div class="cw-shell"><aside class="cw-sidebar"><div class="cw-sidebar-head"><button type="button" class="cw-toggle" data-action="toggle-sidebar"
       aria-label="${s.preferences?.sidebar_collapsed ? 'Expand sidebar' : 'Collapse sidebar'}" aria-controls="cw-nav cw-settings-nav" aria-expanded="${!s.preferences?.sidebar_collapsed}" title="${s.preferences?.sidebar_collapsed ? 'Expand sidebar' : 'Collapse sidebar'}">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14v16H5zM9 4v16M12 9h5M12 13h5"/></svg></button>

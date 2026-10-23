@@ -2,7 +2,7 @@
 
 use super::{
     history,
-    protocol::{UiCandidateView, UiCode, UiFailure, UiPlanView, UiProposal},
+    protocol::{UiCandidateView, UiCode, UiFailure, UiModelCall, UiPlanView, UiProposal},
 };
 use crate::{
     domain::{
@@ -85,6 +85,30 @@ fn from_history(h: &History, root: &Path, reference: RecordRef) -> Result<UiPlan
             withheld_reason,
         });
     }
+    let model_calls = plan
+        .model_call_refs
+        .iter()
+        .map(|reference| {
+            let record = h
+                .resolve(*reference)
+                .map_err(|e| UiFailure::new(UiCode::InvalidEvidence, e.to_string()))?;
+            let RecordObject::ModelCall(call) = record else {
+                return Err(UiFailure::new(
+                    UiCode::InvalidEvidence,
+                    "Plan model reference is not a model-call record",
+                ));
+            };
+            let call = call.record().payload();
+            Ok(UiModelCall {
+                record_ref: *reference,
+                serving_profile: call.serving_profile.clone(),
+                model_name: call.model_name.clone(),
+                model_revision: call.model_revision.clone(),
+                model_digest: call.model_digest,
+                identity_status: call.identity_status,
+            })
+        })
+        .collect::<Result<Vec<_>, UiFailure>>()?;
     Ok(UiPlanView {
         run_id: h.run_id,
         plan_ref: reference,
@@ -93,6 +117,7 @@ fn from_history(h: &History, root: &Path, reference: RecordRef) -> Result<UiPlan
         policy_ref: plan.policy_ref,
         proposals,
         model_call_refs: plan.model_call_refs.clone(),
+        model_calls,
         limitations: plan.limitations.clone(),
     })
 }

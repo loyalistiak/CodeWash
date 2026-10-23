@@ -6,6 +6,7 @@
 mod authority;
 mod evidence;
 mod history;
+mod policies;
 mod projection;
 pub mod protocol;
 mod readiness;
@@ -20,7 +21,8 @@ pub use crate::domain::{
 };
 pub use protocol::{
     UI_VERSION, UiBinding, UiCandidateView, UiCode, UiData, UiDecision, UiDecisionStatus,
-    UiFailure, UiGate, UiHistoryItem, UiOperation, UiOutcome, UiPlanView, UiProposal, UiReadiness,
+    UiCleanupAction, UiFailure, UiGate, UiHistoryItem, UiModelCall, UiModelProfile,
+    UiOperation, UiOutcome, UiPlanView, UiPolicy, UiPolicyRule, UiProposal, UiReadiness,
     UiReply, UiRequest, UiRunView, UiVerification,
 };
 
@@ -33,6 +35,7 @@ use std::{
 pub struct UiBridge {
     state: PathBuf,
     decisions: Mutex<()>,
+    policy_writes: Mutex<()>,
 }
 
 impl UiBridge {
@@ -46,6 +49,7 @@ impl UiBridge {
         Ok(Self {
             state: state.to_path_buf(),
             decisions: Mutex::new(()),
+            policy_writes: Mutex::new(()),
         })
     }
 
@@ -68,6 +72,29 @@ impl UiBridge {
                 }
                 UiOperation::ReadReadiness {} => {
                     readiness::read(&self.state).map(|view| UiData::Readiness { view })
+                }
+                UiOperation::ReadPolicies {} => {
+                    policies::read(&self.state).map(|policies| UiData::Policies { policies })
+                }
+                UiOperation::CreatePolicy {
+                    from,
+                    name,
+                    model_profile,
+                    marker_action,
+                    metadata_action,
+                } => {
+                    let _guard = self.policy_writes.lock().map_err(|_| {
+                        UiFailure::new(UiCode::Blocked, "Policy registry unavailable")
+                    })?;
+                    policies::create(
+                        &self.state,
+                        &from,
+                        &name,
+                        model_profile.as_deref(),
+                        marker_action,
+                        metadata_action,
+                    )
+                    .map(|policies| UiData::Policies { policies })
                 }
                 UiOperation::VerifyBundle { path } => {
                     verify::read(&path).map(|view| UiData::Verification { view })
