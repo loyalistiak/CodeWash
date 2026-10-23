@@ -1,7 +1,7 @@
 //! Run projection from verified evidence and the live owner, with no prose parsing.
 
 use super::{
-    history,
+    authority, history,
     protocol::{UiBinding, UiCode, UiFailure, UiGate, UiRunView},
 };
 use crate::{
@@ -65,5 +65,6 @@ pub(crate) fn read(state: &Path, run_id: RunId) -> Result<UiRunView, UiFailure> 
         allowed_gates: current.map_or_else(Vec::new, |r| gates(&r.view)),
         owner_online: current.is_some(),
         quarantined: item.quarantined,
+        pending_decision: authority::has_pending(&history::run_root(state, run_id)?)?,
     })
 }

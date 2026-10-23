@@ -3,6 +3,7 @@
 mod commands;
 mod owner;
 mod preferences;
+mod setup;
 
 use std::{
     fs, io,
@@ -15,6 +16,7 @@ pub(crate) struct AppState {
     bridge: codewash::ui::UiBridge,
     owner: owner::Owner,
     preferences: preferences::PreferenceStore,
+    setup: setup::SetupRunner,
 }
 
 fn private_dir(path: &PathBuf) -> io::Result<()> {
@@ -69,6 +71,7 @@ fn main() {
                 bridge,
                 owner: owner::Owner::new(state.clone()),
                 preferences: preferences::PreferenceStore::new(state),
+                setup: setup::SetupRunner::new(),
             });
             Ok(())
         })
@@ -78,12 +81,14 @@ fn main() {
             commands::owner_status,
             commands::get_preferences,
             commands::set_preferences,
+            commands::setup_action,
         ])
         .build(tauri::generate_context!())
         .expect("CodeWash desktop host failed to initialize")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 app.state::<AppState>().owner.shutdown();
+                app.state::<AppState>().setup.shutdown();
             }
         });
 }

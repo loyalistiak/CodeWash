@@ -108,3 +108,34 @@ fn relative_bundle_path_never_reaches_portable_verifier() {
     };
     assert_eq!(error.code, UiCode::InvalidRequest);
 }
+
+#[test]
+fn recovery_requires_an_exact_checkpoint_and_rejects_extra_authority() {
+    let checkpoint = json!({
+        "sequence": "1",
+        "event_hash": format!("sha256:{}", "b".repeat(64))
+    });
+    let mut value = json!({
+        "schema_version": UI_VERSION,
+        "request_id": "recovery-1",
+        "operation": {
+            "kind": "RECOVER",
+            "run_id": "11111111-1111-4111-8111-111111111111",
+            "checkpoint": checkpoint
+        }
+    });
+    let schema: Value = serde_json::from_str(include_str!("../schemas/0.1.0/ui.json")).unwrap();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    assert!(validator.is_valid(&value));
+    assert!(serde_json::from_value::<UiRequest>(value.clone()).is_ok());
+    value["operation"]
+        .as_object_mut()
+        .unwrap()
+        .remove("checkpoint");
+    assert!(!validator.is_valid(&value));
+    assert!(serde_json::from_value::<UiRequest>(value.clone()).is_err());
+    value["operation"]["checkpoint"] = checkpoint;
+    value["operation"]["shell"] = json!("run");
+    assert!(!validator.is_valid(&value));
+    assert!(serde_json::from_value::<UiRequest>(value).is_err());
+}

@@ -3,10 +3,11 @@ import type { Candidate, Gate, Plan, RunView } from './bridge';
 import type { Snapshot } from './state';
 
 export type Screen = 'wash' | 'runs' | 'setup' | 'settings' | 'monitor' | 'plan' |
-  'review' | 'export' | 'detail' | 'verify';
+  'review' | 'export' | 'detail' | 'verify' | 'recovery';
 export type Draft = {
   source: string; policy: string; include: string; exclude: string; refactor: string;
   targets: string; contexts: string; destination: string; verifyPath: string;
+  setupProfile: string; setupBundle: string; predecessor: string;
 };
 export type ViewContext = {
   screen: Screen; state: Snapshot; draft: Draft; proposalIndex: number;
@@ -15,7 +16,14 @@ export type ViewContext = {
 export const blankDraft: Draft = {
   source: '', policy: 'approved-cleanup', include: '', exclude: '', refactor: '',
   targets: '', contexts: '', destination: '', verifyPath: '',
+  setupProfile: '', setupBundle: '', predecessor: '',
 };
+
+export function landing(state: Snapshot): Screen {
+  if (state.selected && state.selected.stage !== 'TERMINAL') return 'monitor';
+  if (!state.readiness || state.readiness.qualification === 'NOT_INSTALLED') return 'setup';
+  return 'wash';
+}
 
 const glyphs: Record<string, string> = {
   wash: '<path d="m7 4-4 4 4 4m10-8 4 4-4 4M3 17c5 3 11 2 17-3M8 21c4 0 8-1 11-3"/>',
@@ -46,7 +54,12 @@ const controls = (s: Snapshot) => {
   if (has(run, 'REVIEW')) buttons.push(button('Review candidate', 'review', 'cw-primary', s.busy || !s.candidate));
   if (has(run, 'EXPORT')) buttons.push(button('Review export', 'export', 'cw-primary', s.busy || !s.candidate));
   if (has(run, 'CANCEL')) buttons.push(button('Cancel run', 'cancel', 'cw-ghost cw-danger', s.busy));
-  if (s.reconciliationNeeded) buttons.push(button('Reconcile pending decision', 'reconcile', 'cw-ghost', s.busy));
+  if (run.owner_online && run.stage !== 'TERMINAL' && (run.pending_decision || s.reconciliationNeeded)) {
+    buttons.push(button('Reconcile exact pending decision', 'reconcile', 'cw-ghost', s.busy));
+  }
+  if (!run.owner_online && run.stage !== 'TERMINAL' && !run.quarantined) {
+    buttons.push(button('Review recovery', 'recovery', 'cw-ghost cw-danger', s.busy || !run.checkpoint));
+  }
   return buttons.length ? `<div class="cw-controls">${buttons.join('')}</div>` : '';
 };
 const runRows = (run: RunView) => rows([
@@ -56,11 +69,14 @@ const runRows = (run: RunView) => rows([
   ['ARTIFACT', run.active_artifact ?? 'Not recorded at this stage'],
   ['CHECKPOINT', run.checkpoint ? `${run.checkpoint.sequence} · ${run.checkpoint.event_hash}` : 'Not recorded'],
   ['OWNER', run.owner_online ? 'Online' : 'Offline'],
+  ['PENDING DECISION', run.pending_decision ? 'Retained for reconciliation' : 'None recorded'],
 ]);
 
 function wash(ctx: ViewContext): string {
   const { draft, state: s } = ctx;
   return header('WASH / NEW REQUEST', 'New wash', 'Select a Rust Cargo workspace and a registered policy.') +
+    (draft.predecessor ? `<div class="cw-callout"><strong>New linked attempt</strong><p>Predecessor ${escape(draft.predecessor)} is retained. Select the source and policy again; this never resumes the old run.</p>
+      ${button('Clear predecessor link', 'clear-link', 'cw-ghost')}</div>` : '') +
     `<div class="cw-columns"><div class="cw-stack"><section class="cw-panel"><div class="cw-panel-head"><span class="cw-number">01</span><h2>Source workspace</h2></div>
       <label class="cw-field">Absolute project directory<input class="cw-input cw-mono" id="source" value="${escape(draft.source)}" placeholder="/home/me/project" spellcheck="false"></label>
       <div class="cw-section-gap"><label class="cw-field">Include patterns, one per line<input class="cw-input cw-mono" id="include" value="${escape(draft.include)}"></label>
@@ -78,7 +94,7 @@ function wash(ctx: ViewContext): string {
         ['CHANGE', 'Separate exact-plan approval'], ['REVIEW', 'Validated candidate decision'],
         ['EXPORT', 'Separate destination and confirmation'],
       ])}</section><p class="cw-quiet">A model name or profile presence alone does not qualify inference.</p></aside></div>
-      <div class="cw-actions"><span class="cw-small">Starting creates a pending run; it does not grant execution.</span>${button('Start pending wash', 'start', 'cw-primary', s.busy || s.owner?.running === true)}</div>`;
+      <div class="cw-actions"><span class="cw-small">Starting creates a pending run; it does not grant execution.</span>${button('Start pending wash', 'start', 'cw-primary', s.busy || s.owner?.running === true || s.history.some(item => item.stage !== 'TERMINAL'))}</div>`;
 }
 
 function runs(ctx: ViewContext): string {
@@ -100,6 +116,8 @@ function runs(ctx: ViewContext): string {
 function detail(ctx: ViewContext): string {
   const { state: s } = ctx; const run = selected(s);
   if (!run) return header('RUNS / DETAIL', 'Run unavailable', 'Select a verified run from history.');
+  const linked = run.stage === 'TERMINAL' && !run.quarantined
+    ? button('Start linked new attempt', 'start-linked', 'cw-primary') : '';
   return header('RUNS / DETAIL', 'Run detail', 'Current verified run projection and authority state.') +
     (run.quarantined ? '<div class="cw-callout cw-error">This retained run is quarantined. Do not use it as a verified result.</div>' : '') +
     `<div class="cw-columns"><section class="cw-panel"><h2>${escape(run.source_label)}</h2>${runRows(run)}</section>
@@ -108,15 +126,29 @@ function detail(ctx: ViewContext): string {
       ['PREDECESSOR', run.predecessor_run_id ?? 'None'],
       ['PLAN', s.plan?.plan_ref.record_hash ?? 'Unavailable'],
       ['CANDIDATE', s.candidate?.candidate_artifact_hash ?? 'Unavailable'],
-    ])}</section></aside></div>${controls(s)}<div class="cw-actions">${button('Back to history', 'runs')}${button('Refresh verified view', 'refresh')}</div>`;
+    ])}</section></aside></div>${controls(s)}<div class="cw-actions">${button('Back to history', 'runs')}${button('Refresh verified view', 'refresh')}${linked}</div>`;
 }
 
 function monitor(ctx: ViewContext): string {
   const { state: s } = ctx; const run = selected(s);
   if (!run) return header('WASH / CURRENT RUN', 'Waiting for a run', 'No active run is available yet.') + button('Refresh', 'refresh');
   return header('WASH / CURRENT RUN', 'Run monitor', 'Only the current native owner may admit a gate decision.') +
+    (!run.owner_online && run.stage !== 'TERMINAL'
+      ? '<div class="cw-callout cw-error"><strong>Owner offline</strong><p>Inspect the retained run. Reconcile an exact pending decision if possible, or review recovery to close this attempt. Nothing resumes automatically.</p></div>' : '') +
     `<section class="cw-panel"><span class="cw-caps">${escape(run.run_id)}</span><h2>${escape(run.source_label)}</h2>
       ${runRows(run)}</section>${controls(s)}<div class="cw-actions">${button('Run history', 'runs')}${button('Refresh verified view', 'refresh')}</div>`;
+}
+
+function recovery(ctx: ViewContext): string {
+  const { state: s } = ctx; const run = selected(s);
+  if (!run) return header('RUNS / RECOVERY', 'Recovery unavailable', 'Select a verified retained run first.');
+  const eligible = !run.owner_online && run.stage !== 'TERMINAL' && !run.quarantined && !!run.checkpoint;
+  return header('RUNS / RECOVERY', 'Close interrupted run', 'Verify the retained checkpoint before closing this attempt.') +
+    `<div class="cw-callout cw-error"><strong>No replay or resume</strong><p>Recovery verifies the journal and any matching completed publication. Unconfirmed effects remain uncertain. The old attempt becomes terminal; a fresh linked run needs new source, policy and authority.</p></div>
+    <section class="cw-panel"><h2>Exact retained run</h2>${runRows(run)}</section>
+    ${run.pending_decision ? '<div class="cw-callout"><p>An exact decision request is still retained. Reconcile it with the owner when possible; recovery does not erase that marker.</p></div>' : ''}
+    <div class="cw-actions">${button('Back to detail', 'detail')}${button('Refresh before recovery', 'refresh')}
+      ${button('Recover and close this run', 'recover-confirm', 'cw-danger', !eligible || s.busy)}</div>`;
 }
 
 function proposalList(plan: Plan, index: number): string {
@@ -189,18 +221,35 @@ function verify(ctx: ViewContext): string {
     ])}</section>${limitations(view.limitations)}` : '');
 }
 
-function setup(s: Snapshot): string {
+function setup(ctx: ViewContext): string {
+  const { state: s, draft } = ctx;
   const readiness = s.readiness;
-  return header('SETUP / RUNTIME', 'Runtime setup', 'Read local installation status without assuming model qualification.') +
+  const active = s.history.find(item => item.stage !== 'TERMINAL');
+  const available = !s.busy && !s.loading && !s.owner?.running && !active;
+  const result = s.setupResult;
+  return header('SETUP / LOCAL RUNTIME', 'Runtime setup', 'Import a local pinned bundle, check the host and measure the selected profile.') +
     `<div class="cw-columns"><section class="cw-panel"><h2>Observed readiness</h2>${rows([
       ['RUNNER PROFILE', readiness?.installed_runner_profile ?? 'Not installed'],
       ['MODEL COUNT', readiness?.installed_model_count ?? 'Unavailable'],
       ['QUALIFICATION', readiness?.qualification ?? 'Unavailable'],
       ['OWNER', s.owner?.status ?? 'Unavailable'],
-    ])}</section><aside class="cw-aside"><section class="cw-panel"><h2>Setup boundary</h2>
-      <p class="cw-note">Use the CLI to install and qualify a pinned runner or local model. An installed profile is not automatically measured.</p>
-      <p class="cw-note cw-mono">codewash doctor --profile PROFILE<br>codewash qualify --profile PROFILE</p></section></aside></div>
-      ${limitations(readiness?.limitations ?? [])}<div class="cw-actions">${button('Refresh readiness', 'refresh')}${button('New wash', 'wash', 'cw-primary')}</div>`;
+    ])}</section><aside class="cw-aside"><section class="cw-panel"><h2>Sequence</h2>
+      <p class="cw-note">1. Choose an explicitly provisioned local runner or model bundle and its exact profile name.</p>
+      <p class="cw-note">2. Import it, run a read-only host check, then measure qualification for the same profile.</p>
+      <p class="cw-note">Provisioning and one profile measurement do not certify a full wash or release.</p></section></aside></div>
+      ${limitations(readiness?.limitations ?? [])}
+      <section class="cw-panel cw-section-gap"><h2>Selected local profile</h2>
+        <label class="cw-field cw-section-gap">Profile name<input class="cw-input cw-mono" id="setupProfile" value="${escape(draft.setupProfile)}" placeholder="Exact profile ID from the bundle" spellcheck="false"></label>
+        <label class="cw-field">Absolute bundle directory (import only)<input class="cw-input cw-mono" id="setupBundle" value="${escape(draft.setupBundle)}" placeholder="/home/me/pinned-bundle" spellcheck="false"></label>
+        <div class="cw-controls">${button('Import local bundle', 'setup-import', 'cw-primary', !available)}
+          ${button('Check host', 'setup-doctor', '', !available)}
+          ${button('Measure profile qualification', 'setup-qualify', '', !available)}</div>
+        <p class="cw-note">No download or automatic model selection occurs. Import and qualification require separate confirmations.</p>
+      </section>
+      ${active ? `<div class="cw-callout cw-error cw-section-gap"><p>Run ${escape(active.run_id)} is not terminal. Inspect or recover it before changing local setup.</p></div>` : ''}
+      ${result ? `<section class="cw-panel cw-section-gap" role="status"><h2>${result.success ? 'Profile action completed' : 'Profile action not completed'}</h2>
+        ${rows([['ACTION', result.action], ['PROFILE', result.profile], ['RESULT', result.message]])}${limitations(result.limitations)}</section>` : ''}
+      <div class="cw-actions">${button('Refresh readiness', 'refresh')}${button('New wash', 'wash', 'cw-primary')}</div>`;
 }
 
 function settings(s: Snapshot): string {
@@ -215,17 +264,17 @@ function settings(s: Snapshot): string {
 
 export function renderApp(ctx: ViewContext): string {
   const { state: s, screen } = ctx;
-  const active = screen === 'runs' || screen === 'detail' || screen === 'verify' ? 'runs' :
+  const active = screen === 'runs' || screen === 'detail' || screen === 'verify' || screen === 'recovery' ? 'runs' :
     screen === 'setup' ? 'setup' : screen === 'settings' ? 'settings' : 'wash';
   const nav = (['wash', 'runs', 'setup', 'settings'] as const).map(key =>
     `<button type="button" data-action="${key}" aria-label="${key}" ${active === key ? 'aria-current="page"' : ''}>${icon(key)}<span class="cw-nav-label">${key === 'wash' ? 'Wash' : key === 'runs' ? 'Runs' : key === 'setup' ? 'Setup' : 'Settings'}</span></button>`).join('');
   const label: Record<Screen, string> = { wash: 'New wash', runs: 'Run history', setup: 'Runtime setup',
     settings: 'Preferences', monitor: 'Run monitor', plan: 'Plan review', review: 'Candidate review',
-    export: 'Export', detail: 'Run detail', verify: 'Bundle verification' };
-  const body = { wash: () => wash(ctx), runs: () => runs(ctx), setup: () => setup(s),
+    export: 'Export', detail: 'Run detail', verify: 'Bundle verification', recovery: 'Run recovery' };
+  const body = { wash: () => wash(ctx), runs: () => runs(ctx), setup: () => setup(ctx),
     settings: () => settings(s), monitor: () => monitor(ctx), plan: () => plan(ctx),
     review: () => review(ctx), export: () => exportScreen(ctx), detail: () => detail(ctx),
-    verify: () => verify(ctx) }[screen]();
+    verify: () => verify(ctx), recovery: () => recovery(ctx) }[screen]();
   return `<div class="cw-shell"><aside class="cw-sidebar"><div class="cw-sidebar-head"><button type="button" class="cw-toggle" data-action="toggle-sidebar"
       aria-label="${s.preferences?.sidebar_collapsed ? 'Expand sidebar' : 'Collapse sidebar'}" aria-controls="cw-nav" aria-expanded="${!s.preferences?.sidebar_collapsed}" title="${s.preferences?.sidebar_collapsed ? 'Expand sidebar' : 'Collapse sidebar'}">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14v16H5zM9 4v16M12 9h5M12 13h5"/></svg></button>

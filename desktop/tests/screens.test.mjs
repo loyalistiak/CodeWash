@@ -1,7 +1,7 @@
 // F179: Screen trust checks for escaped evidence and decision visibility.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { blankDraft, renderApp } from '../src/screens.ts';
+import { blankDraft, landing, renderApp } from '../src/screens.ts';
 
 const digest = char => `sha256:${char.repeat(64)}`;
 const runId = '11111111-1111-4111-8111-111111111111';
@@ -12,7 +12,7 @@ function fixture() {
     run_id: runId, mode: 'WASH', stage: 'AWAITING_AUTHORIZATION', outcome: null,
     source_label: '<img src=x onerror=alert(1)>', policy_ref: reference('a'),
     predecessor_run_id: null, checkpoint: { sequence: '1', event_hash: digest('b') },
-    active_artifact: digest('c'), owner_online: true, quarantined: false,
+    active_artifact: digest('c'), owner_online: true, quarantined: false, pending_decision: false,
     allowed_gates: ['CHANGE', 'CANCEL'],
     binding: { run_id: runId, stage: 'AWAITING_AUTHORIZATION', policy_ref: reference('a'),
       checkpoint: null, artifact_hash: digest('c'), plan_ref: reference('d'), review_ref: null },
@@ -29,7 +29,7 @@ function fixture() {
     owner: { running: true, status: 'RUNNING' }, readiness: null, history: [],
     selected: run, plan, candidate: null, verification: null, verificationPath: null,
     preferences: { theme: 'dark', sidebar_collapsed: false }, loading: false,
-    busy: false, error: null, notice: null, reconciliationNeeded: false,
+    busy: false, error: null, notice: null, reconciliationNeeded: false, setupResult: null,
   };
   return { state, context: { screen: 'plan', state, draft: { ...blankDraft },
     proposalIndex: 0, historyQuery: '', historyFilter: 'all' } };
@@ -56,4 +56,48 @@ test('missing live binding or withheld replacement blocks plan approval', () => 
   state.selected = { ...state.selected, owner_online: false, binding: null, allowed_gates: [] };
   html = renderApp(context);
   assert.match(html, /data-action="approve-plan"[^>]*disabled/);
+});
+
+test('first use presents local setup actions without claiming a qualified model', () => {
+  const { state, context } = fixture();
+  state.readiness = { installed_runner_profile: null, installed_model_count: 0,
+    qualification: 'NOT_INSTALLED', limitations: ['Explicit local setup is required'] };
+  assert.equal(landing({ ...state, selected: null }), 'setup');
+  assert.equal(landing(state), 'monitor');
+  context.screen = 'setup';
+  context.draft.setupProfile = '<img src=x onerror=alert(1)>';
+  let html = renderApp(context);
+  assert.match(html, /data-action="setup-import"/);
+  assert.match(html, /No download or automatic model selection occurs/);
+  assert.doesNotMatch(html, /<img src=x/);
+  state.history = [{ run_id: runId, stage: 'AWAITING_AUTHORIZATION' }];
+  html = renderApp(context);
+  assert.match(html, /data-action="setup-import"[^>]*disabled/);
+  assert.match(html, /Inspect or recover it before changing local setup/);
+});
+
+test('offline run exposes checkpoint-bound recovery and only a terminal run can link a new attempt', () => {
+  const { state, context } = fixture();
+  state.selected.owner_online = false;
+  state.selected.binding = null;
+  state.selected.allowed_gates = [];
+  state.selected.pending_decision = true;
+  context.screen = 'recovery';
+  let html = renderApp(context);
+  assert.match(html, /data-action="recover-confirm"[^>]*>/);
+  assert.doesNotMatch(html, /data-action="recover-confirm"[^>]*disabled/);
+  assert.match(html, /does not erase that marker/);
+  context.screen = 'detail';
+  assert.doesNotMatch(renderApp(context), /data-action="reconcile"/);
+  context.screen = 'recovery';
+  state.selected.quarantined = true;
+  html = renderApp(context);
+  assert.match(html, /data-action="recover-confirm"[^>]*disabled/);
+  context.screen = 'detail';
+  assert.doesNotMatch(renderApp(context), /data-action="start-linked"/);
+  state.selected.quarantined = false;
+  state.selected.stage = 'TERMINAL';
+  html = renderApp(context);
+  assert.match(html, /data-action="start-linked"/);
+  assert.doesNotMatch(html, /data-action="reconcile"/);
 });

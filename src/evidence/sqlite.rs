@@ -250,15 +250,21 @@ impl SqliteJournal {
         Ok(h)
     }
     pub fn open(root: &Path, anchor: Option<Checkpoint>) -> Result<Self, IdentityError> {
-        Self::open_mode(root, anchor, false)
+        Self::open_mode(root, anchor, false, None)
     }
     pub fn recover(root: &Path, anchor: Option<Checkpoint>) -> Result<Self, IdentityError> {
-        Self::open_mode(root, anchor, true)
+        Self::open_mode(root, anchor, true, None)
+    }
+    /// Recover only if the verified head still matches the operator's view.
+    /// The comparison occurs under the writer lease before any recovery effect.
+    pub fn recover_at(root: &Path, expected: Checkpoint) -> Result<Self, IdentityError> {
+        Self::open_mode(root, Some(expected), true, Some(expected))
     }
     fn open_mode(
         root: &Path,
         anchor: Option<Checkpoint>,
         reconcile: bool,
+        expected_head: Option<Checkpoint>,
     ) -> Result<Self, IdentityError> {
         let lease = WriterLease::acquire(root)?;
         if lease.root.join("QUARANTINED").exists() {
@@ -291,6 +297,9 @@ impl SqliteJournal {
                 return Err(e);
             }
         };
+        if expected_head.is_some_and(|expected| view.journal != expected) {
+            return Err(invalid("independent journal checkpoint is stale"));
+        }
         #[cfg(unix)]
         let m = blobs::io(fs::symlink_metadata(lease.root.join("journal.sqlite")))?;
         #[cfg(unix)]

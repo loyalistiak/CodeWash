@@ -4,6 +4,7 @@ use crate::{
     AppState,
     owner::{OwnerStatus, StartRequest},
     preferences::Preferences,
+    setup::{SetupReport, SetupRequest},
 };
 use codewash::ui::{UiReply, UiRequest};
 use tauri::{AppHandle, State};
@@ -44,4 +45,13 @@ pub(crate) fn set_preferences(
         .preferences
         .write(preferences)
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn setup_action(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: SetupRequest,
+) -> Result<SetupReport, String> {
+    state.setup.run(&app, &state.owner, &state.bridge, request)
 }

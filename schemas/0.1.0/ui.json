@@ -236,6 +236,26 @@
                 "kind",
                 "run_id"
               ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "RECOVER"
+                },
+                "run_id": {
+                  "$ref": "#/$defs/RunId"
+                },
+                "checkpoint": {
+                  "$ref": "#/$defs/Checkpoint"
+                }
+              },
+              "required": [
+                "kind",
+                "run_id",
+                "checkpoint"
+              ]
             }
           ]
         }

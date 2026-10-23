@@ -1,7 +1,8 @@
 // F160: Live native projections and explicit gate actions. Progress is only a refresh hint.
 import { listen } from '@tauri-apps/api/event';
-import { bridge, BridgeError, request, type Binding, type Candidate, type Decision, type HistoryItem,
-  type OwnerStatus, type Plan, type Preferences, type Readiness, type RunView, type Verification } from './bridge';
+import { bridge, BridgeError, request, type Binding, type Candidate, type Checkpoint, type Decision,
+  type HistoryItem, type OwnerStatus, type Plan, type Preferences, type Readiness, type RunView,
+  type SetupReport, type SetupRequest, type Verification } from './bridge';
 
 export type Snapshot = {
   owner: OwnerStatus | null;
@@ -18,11 +19,12 @@ export type Snapshot = {
   error: string | null;
   notice: string | null;
   reconciliationNeeded: boolean;
+  setupResult: SetupReport | null;
 };
 const current: Snapshot = {
   owner: null, readiness: null, history: [], selected: null, plan: null, candidate: null,
   verification: null, verificationPath: null, preferences: null, loading: true,
-  busy: false, error: null, notice: null, reconciliationNeeded: false,
+  busy: false, error: null, notice: null, reconciliationNeeded: false, setupResult: null,
 };
 const subscribers = new Set<(value: Snapshot) => void>();
 let generation = 0;
@@ -33,7 +35,9 @@ export function snapshot(): Snapshot { return { ...current }; }
 export function subscribe(listener: (value: Snapshot) => void): () => void {
   subscribers.add(listener); listener(snapshot()); return () => subscribers.delete(listener);
 }
-function message(error: unknown): string { return error instanceof Error ? error.message : 'Native state is unavailable'; }
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : typeof error === 'string' ? error : 'Native state is unavailable';
+}
 async function optional<T>(read: () => Promise<T>): Promise<T | null> {
   try { return await read(); }
   catch (error) {
@@ -76,7 +80,8 @@ export async function refresh(): Promise<void> {
       selectedRunId = chosen.run_id;
     } else selectedRunId = null;
     Object.assign(current, { owner, readiness: readiness.view, history: history.items,
-      preferences, selected, plan, candidate, loading: false, error: null });
+      preferences, selected, plan, candidate, loading: false, error: null,
+      reconciliationNeeded: selected?.pending_decision ?? false });
   } catch (error) {
     if (mine !== generation) return;
     current.error = message(error);
@@ -140,6 +145,34 @@ export async function reconcile(runId: string): Promise<void> {
     await refresh();
     current.reconciliationNeeded = result.status === 'PENDING';
     current.notice = result.status === 'PENDING' ? 'The decision is still pending.' : 'Decision reconciled.';
+  });
+}
+export async function recoverRun(runId: string, checkpoint: Checkpoint): Promise<void> {
+  await action(async () => {
+    if (!current.selected || current.selected.run_id !== runId ||
+        current.selected.checkpoint?.sequence !== checkpoint.sequence ||
+        current.selected.checkpoint.event_hash !== checkpoint.event_hash ||
+        current.selected.owner_online || current.selected.stage === 'TERMINAL' ||
+        current.selected.quarantined) {
+      throw Error('Recovery view changed. Refresh the retained run first.');
+    }
+    const result = await request({ kind: 'RECOVER', run_id: runId, checkpoint });
+    if (result.kind !== 'RUN' || result.view.stage !== 'TERMINAL') {
+      throw Error('Recovery did not return a terminal run');
+    }
+    await refresh();
+    current.notice = 'Recovery verified and closed the old run. No work was resumed. A new linked attempt needs fresh authority.';
+  });
+}
+export async function runSetup(setupRequest: SetupRequest): Promise<void> {
+  await action(async () => {
+    current.setupResult = null;
+    const result = await bridge.setup(setupRequest);
+    current.setupResult = result;
+    await refresh();
+    current.notice = result.success
+      ? 'Profile action completed. Readiness and workflow qualification remain separate.'
+      : 'Profile action did not complete. Review the measured result before retrying.';
   });
 }
 export async function verifyBundle(path: string): Promise<void> {

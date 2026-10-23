@@ -21,15 +21,19 @@ cargo run --bin codewash-schema --locked --offline -- --check
 target/debug/codewash --help
 ```
 
-The Linux native desktop integration slice lives in `desktop/`. It keeps the
-existing CLI as the sole foreground owner sidecar and routes typed requests to
-the Rust UI bridge. The webview displays native readiness, run history, plan
-and candidate text when available, and separate run, change, review and export
-decisions bound to the current verified view. It can start a pending wash and
-verify an exported bundle. Local setup still uses the CLI, and the desktop
-does not provide a complete recovery workflow. Build the real CLI
-sidecar and check the host with the pinned Rust toolchain, Node dependencies
-and WebKitGTK 4.1 development packages installed:
+The Linux native desktop lives in `desktop/`. It keeps the existing CLI as
+the sole foreground wash owner sidecar and routes typed requests to the Rust
+UI bridge. The webview displays verified readiness, run history, plan and
+candidate text when available, and separate run, change, review and export
+decisions bound to the current view. It can start a pending wash and verify
+an exported bundle. First use opens Setup for explicit local bundle import,
+host checks and measured profile qualification through a restricted native
+sidecar command. An interrupted offline run can be recovered from its exact
+retained checkpoint; recovery closes the old attempt without replay. A new
+linked attempt requires fresh source, policy and authority. Policy derivation
+and bundle preparation remain CLI workflows. Build the real CLI sidecar and
+check the host with the pinned Rust toolchain, Node dependencies and
+WebKitGTK 4.1 development packages installed:
 
 ```sh
 bash packaging/desktop/build.sh --check
@@ -38,10 +42,11 @@ bash packaging/desktop/build.sh --bundle
 ```
 
 The webview has no shell permission. Owner progress only triggers a refreshed
-Rust projection; it does not authorize a gate. A second desktop owner is
-blocked by a private local lease, and an interrupted owner requires inspection
-or recovery before another run. This integration slice is not a certified
-desktop release.
+Rust projection; it does not authorize a gate. Setup commands use separate
+arguments, bounded output and the same private owner lease. A second desktop
+owner is blocked, and an interrupted owner requires inspection or recovery
+before another run. Native visual and keyboard acceptance remains open; this
+is not a certified desktop release.
 
 The GitHub Actions `main` build retains a development Linux `.deb` artifact for
 14 days. Download it from the successful workflow run's **Artifacts** section;
