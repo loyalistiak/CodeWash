@@ -3,7 +3,7 @@ import { initialize, refresh, setTheme, subscribe, toggleSidebar } from './state
 
 const root = document.querySelector<HTMLElement>('#app');
 if (!root) throw Error('CodeWash root is missing');
-root.innerHTML = `<header><button id="sidebar" aria-label="Toggle sidebar" title="Toggle sidebar">CW</button><strong>CodeWash</strong><span class="spacer"></span><button id="theme" type="button">Theme</button></header>
+root.innerHTML = `<header><button id="sidebar" aria-label="Toggle sidebar" aria-controls="navigation" title="Toggle sidebar">CW</button><strong>CodeWash</strong><span class="spacer"></span><button id="theme" type="button">Theme</button></header>
   <div class="layout"><nav id="navigation" aria-label="CodeWash navigation"><span>Workspace</span><span>Runs</span><span>Evidence</span><span>Settings</span></nav>
   <section><p class="eyebrow">LOCAL SYSTEM</p><h1>CodeWash</h1><p class="intro">Source, decisions, validation and provenance in one local flow.</p>
     <div class="cards"><article><h2>Engine readiness</h2><p id="readiness">Loading verified state…</p></article>
@@ -17,7 +17,7 @@ const element = (id: string) => {
 };
 element('refresh').addEventListener('click', () => { void refresh(); });
 element('theme').addEventListener('click', () => {
-  const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+  const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
   void setTheme(next).catch((error: unknown) => { element('error').textContent = String(error); });
 });
 element('sidebar').addEventListener('click', () => {
@@ -27,6 +27,7 @@ subscribe(snapshot => {
   const theme = snapshot.preferences?.theme ?? 'system';
   document.documentElement.dataset.theme = theme;
   document.documentElement.dataset.sidebar = snapshot.preferences?.sidebar_collapsed ? 'closed' : 'open';
+  element('sidebar').setAttribute('aria-expanded', snapshot.preferences?.sidebar_collapsed ? 'false' : 'true');
   element('theme').textContent = `Theme: ${theme}`;
   element('owner').textContent = snapshot.loading ? 'Checking owner…' : snapshot.owner?.status ?? 'Unavailable';
   element('readiness').textContent = snapshot.loading ? 'Loading verified state…' :
