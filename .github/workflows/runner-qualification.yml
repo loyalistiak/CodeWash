@@ -37,7 +37,7 @@ jobs:
   desktop:
     name: Linux native desktop build
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -57,6 +57,19 @@ jobs:
         run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
       - name: Native unit checks
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml --locked
+      - name: Desktop evidence and gate screens
+        run: node --experimental-strip-types --test desktop/tests/screens.test.mjs
+      - name: Build the development Linux desktop package
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        run: cd desktop && npm run tauri -- build --bundles deb
+      - name: Retain the development Linux desktop package
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: codewash-linux-desktop-${{ github.run_id }}-${{ github.run_attempt }}
+          path: desktop/src-tauri/target/release/bundle/deb/*.deb
+          if-no-files-found: error
+          retention-days: 14
 
   backend:
     name: Rust backend checks
