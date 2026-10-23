@@ -46,7 +46,7 @@ fn ui_wire_rejects_unknown_and_missing_authority_fields() {
         .remove("review_ref");
     assert!(serde_json::from_value::<UiRequest>(missing).is_err());
     let mut stale_version = value;
-    stale_version["schema_version"] = json!("codewash.ui/0.2.0");
+    stale_version["schema_version"] = json!("codewash.ui/0.1.0");
     assert_eq!(
         serde_json::from_value::<UiRequest>(stale_version)
             .unwrap()
@@ -59,7 +59,7 @@ fn ui_wire_rejects_unknown_and_missing_authority_fields() {
 
 #[test]
 fn checked_in_schema_matches_closed_request_examples() {
-    let schema: Value = serde_json::from_str(include_str!("../schemas/0.1.0/ui.json")).unwrap();
+    let schema: Value = serde_json::from_str(include_str!("../schemas/0.2.0/ui.json")).unwrap();
     let validator = jsonschema::validator_for(&schema).unwrap();
     let valid = request();
     assert!(validator.is_valid(&valid));
@@ -124,7 +124,7 @@ fn recovery_requires_an_exact_checkpoint_and_rejects_extra_authority() {
             "checkpoint": checkpoint
         }
     });
-    let schema: Value = serde_json::from_str(include_str!("../schemas/0.1.0/ui.json")).unwrap();
+    let schema: Value = serde_json::from_str(include_str!("../schemas/0.2.0/ui.json")).unwrap();
     let validator = jsonschema::validator_for(&schema).unwrap();
     assert!(validator.is_valid(&value));
     assert!(serde_json::from_value::<UiRequest>(value.clone()).is_ok());
