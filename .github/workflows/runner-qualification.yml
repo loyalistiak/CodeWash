@@ -63,37 +63,41 @@ jobs:
         run: cd desktop && npm run tauri -- build --bundles deb
       - name: Launch first use desktop on a virtual Linux display
         run: |
-          sudo apt-get install -y xvfb xauth x11-utils scrot
+          sudo apt-get install -y xvfb xauth x11-utils scrot python3-pil
           xvfb-run -a bash -euo pipefail -c '
             export CODEWASH_STATE_DIR="$(mktemp -d)"
             chmod 700 "$CODEWASH_STATE_DIR"
             GDK_BACKEND=x11 desktop/src-tauri/target/release/codewash-desktop &
             pid=$!
             trap '\''kill "$pid" 2>/dev/null || true; rm -rf "$CODEWASH_STATE_DIR"'\'' EXIT
-            for attempt in $(seq 1 30); do
+            for attempt in $(seq 1 45); do
               if xwininfo -root -tree | grep -F "CodeWash"; then
-                sleep 2
                 scrot desktop-first-use.png
-                exit 0
+                if /usr/bin/python3 -c "from PIL import Image; import sys; sys.exit(Image.open(\"desktop-first-use.png\").getcolors(maxcolors=32) is not None)"; then
+                  exit 0
+                fi
               fi
               kill -0 "$pid" 2>/dev/null || exit 1
-              sleep 1
+              sleep 2
             done
+            echo "Desktop window never painted UI content" >&2
             exit 1
           '
       - name: Retain first use screenshot
+        if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: codewash-desktop-first-use-${{ github.run_id }}-${{ github.run_attempt }}
           path: desktop-first-use.png
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 14
       - name: Retain the development Linux desktop package
+        if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: codewash-linux-desktop-${{ github.run_id }}-${{ github.run_attempt }}
           path: desktop/src-tauri/target/release/bundle/deb/*.deb
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 14
 
   backend:
