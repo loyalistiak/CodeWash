@@ -38,7 +38,7 @@ export const escape = (value: unknown): string => String(value ?? '').replace(/[
 const button = (label: string, action: string, style = '', disabled = false) =>
   `<button type="button" class="cw-button ${style}" data-action="${action}" ${disabled ? 'disabled' : ''}>${label}</button>`;
 const header = (eyebrow: string, title: string, subtitle: string) =>
-  `<div class="cw-heading"><div><span class="cw-eyebrow">${eyebrow}</span><h1>${title}</h1><p>${subtitle}</p></div></div>`;
+  `<div class="cw-heading"><div><span class="cw-eyebrow">${eyebrow}</span><h1 tabindex="-1">${title}</h1><p>${subtitle}</p></div></div>`;
 const rows = (items: [string, unknown][]) => `<dl class="cw-summary">${items.map(([key, value]) =>
   `<div><dt>${escape(key)}</dt><dd>${escape(value)}</dd></div>`).join('')}</dl>`;
 const limitations = (items: string[]) => items.length
