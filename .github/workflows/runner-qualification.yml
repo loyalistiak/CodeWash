@@ -67,7 +67,7 @@ jobs:
           xvfb-run -a bash -euo pipefail -c '
             export CODEWASH_STATE_DIR="$(mktemp -d)"
             chmod 700 "$CODEWASH_STATE_DIR"
-            GDK_BACKEND=x11 desktop/src-tauri/target/release/codewash-desktop &
+            GDK_BACKEND=x11 LIBGL_ALWAYS_SOFTWARE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1 WEBKIT_DISABLE_COMPOSITING_MODE=1 desktop/src-tauri/target/release/codewash-desktop &
             pid=$!
             trap '\''kill "$pid" 2>/dev/null || true; rm -rf "$CODEWASH_STATE_DIR"'\'' EXIT
             for attempt in $(seq 1 45); do
