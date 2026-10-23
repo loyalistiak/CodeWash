@@ -1,6 +1,6 @@
 // F158: Native desktop controller. Every effect goes through the verified Rust bridge.
 import './styles.css';
-import type { Binding, Decision, Gate, RunView } from './bridge';
+import type { Binding, Decision, Gate, RunView, SetupRequest } from './bridge';
 import { blankDraft, escape, landing, renderApp, type Draft, type Screen } from './screens';
 import { decide, initialize, reconcile, recoverRun, refresh, runSetup, selectRun, setTheme,
   snapshot, startWash, subscribe, toggleSidebar, verifyBundle } from './state';
@@ -131,7 +131,7 @@ async function interact(action: string): Promise<void> {
     if (s.owner?.running || s.history.some(item => item.stage !== 'TERMINAL')) {
       fail('Inspect or recover the active run before changing local setup.'); return;
     }
-    const request = { action: kind, profile, bundle: kind === 'IMPORT' ? bundle : null };
+    const request: SetupRequest = { action: kind, profile, bundle: kind === 'IMPORT' ? bundle : null };
     if (kind === 'DOCTOR') { await runSetup(request); return; }
     confirm(kind === 'IMPORT' ? 'Import local bundle' : 'Measure profile qualification',
       kind === 'IMPORT' ? 'Install only the selected pinned local bundle. No download occurs.' :

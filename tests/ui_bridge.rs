@@ -128,7 +128,10 @@ fn recovery_requires_an_exact_checkpoint_and_rejects_extra_authority() {
     let validator = jsonschema::validator_for(&schema).unwrap();
     assert!(validator.is_valid(&value));
     assert!(serde_json::from_value::<UiRequest>(value.clone()).is_ok());
-    value["operation"].as_object_mut().unwrap().remove("checkpoint");
+    value["operation"]
+        .as_object_mut()
+        .unwrap()
+        .remove("checkpoint");
     assert!(!validator.is_valid(&value));
     assert!(serde_json::from_value::<UiRequest>(value.clone()).is_err());
     value["operation"]["checkpoint"] = checkpoint;
