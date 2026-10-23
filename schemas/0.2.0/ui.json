@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:codewash:ui:0.2.0",
-  "$comment": "Structural UI envelope only. Rust semantic validation, owner binding and verified evidence are authoritative.",
+  "$comment": "Structural UI envelope only. READ_POLICIES and CREATE_POLICY exchange the validated policy catalog and immutable policy derivation requests. Exact model identity is bound to validated installation and verified run-call evidence. Rust semantic validation, owner binding and verified evidence are authoritative.",
   "oneOf": [
     {
       "type": "object",
