@@ -266,8 +266,8 @@ export function renderApp(ctx: ViewContext): string {
   const { state: s, screen } = ctx;
   const active = screen === 'runs' || screen === 'detail' || screen === 'verify' || screen === 'recovery' ? 'runs' :
     screen === 'setup' ? 'setup' : screen === 'settings' ? 'settings' : 'wash';
-  const nav = (['wash', 'runs', 'setup', 'settings'] as const).map(key =>
-    `<button type="button" data-action="${key}" aria-label="${key}" ${active === key ? 'aria-current="page"' : ''}>${icon(key)}<span class="cw-nav-label">${key === 'wash' ? 'Wash' : key === 'runs' ? 'Runs' : key === 'setup' ? 'Setup' : 'Settings'}</span></button>`).join('');
+  const nav = (['wash', 'runs', 'setup'] as const).map(key =>
+    `<button type="button" data-action="${key}" aria-label="${key}" ${active === key ? 'aria-current="page"' : ''}>${icon(key)}<span class="cw-nav-label">${key === 'wash' ? 'Wash' : key === 'runs' ? 'Runs' : 'Setup'}</span></button>`).join('');
   const label: Record<Screen, string> = { wash: 'New wash', runs: 'Run history', setup: 'Runtime setup',
     settings: 'Preferences', monitor: 'Run monitor', plan: 'Plan review', review: 'Candidate review',
     export: 'Export', detail: 'Run detail', verify: 'Bundle verification', recovery: 'Run recovery' };
@@ -276,11 +276,14 @@ export function renderApp(ctx: ViewContext): string {
     review: () => review(ctx), export: () => exportScreen(ctx), detail: () => detail(ctx),
     verify: () => verify(ctx), recovery: () => recovery(ctx) }[screen]();
   return `<div class="cw-shell"><aside class="cw-sidebar"><div class="cw-sidebar-head"><button type="button" class="cw-toggle" data-action="toggle-sidebar"
-      aria-label="${s.preferences?.sidebar_collapsed ? 'Expand sidebar' : 'Collapse sidebar'}" aria-controls="cw-nav" aria-expanded="${!s.preferences?.sidebar_collapsed}" title="${s.preferences?.sidebar_collapsed ? 'Expand sidebar' : 'Collapse sidebar'}">
+      aria-label="${s.preferences?.sidebar_collapsed ? 'Expand sidebar' : 'Collapse sidebar'}" aria-controls="cw-nav cw-settings-nav" aria-expanded="${!s.preferences?.sidebar_collapsed}" title="${s.preferences?.sidebar_collapsed ? 'Expand sidebar' : 'Collapse sidebar'}">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14v16H5zM9 4v16M12 9h5M12 13h5"/></svg></button>
       <strong class="cw-brand">Code<span>Wash</span></strong></div><div class="cw-edition">LOCAL DESKTOP</div>
-      <nav id="cw-nav" class="cw-nav" aria-label="CodeWash navigation">${nav}</nav>
-      <div class="cw-sidebottom"><span>VERIFIED LOCAL STATE</span><span>${escape(s.owner?.status ?? 'OWNER UNAVAILABLE')}</span></div></aside>
+      <nav id="cw-nav" class="cw-nav" aria-label="Primary navigation">${nav}</nav>
+      <div class="cw-sidebar-utility"><nav id="cw-settings-nav" class="cw-nav cw-settings-nav" aria-label="Utility navigation">
+        <button type="button" data-action="settings" aria-label="settings" title="Settings" ${active === 'settings' ? 'aria-current="page"' : ''}>${icon('settings')}<span class="cw-nav-label">Settings</span></button>
+      </nav>
+      <div class="cw-sidebottom"><span>VERIFIED LOCAL STATE</span><span>${escape(s.owner?.status ?? 'OWNER UNAVAILABLE')}</span></div></div></aside>
       <div class="cw-work"><header class="cw-topbar"><div>Workspace <span aria-hidden="true">/</span> <strong>${label[screen]}</strong></div>
       <span class="cw-badge">DEVELOPMENT BUILD</span></header><main class="cw-main" id="cw-main">
       ${s.error ? `<div class="cw-callout cw-error" role="alert"><strong>Native operation unavailable</strong><p>${escape(s.error)}</p></div>` : ''}
