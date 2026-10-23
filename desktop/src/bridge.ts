@@ -16,6 +16,7 @@ export type RunView = {
   source_label: string; policy_ref: RecordRef; predecessor_run_id: string | null;
   checkpoint: Checkpoint | null; active_artifact: string | null; binding: Binding | null;
   allowed_gates: Gate[]; owner_online: boolean; quarantined: boolean;
+  pending_decision: boolean;
 };
 export type HistoryItem = {
   run_id: string; mode: string; source_label: string; stage: string;
@@ -56,6 +57,7 @@ export type UiData =
 export type Operation =
   | { kind: 'READ_HISTORY' | 'READ_READINESS' }
   | { kind: 'READ_RUN' | 'READ_PLAN' | 'READ_CANDIDATE' | 'RECONCILE'; run_id: string }
+  | { kind: 'RECOVER'; run_id: string; checkpoint: Checkpoint }
   | { kind: 'VERIFY_BUNDLE'; path: string }
   | { kind: 'DECIDE'; run_id: string; binding: Binding; decision: Decision };
 export type Decision =
@@ -72,6 +74,11 @@ export type Preferences = {
   schema_version: 'codewash.preferences/0.1.0';
   theme: 'dark' | 'light' | 'system'; sidebar_collapsed: boolean;
 };
+export type SetupAction = 'IMPORT' | 'DOCTOR' | 'QUALIFY';
+export type SetupReport = {
+  action: SetupAction; profile: string; success: boolean; message: string; limitations: string[];
+};
+export type SetupRequest = { action: SetupAction; profile: string; bundle: string | null };
 
 export class BridgeError extends Error {
   constructor(public readonly code: UiErrorCode, message: string) { super(message); }
@@ -124,7 +131,8 @@ function run(value: unknown): RunView {
   optional(v.predecessor_run_id, id);
   optional(v.checkpoint, checkpoint);
   optional(v.active_artifact, hash);
-  if (typeof v.owner_online !== 'boolean' || typeof v.quarantined !== 'boolean' || !Array.isArray(v.allowed_gates)) {
+  if (typeof v.owner_online !== 'boolean' || typeof v.quarantined !== 'boolean' ||
+      typeof v.pending_decision !== 'boolean' || !Array.isArray(v.allowed_gates)) {
     throw new BridgeError('INVALID_EVIDENCE', 'Invalid native run view');
   }
   if (v.binding !== null && v.binding !== undefined) {
@@ -261,4 +269,13 @@ export const bridge = {
   start: (startRequest: StartRequest) => invoke<OwnerStatus>('start_wash', { request: startRequest }),
   getPreferences: () => invoke<Preferences>('get_preferences'),
   setPreferences: (preferences: Preferences) => invoke<Preferences>('set_preferences', { preferences }),
+  setup: async (setupRequest: SetupRequest): Promise<SetupReport> => {
+    const value = object(await invoke<unknown>('setup_action', { request: setupRequest }));
+    if (value.action !== setupRequest.action || value.profile !== setupRequest.profile ||
+        typeof value.success !== 'boolean' || typeof value.message !== 'string' ||
+        !Array.isArray(value.limitations) || value.limitations.some(item => typeof item !== 'string')) {
+      throw new BridgeError('INVALID_EVIDENCE', 'Invalid native setup result');
+    }
+    return value as SetupReport;
+  },
 };

@@ -1,9 +1,9 @@
 // F158: Native desktop controller. Every effect goes through the verified Rust bridge.
 import './styles.css';
 import type { Binding, Decision, Gate, RunView } from './bridge';
-import { blankDraft, escape, renderApp, type Draft, type Screen } from './screens';
-import { decide, initialize, reconcile, refresh, selectRun, setTheme, snapshot, startWash,
-  subscribe, toggleSidebar, verifyBundle } from './state';
+import { blankDraft, escape, landing, renderApp, type Draft, type Screen } from './screens';
+import { decide, initialize, reconcile, recoverRun, refresh, runSetup, selectRun, setTheme,
+  snapshot, startWash, subscribe, toggleSidebar, verifyBundle } from './state';
 
 const root = document.querySelector<HTMLElement>('#codewash-preview');
 if (!root) throw Error('CodeWash root is missing');
@@ -19,6 +19,7 @@ let historyQuery = '';
 let historyFilter: 'all' | 'active' | 'terminal' = 'all';
 let formError: string | null = null;
 let confirmation: (() => Promise<void>) | null = null;
+let initialScreenChosen = false;
 const draftKeys = new Set<keyof Draft>(Object.keys(draft) as (keyof Draft)[]);
 
 function render(): void {
@@ -98,11 +99,62 @@ function gate(gateName: Gate, decision: Decision, title: string, description: st
 async function interact(action: string): Promise<void> {
   const s = snapshot();
   if (s.busy) return;
-  if (['wash', 'runs', 'setup', 'settings', 'monitor', 'detail', 'verify'].includes(action)) {
+  if (['wash', 'runs', 'setup', 'settings', 'monitor', 'detail', 'verify', 'recovery'].includes(action)) {
     go(action as Screen); return;
   }
   if (action === 'toggle-sidebar') { await toggleSidebar(); return; }
   if (action === 'refresh') { await refresh(); return; }
+  if (action === 'clear-link') { draft.predecessor = ''; render(); return; }
+  if (action === 'start-linked') {
+    const run = s.selected;
+    if (!run || run.stage !== 'TERMINAL' || run.quarantined) {
+      fail('A verified terminal run is required for a linked attempt.'); return;
+    }
+    draft.predecessor = run.run_id;
+    draft.source = '';
+    draft.policy = '';
+    go('wash');
+    return;
+  }
+  if (action.startsWith('setup-')) {
+    const kind = action === 'setup-import' ? 'IMPORT' : action === 'setup-doctor' ? 'DOCTOR' :
+      action === 'setup-qualify' ? 'QUALIFY' : null;
+    if (!kind) return;
+    const profile = draft.setupProfile.trim();
+    const bundle = draft.setupBundle.trim();
+    if (!/^[A-Za-z0-9._][A-Za-z0-9._-]{0,127}$/.test(profile)) {
+      fail('Enter the exact local profile name.'); return;
+    }
+    if (kind === 'IMPORT' && !absolute(bundle)) {
+      fail('Select an absolute local bundle directory.'); return;
+    }
+    if (s.owner?.running || s.history.some(item => item.stage !== 'TERMINAL')) {
+      fail('Inspect or recover the active run before changing local setup.'); return;
+    }
+    const request = { action: kind, profile, bundle: kind === 'IMPORT' ? bundle : null };
+    if (kind === 'DOCTOR') { await runSetup(request); return; }
+    confirm(kind === 'IMPORT' ? 'Import local bundle' : 'Measure profile qualification',
+      kind === 'IMPORT' ? 'Install only the selected pinned local bundle. No download occurs.' :
+        'Run measured checks for this exact installed profile. This does not certify a release.',
+      [['PROFILE', profile], ...(kind === 'IMPORT' ? [['BUNDLE', bundle] as [string, string]] : [])],
+      kind === 'IMPORT' ? 'Import local bundle' : 'Run qualification',
+      async () => { await runSetup(request); });
+    return;
+  }
+  if (action === 'recover-confirm') {
+    const run = s.selected;
+    if (!run || run.owner_online || run.stage === 'TERMINAL' || run.quarantined || !run.checkpoint) {
+      fail('This run is not eligible for recovery. Refresh its verified state.'); return;
+    }
+    const checkpoint = structuredClone(run.checkpoint);
+    confirm('Recover and close run',
+      'Verify retained evidence and close this old run. Unknown effects remain uncertain; no step is replayed.',
+      [['RUN', run.run_id], ['STAGE', run.stage], ['CHECKPOINT', checkpoint.event_hash],
+        ['SEQUENCE', checkpoint.sequence], ['PENDING DECISION', run.pending_decision ? 'Retained' : 'None']],
+      'Recover and close',
+      async () => { await recoverRun(run.run_id, checkpoint); if (!snapshot().error) go('detail'); });
+    return;
+  }
   if (action === 'start') {
     const source = draft.source.trim(), policy = draft.policy.trim();
     if (!absolute(source)) { fail('Choose an absolute source directory.'); return; }
@@ -111,9 +163,11 @@ async function interact(action: string): Promise<void> {
     const targets = lines(draft.targets), contexts = lines(draft.contexts);
     if ((targets.length || contexts.length) && !refactor) { fail('Model target and context paths require a refactoring instruction.'); return; }
     const request = { source, policy, include: lines(draft.include), exclude: lines(draft.exclude),
-      ...(refactor ? { refactor } : {}), targets, contexts };
+      ...(refactor ? { refactor } : {}), targets, contexts,
+      ...(draft.predecessor ? { predecessor: draft.predecessor } : {}) };
     confirm('Start pending wash', 'This creates a run with no execution grant. Authorize the recorded run separately.',
-      [['SOURCE', source], ['POLICY', policy], ['INCLUDE', request.include.join(', ') || 'Default'],
+      [['SOURCE', source], ['POLICY', policy], ['PREDECESSOR', draft.predecessor || 'None'],
+        ['INCLUDE', request.include.join(', ') || 'Default'],
         ['EXCLUDE', request.exclude.join(', ') || 'None'], ['MODEL INSTRUCTION', refactor || 'None']],
       'Start pending wash', async () => { await startWash(request); if (!snapshot().error) go('monitor'); });
     return;
@@ -209,5 +263,12 @@ root.addEventListener('click', event => {
 });
 dialog.addEventListener('close', () => { confirmation = null; });
 prefersDark.addEventListener('change', () => { if (snapshot().preferences?.theme === 'system') render(); });
-subscribe(render);
+subscribe(s => {
+  if (!initialScreenChosen && !s.loading) {
+    initialScreenChosen = true;
+    draft.setupProfile = s.readiness?.installed_runner_profile ?? '';
+    screen = landing(s);
+  }
+  render();
+});
 void initialize().catch(error => fail(error instanceof Error ? error.message : 'Native initialization failed'));

@@ -67,6 +67,10 @@ pub enum UiOperation {
     Reconcile {
         run_id: RunId,
     },
+    Recover {
+        run_id: RunId,
+        checkpoint: Checkpoint,
+    },
 }
 
 /// Full immutable binding shown to the person before one gate decision.
@@ -143,6 +147,7 @@ pub struct UiRunView {
     pub allowed_gates: Vec<UiGate>,
     pub owner_online: bool,
     pub quarantined: bool,
+    pub pending_decision: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

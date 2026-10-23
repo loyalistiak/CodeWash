@@ -9,6 +9,7 @@ mod history;
 mod projection;
 pub mod protocol;
 mod readiness;
+mod recovery;
 mod verify;
 
 pub use crate::domain::{
@@ -86,6 +87,12 @@ impl UiBridge {
                         UiFailure::new(UiCode::Blocked, "Decision state unavailable")
                     })?;
                     authority::reconcile(&self.state, run_id)
+                }
+                UiOperation::Recover { run_id, checkpoint } => {
+                    let _guard = self.decisions.lock().map_err(|_| {
+                        UiFailure::new(UiCode::Blocked, "Recovery state unavailable")
+                    })?;
+                    recovery::close(&self.state, run_id, checkpoint)
                 }
             });
         UiReply::from_result(id, result)

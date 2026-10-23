@@ -49,6 +49,10 @@ fn read_pending(root: &Path) -> Result<Option<Request>, UiFailure> {
     Ok(Some(request))
 }
 
+pub(crate) fn has_pending(root: &Path) -> Result<bool, UiFailure> {
+    read_pending(root).map(|request| request.is_some())
+}
+
 fn save_pending(root: &Path, request: &Request) -> Result<(), UiFailure> {
     let mut file = blobs::create_private(&pending_path(root))
         .map_err(|e| UiFailure::new(UiCode::Pending, e.to_string()))?;

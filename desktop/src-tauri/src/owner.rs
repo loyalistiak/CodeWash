@@ -76,6 +76,12 @@ impl Owner {
         }
     }
 
+    pub(crate) fn reserve_maintenance(&self, bridge: &UiBridge) -> io::Result<File> {
+        let lock = owner_lock(&self.state)?;
+        terminal_preflight(bridge)?;
+        Ok(lock)
+    }
+
     pub fn start(
         &self,
         app: &AppHandle,
@@ -94,25 +100,7 @@ impl Owner {
             ));
         }
         let lock = owner_lock(&self.state)?;
-        let history = bridge.dispatch(UiRequest {
-            schema_version: UI_VERSION.into(),
-            request_id: "owner-preflight".into(),
-            operation: UiOperation::ReadHistory {},
-        });
-        match history.outcome {
-            UiOutcome::Success { data } => match *data {
-                UiData::History { items } if items.iter().all(|i| i.stage == Stage::Terminal) => {}
-                UiData::History { .. } => {
-                    return Err(io::Error::other(
-                        "Inspect or recover the existing active run first",
-                    ));
-                }
-                _ => return Err(io::Error::other("Run inventory did not return history")),
-            },
-            UiOutcome::Error { .. } => {
-                return Err(io::Error::other("Verified run inventory unavailable"));
-            }
-        }
+        terminal_preflight(bridge)?;
         let (mut receiver, child) = app
             .shell()
             .sidecar("codewash")
@@ -170,6 +158,24 @@ impl Owner {
             state.lock.take();
             state.status = "RECOVERY_REQUIRED";
         }
+    }
+}
+
+fn terminal_preflight(bridge: &UiBridge) -> io::Result<()> {
+    let history = bridge.dispatch(UiRequest {
+        schema_version: UI_VERSION.into(),
+        request_id: "owner-preflight".into(),
+        operation: UiOperation::ReadHistory {},
+    });
+    match history.outcome {
+        UiOutcome::Success { data } => match *data {
+            UiData::History { items } if items.iter().all(|i| i.stage == Stage::Terminal) => Ok(()),
+            UiData::History { .. } => Err(io::Error::other(
+                "Inspect or recover the existing active run first",
+            )),
+            _ => Err(io::Error::other("Run inventory did not return history")),
+        },
+        UiOutcome::Error { .. } => Err(io::Error::other("Verified run inventory unavailable")),
     }
 }
 
