@@ -124,6 +124,38 @@ jobs:
                   raise AssertionError(f'No WebDriver element found for {selector!r}: {result!r}')
               call('POST', f'/session/{session}/element/{element}/click', {})
 
+          def press(value):
+              call('POST', f'/session/{session}/actions', {'actions': [{
+                  'type': 'key', 'id': 'codewash-keyboard',
+                  'actions': [{'type': 'keyDown', 'value': value},
+                              {'type': 'keyUp', 'value': value}]}]})
+
+          def focus_state():
+              return execute('''return (() => {
+                const element = document.activeElement;
+                const style = element ? getComputedStyle(element) : null;
+                return {
+                  action: element?.dataset?.action ?? null,
+                  theme: element?.dataset?.themeChoice ?? null,
+                  label: element?.getAttribute?.('aria-label') ?? null,
+                  outline: style?.outlineStyle ?? null,
+                  outlineWidth: style?.outlineWidth ?? null
+                };
+              })()''')
+
+          def wait_for_focus(action=None, theme=None, label=None):
+              for attempt in range(10):
+                  current = focus_state()
+                  if ((action is None or current['action'] == action) and
+                      (theme is None or current['theme'] == theme) and
+                      (label is None or current['label'] == label)):
+                      return current
+                  time.sleep(0.1)
+              raise AssertionError(f'Keyboard focus did not reach expected target: {current!r}')
+
+          def assert_focus_visible(current):
+              assert current['outline'] == 'solid' and current['outlineWidth'] == '2px', current
+
           def state():
               result = execute('''return (() => {
                 const root = document.querySelector("#codewash-preview");
@@ -183,6 +215,29 @@ jobs:
                   raise AssertionError('First-use Runtime setup screen did not load: ' + repr(current))
               if 'cw-nav' not in call('GET', f'/session/{session}/source').get('value', ''):
                   raise AssertionError('CodeWash navigation did not render')
+
+              execute('document.activeElement?.blur(); return true')
+              press('\ue004')
+              current_focus = wait_for_focus(label='Collapse sidebar')
+              assert_focus_visible(current_focus)
+              for action in ('wash', 'runs', 'setup', 'settings'):
+                  press('\ue004')
+                  current_focus = wait_for_focus(action=action)
+                  assert_focus_visible(current_focus)
+              press('\ue007')
+              wait_for('return document.querySelector(".cw-topbar strong")?.innerText',
+                       'Preferences', 'Preferences screen')
+              current_focus = wait_for_focus(action='settings')
+              assert_focus_visible(current_focus)
+              press('\ue004')
+              current_focus = wait_for_focus(theme='dark')
+              assert_focus_visible(current_focus)
+              press('\ue007')
+              wait_for('return document.querySelector("#codewash-preview")?.dataset.theme',
+                       'dark', 'Keyboard-selected dark theme')
+              current_focus = wait_for_focus(theme='dark')
+              assert_focus_visible(current_focus)
+              print('Keyboard navigation, focus visibility, and theme selection checks passed', flush=True)
 
               click('.cw-nav button[data-action="settings"]')
               wait_for('return document.querySelector(".cw-topbar strong")?.innerText',

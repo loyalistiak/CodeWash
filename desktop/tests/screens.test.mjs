@@ -76,6 +76,19 @@ test('first use presents local setup actions without claiming a qualified model'
   assert.match(html, /Inspect or recover it before changing local setup/);
 });
 
+test('primary navigation exposes labeled keyboard controls and one current location', () => {
+  const { context } = fixture();
+  context.screen = 'setup';
+  const html = renderApp(context);
+  for (const action of ['wash', 'runs', 'setup', 'settings']) {
+    assert.match(html, new RegExp(`<button type="button" data-action="${action}" aria-label="${action}"`));
+  }
+  assert.equal((html.match(/aria-current="page"/g) ?? []).length, 1);
+  assert.match(html, /data-action="setup" aria-label="setup" aria-current="page"/);
+  assert.match(html, /class="cw-toggle"[^>]*aria-label="Collapse sidebar"[^>]*aria-controls="cw-nav"/);
+  assert.ok(html.includes('<h1 tabindex="-1">Runtime setup</h1>'));
+});
+
 test('offline run exposes checkpoint-bound recovery and only a terminal run can link a new attempt', () => {
   const { state, context } = fixture();
   state.selected.owner_online = false;
