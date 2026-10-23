@@ -62,6 +62,7 @@ jobs:
       - name: Build the development Linux desktop package
         run: cd desktop && npm run tauri -- build --bundles deb
       - name: Launch first use desktop on a virtual Linux display
+        id: first_use
         run: |
           sudo apt-get install -y xvfb xauth x11-utils scrot python3-pil
           xvfb-run -a bash -euo pipefail -c '
@@ -99,6 +100,65 @@ jobs:
           path: desktop/src-tauri/target/release/bundle/deb/*.deb
           if-no-files-found: warn
           retention-days: 14
+      - name: Diagnose WebKit DOM after a blank first use capture
+        if: failure() && steps.first_use.outcome == 'failure'
+        run: |
+          sudo apt-get install -y webkit2gtk-driver
+          cargo install tauri-driver --version 2.0.0 --locked
+          cat > "$RUNNER_TEMP/codewash-dom.py" <<'PY'
+          import json, os, sys, time, urllib.error, urllib.request
+
+          base = 'http://127.0.0.1:4444'
+          def call(method, path, payload=None):
+              data = None if payload is None else json.dumps(payload).encode()
+              req = urllib.request.Request(base + path, data=data, method=method,
+                                           headers={'Content-Type': 'application/json'})
+              try:
+                  with urllib.request.urlopen(req, timeout=90) as response:
+                      return json.load(response)
+              except urllib.error.HTTPError as error:
+                  print('WebDriver error:', error.code, error.read().decode(errors='replace')[:3000], flush=True)
+                  raise
+
+          for attempt in range(30):
+              try:
+                  call('GET', '/status')
+                  break
+              except urllib.error.URLError:
+                  time.sleep(1)
+          else:
+              raise RuntimeError('tauri-driver never became ready')
+
+          application = os.path.abspath(sys.argv[1])
+          reply = call('POST', '/session', {'capabilities': {'alwaysMatch': {
+              'tauri:options': {'application': application}}}})
+          session = reply.get('sessionId') or reply.get('value', {}).get('sessionId')
+          if not session:
+              raise RuntimeError('WebDriver did not return a session: ' + repr(reply)[:3000])
+          try:
+              source = ''
+              for attempt in range(30):
+                  source = call('GET', f'/session/{session}/source').get('value', '')
+                  if 'cw-nav' in source:
+                      break
+                  time.sleep(1)
+              print('DOM source length:', len(source), 'has CodeWash navigation:', 'cw-nav' in source, flush=True)
+              print('DOM excerpt:', source[:3000], flush=True)
+              result = call('POST', f'/session/{session}/execute/sync', {'script':
+                  'return {url:location.href, ready:document.readyState, title:document.title, root:document.querySelector("#codewash-preview")?.innerText?.slice(0,500)}',
+                  'args': []})
+              print('Webview state:', repr(result)[:3000], flush=True)
+          finally:
+              call('DELETE', f'/session/{session}')
+          PY
+          xvfb-run -a bash -euo pipefail -c '
+            export CODEWASH_STATE_DIR="$(mktemp -d)"
+            chmod 700 "$CODEWASH_STATE_DIR"
+            LIBGL_ALWAYS_SOFTWARE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1 WEBKIT_DISABLE_COMPOSITING_MODE=1 "$HOME/.cargo/bin/tauri-driver" &
+            pid=$!
+            trap '\''kill "$pid" 2>/dev/null || true; rm -rf "$CODEWASH_STATE_DIR"'\'' EXIT
+            /usr/bin/python3 "$RUNNER_TEMP/codewash-dom.py" "$(pwd)/desktop/src-tauri/target/release/codewash-desktop"
+          '
 
   backend:
     name: Rust backend checks
