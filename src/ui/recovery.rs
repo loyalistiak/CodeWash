@@ -36,7 +36,7 @@ pub(crate) fn close(
     let _pending = authority::has_pending(&root)?;
     // The journal's writer lease rejects a live owner or competing recovery.
     // Its recovery path verifies evidence and terminalizes uncertain effects.
-    let recovered = SqliteJournal::recover(&root, Some(checkpoint))
+    let recovered = SqliteJournal::recover_at(&root, checkpoint)
         .map_err(|e| UiFailure::new(UiCode::RecoveryRequired, e.to_string()))?;
     drop(recovered);
     let view = projection::read(state, run_id)?;
@@ -47,4 +47,59 @@ pub(crate) fn close(
         ));
     }
     Ok(UiData::Run { view })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        app::coordinator::{SourceRequest, prepare_source},
+        domain::{identity::UInt, lifecycle::Outcome},
+        validation::plan::tests::Fixture,
+    };
+    use std::{fs, os::unix::fs::DirBuilderExt};
+
+    #[test]
+    fn stale_checkpoint_and_live_writer_block_recovery_before_terminalization() {
+        let f = Fixture::new();
+        let run_id = f.run.record().run_id();
+        let runs = f.disk.state.join("runs");
+        let root = runs.join(run_id.to_string());
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let request = SourceRequest {
+            evidence_root: &root,
+            ..f.source_request()
+        };
+        let owner = prepare_source(&request).unwrap();
+        let checkpoint = owner.view().unwrap().journal;
+        let stale = Checkpoint::new(
+            UInt::new(checkpoint.sequence().get() + 1),
+            checkpoint.event_hash(),
+        )
+        .unwrap();
+        assert_eq!(
+            close(&f.disk.state, run_id, stale).unwrap_err().code,
+            UiCode::StaleView
+        );
+        assert_eq!(
+            close(&f.disk.state, run_id, checkpoint)
+                .unwrap_err()
+                .code,
+            UiCode::RecoveryRequired
+        );
+        drop(owner);
+        let UiData::Run { view } = close(&f.disk.state, run_id, checkpoint).unwrap() else {
+            panic!("recovery did not return a run")
+        };
+        assert_eq!(view.stage, Stage::Terminal);
+        assert_eq!(view.outcome, Some(Outcome::Incomplete));
+        assert_eq!(
+            close(&f.disk.state, run_id, checkpoint).unwrap_err().code,
+            UiCode::StaleView
+        );
+    }
 }
