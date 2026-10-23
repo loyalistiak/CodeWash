@@ -60,10 +60,8 @@ jobs:
       - name: Desktop evidence and gate screens
         run: node --experimental-strip-types --test desktop/tests/screens.test.mjs
       - name: Build the development Linux desktop package
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         run: cd desktop && npm run tauri -- build --bundles deb
       - name: Launch first use desktop on a virtual Linux display
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         run: |
           sudo apt-get install -y xvfb xauth x11-utils scrot
           xvfb-run -a bash -euo pipefail -c '
@@ -84,7 +82,6 @@ jobs:
             exit 1
           '
       - name: Retain first use screenshot
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: codewash-desktop-first-use-${{ github.run_id }}-${{ github.run_attempt }}
@@ -92,7 +89,6 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - name: Retain the development Linux desktop package
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: codewash-linux-desktop-${{ github.run_id }}-${{ github.run_attempt }}
