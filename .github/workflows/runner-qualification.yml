@@ -62,6 +62,35 @@ jobs:
       - name: Build the development Linux desktop package
         if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         run: cd desktop && npm run tauri -- build --bundles deb
+      - name: Launch first use desktop on a virtual Linux display
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        run: |
+          sudo apt-get install -y xvfb xauth x11-utils scrot
+          xvfb-run -a bash -euo pipefail -c '
+            export CODEWASH_STATE_DIR="$(mktemp -d)"
+            chmod 700 "$CODEWASH_STATE_DIR"
+            GDK_BACKEND=x11 desktop/src-tauri/target/release/codewash-desktop &
+            pid=$!
+            trap '\''kill "$pid" 2>/dev/null || true; rm -rf "$CODEWASH_STATE_DIR"'\'' EXIT
+            for attempt in $(seq 1 30); do
+              if xwininfo -root -tree | grep -F "CodeWash"; then
+                sleep 2
+                scrot desktop-first-use.png
+                exit 0
+              fi
+              kill -0 "$pid" 2>/dev/null || exit 1
+              sleep 1
+            done
+            exit 1
+          '
+      - name: Retain first use screenshot
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: codewash-desktop-first-use-${{ github.run_id }}-${{ github.run_attempt }}
+          path: desktop-first-use.png
+          if-no-files-found: error
+          retention-days: 14
       - name: Retain the development Linux desktop package
         if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

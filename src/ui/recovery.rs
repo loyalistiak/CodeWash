@@ -86,9 +86,7 @@ mod tests {
             UiCode::StaleView
         );
         assert_eq!(
-            close(&f.disk.state, run_id, checkpoint)
-                .unwrap_err()
-                .code,
+            close(&f.disk.state, run_id, checkpoint).unwrap_err().code,
             UiCode::RecoveryRequired
         );
         drop(owner);
