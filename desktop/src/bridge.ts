@@ -1,0 +1,194 @@
+// F159: Versioned IPC client. A progress event cannot be used as an authority source.
+import { invoke } from '@tauri-apps/api/core';
+
+export const UI_VERSION = 'codewash.ui/0.1.0';
+export type UiErrorCode = 'INVALID_REQUEST' | 'INVALID_EVIDENCE' | 'STALE_VIEW' | 'PENDING' |
+  'EFFECT_UNCERTAIN' | 'OWNER_UNAVAILABLE' | 'BLOCKED' | 'RECOVERY_REQUIRED';
+export type Gate = 'RUN' | 'CHANGE' | 'REVIEW' | 'EXPORT' | 'CANCEL' | 'REVOKE';
+export type RecordRef = { record_id: string; record_hash: string };
+export type Checkpoint = { sequence: string; event_hash: string };
+export type Binding = {
+  run_id: string; stage: string; policy_ref: RecordRef; checkpoint: Checkpoint | null;
+  artifact_hash: string | null; plan_ref: RecordRef | null; review_ref: RecordRef | null;
+};
+export type RunView = {
+  run_id: string; mode: string; stage: string; outcome: string | null;
+  source_label: string; policy_ref: RecordRef; predecessor_run_id: string | null;
+  checkpoint: Checkpoint | null; active_artifact: string | null; binding: Binding | null;
+  allowed_gates: Gate[]; owner_online: boolean; quarantined: boolean;
+};
+export type HistoryItem = {
+  run_id: string; mode: string; source_label: string; stage: string;
+  outcome: string | null; checkpoint: Checkpoint; predecessor_run_id: string | null;
+  quarantined: boolean;
+};
+export type Readiness = {
+  installed_runner_profile: string | null; installed_model_count: number;
+  qualification: string; limitations: string[];
+};
+export type UiData =
+  | { kind: 'RUN'; view: RunView }
+  | { kind: 'HISTORY'; items: HistoryItem[] }
+  | { kind: 'READINESS'; view: Readiness }
+  | { kind: 'PLAN' | 'CANDIDATE' | 'VERIFICATION'; view: Record<string, unknown> }
+  | { kind: 'DECISION'; status: 'COMMITTED' | 'PENDING'; view: RunView };
+export type Operation =
+  | { kind: 'READ_HISTORY' | 'READ_READINESS' }
+  | { kind: 'READ_RUN' | 'READ_PLAN' | 'READ_CANDIDATE' | 'RECONCILE'; run_id: string }
+  | { kind: 'VERIFY_BUNDLE'; path: string }
+  | { kind: 'DECIDE'; run_id: string; binding: Binding; decision: Decision };
+export type Decision =
+  | { kind: 'AUTHORIZE_RUN' | 'APPROVE_CHANGE' | 'CANCEL' }
+  | { kind: 'REVIEW'; decision: 'APPROVE_EXPORT' | 'REWORK' | 'REJECT' }
+  | { kind: 'EXPORT'; destination: string }
+  | { kind: 'REVOKE'; grant: RecordRef };
+export type OwnerStatus = { running: boolean; status: 'IDLE' | 'RUNNING' | 'STOPPED' | 'RECOVERY_REQUIRED' };
+export type StartRequest = {
+  source: string; policy: string; refactor?: string; include?: string[]; exclude?: string[];
+  targets?: string[]; contexts?: string[]; predecessor?: string;
+};
+export type Preferences = {
+  schema_version: 'codewash.preferences/0.1.0';
+  theme: 'dark' | 'light' | 'system'; sidebar_collapsed: boolean;
+};
+
+export class BridgeError extends Error {
+  constructor(public readonly code: UiErrorCode, message: string) { super(message); }
+}
+
+function object(value: unknown): Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new BridgeError('INVALID_EVIDENCE', 'Invalid native response');
+  }
+  return value as Record<string, unknown>;
+}
+function string(value: unknown): string {
+  if (typeof value !== 'string') throw new BridgeError('INVALID_EVIDENCE', 'Invalid native string');
+  return value;
+}
+const runId = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const digest = /^sha256:[0-9a-f]{64}$/;
+function id(value: unknown): string {
+  const result = string(value);
+  if (!runId.test(result)) throw new BridgeError('INVALID_EVIDENCE', 'Invalid native run identity');
+  return result;
+}
+function hash(value: unknown): string {
+  const result = string(value);
+  if (!digest.test(result)) throw new BridgeError('INVALID_EVIDENCE', 'Invalid native digest');
+  return result;
+}
+function reference(value: unknown): RecordRef {
+  const item = object(value);
+  if (Object.keys(item).sort().join(',') !== 'record_hash,record_id') throw new BridgeError('INVALID_EVIDENCE', 'Invalid native reference');
+  id(item.record_id); hash(item.record_hash);
+  return item as RecordRef;
+}
+function checkpoint(value: unknown): Checkpoint {
+  const item = object(value);
+  if (Object.keys(item).sort().join(',') !== 'event_hash,sequence' || !/^[1-9][0-9]*$/.test(string(item.sequence))) {
+    throw new BridgeError('INVALID_EVIDENCE', 'Invalid native checkpoint');
+  }
+  hash(item.event_hash);
+  return item as Checkpoint;
+}
+function optional(value: unknown, decodeValue: (value: unknown) => unknown) {
+  if (value !== null) decodeValue(value);
+}
+function run(value: unknown): RunView {
+  const v = object(value);
+  id(v.run_id);
+  for (const name of ['mode', 'stage', 'source_label']) string(v[name]);
+  reference(v.policy_ref);
+  optional(v.predecessor_run_id, id);
+  optional(v.checkpoint, checkpoint);
+  optional(v.active_artifact, hash);
+  if (typeof v.owner_online !== 'boolean' || typeof v.quarantined !== 'boolean' || !Array.isArray(v.allowed_gates)) {
+    throw new BridgeError('INVALID_EVIDENCE', 'Invalid native run view');
+  }
+  if (v.binding !== null && v.binding !== undefined) {
+    const binding = object(v.binding);
+    id(binding.run_id); string(binding.stage);
+    if (binding.run_id !== v.run_id || binding.stage !== v.stage || !('policy_ref' in binding) || !('checkpoint' in binding)) {
+      throw new BridgeError('INVALID_EVIDENCE', 'Run binding differs from the visible run');
+    }
+    reference(binding.policy_ref);
+    optional(binding.checkpoint, checkpoint);
+    optional(binding.artifact_hash, hash);
+    optional(binding.plan_ref, reference);
+    optional(binding.review_ref, reference);
+  }
+  const gates = new Set<Gate>(['RUN', 'CHANGE', 'REVIEW', 'EXPORT', 'CANCEL', 'REVOKE']);
+  if (v.allowed_gates.some((gate: unknown) => typeof gate !== 'string' || !gates.has(gate as Gate))) {
+    throw new BridgeError('INVALID_EVIDENCE', 'Unknown native gate');
+  }
+  if (v.allowed_gates.length > 0 && (v.binding === null || v.owner_online !== true)) {
+    throw new BridgeError('INVALID_EVIDENCE', 'Unbound native gate');
+  }
+  return v as RunView;
+}
+
+function decode(raw: unknown, requestId: string): UiData {
+  const reply = object(raw);
+  if (reply.schema_version !== UI_VERSION || reply.request_id !== requestId) {
+    throw new BridgeError('INVALID_EVIDENCE', 'Native protocol version or request identity changed');
+  }
+  const outcome = object(reply.outcome);
+  if (outcome.status === 'ERROR') {
+    const failure = object(outcome.error);
+    const code = string(failure.code) as UiErrorCode;
+    const known = new Set<UiErrorCode>(['INVALID_REQUEST', 'INVALID_EVIDENCE', 'STALE_VIEW', 'PENDING',
+      'EFFECT_UNCERTAIN', 'OWNER_UNAVAILABLE', 'BLOCKED', 'RECOVERY_REQUIRED']);
+    if (!known.has(code)) throw new BridgeError('INVALID_EVIDENCE', 'Unknown native failure');
+    throw new BridgeError(code, string(failure.message));
+  }
+  if (outcome.status !== 'SUCCESS') throw new BridgeError('INVALID_EVIDENCE', 'Unknown native outcome');
+  const data = object(outcome.data);
+  switch (data.kind) {
+    case 'RUN': return { kind: 'RUN', view: run(data.view) };
+    case 'DECISION': {
+      if (data.status !== 'COMMITTED' && data.status !== 'PENDING') throw new BridgeError('INVALID_EVIDENCE', 'Invalid decision state');
+      return { kind: 'DECISION', status: data.status, view: run(data.view) };
+    }
+    case 'HISTORY': {
+      if (!Array.isArray(data.items)) throw new BridgeError('INVALID_EVIDENCE', 'Invalid run history');
+      const items = data.items.map((item: unknown) => {
+        const value = object(item);
+        id(value.run_id);
+        for (const name of ['mode', 'source_label', 'stage']) string(value[name]);
+        checkpoint(value.checkpoint);
+        optional(value.predecessor_run_id, id);
+        if (typeof value.quarantined !== 'boolean') throw new BridgeError('INVALID_EVIDENCE', 'Invalid history status');
+        return value as HistoryItem;
+      });
+      return { kind: 'HISTORY', items };
+    }
+    case 'READINESS': {
+      const value = object(data.view);
+      string(value.qualification);
+      if (!Number.isSafeInteger(value.installed_model_count) || Number(value.installed_model_count) < 0 ||
+          !Array.isArray(value.limitations) || value.limitations.some((item: unknown) => typeof item !== 'string')) {
+        throw new BridgeError('INVALID_EVIDENCE', 'Invalid readiness');
+      }
+      return { kind: 'READINESS', view: value as Readiness };
+    }
+    case 'PLAN': case 'CANDIDATE': case 'VERIFICATION':
+      return { kind: data.kind, view: object(data.view) };
+    default: throw new BridgeError('INVALID_EVIDENCE', 'Unknown native data kind');
+  }
+}
+
+let sequence = 0;
+export async function request(operation: Operation): Promise<UiData> {
+  const requestId = `desktop-${Date.now()}-${++sequence}`;
+  const raw: unknown = await invoke('ui_request', { request: {
+    schema_version: UI_VERSION, request_id: requestId, operation,
+  } });
+  return decode(raw, requestId);
+}
+export const bridge = {
+  ownerStatus: () => invoke<OwnerStatus>('owner_status'),
+  start: (startRequest: StartRequest) => invoke<OwnerStatus>('start_wash', { request: startRequest }),
+  getPreferences: () => invoke<Preferences>('get_preferences'),
+  setPreferences: (preferences: Preferences) => invoke<Preferences>('set_preferences', { preferences }),
+};

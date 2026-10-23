@@ -21,6 +21,26 @@ cargo run --bin codewash-schema --locked --offline -- --check
 target/debug/codewash --help
 ```
 
+The Linux native desktop integration slice lives in `desktop/`. It keeps the
+existing CLI as the sole foreground owner sidecar and routes typed requests to
+the Rust UI bridge. The current webview exposes verified readiness, owner
+status, run history and presentation settings. The full setup, wash, review,
+export and recovery screens remain under implementation. Build the real CLI
+sidecar and check the host with the pinned Rust toolchain, Node dependencies
+and WebKitGTK 4.1 development packages installed:
+
+```sh
+bash packaging/desktop/build.sh --check
+# When native qualification passes, assemble the development Debian bundle:
+bash packaging/desktop/build.sh --bundle
+```
+
+The webview has no shell permission. Owner progress only triggers a refreshed
+Rust projection; it does not authorize a gate. A second desktop owner is
+blocked by a private local lease, and an interrupted owner requires inspection
+or recovery before another run. This integration slice is not a certified
+desktop release.
+
 Install an explicitly provisioned runner bundle, inspect its readiness, and run the measured checker fixtures:
 
 ```sh
