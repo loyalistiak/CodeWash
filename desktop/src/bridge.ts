@@ -26,11 +26,32 @@ export type Readiness = {
   installed_runner_profile: string | null; installed_model_count: number;
   qualification: string; limitations: string[];
 };
+export type Proposal = {
+  proposal_id: string; action: string; path: string; before_hash: string; after_hash: string;
+  finding_refs: RecordRef[]; before_utf8: string | null; after_utf8: string | null;
+  withheld_reason: string | null;
+};
+export type Plan = {
+  run_id: string; plan_ref: RecordRef; input_artifact_hash: string;
+  expected_output_artifact_hash: string; policy_ref: RecordRef; proposals: Proposal[];
+  model_call_refs: RecordRef[]; limitations: string[];
+};
+export type Candidate = {
+  run_id: string; candidate_artifact_hash: string; plan: Plan;
+  validation_refs: RecordRef[]; review_ref: RecordRef | null; limitations: string[];
+};
+export type Verification = {
+  output_artifact_hash: string; manifest_ref: RecordRef; receipt_ref: RecordRef | null;
+  checkpoint: Checkpoint; record_consistency: boolean; source_verified: boolean;
+  receipt_verified: boolean; full_history_replayable: boolean; limitations: string[];
+};
 export type UiData =
   | { kind: 'RUN'; view: RunView }
   | { kind: 'HISTORY'; items: HistoryItem[] }
   | { kind: 'READINESS'; view: Readiness }
-  | { kind: 'PLAN' | 'CANDIDATE' | 'VERIFICATION'; view: Record<string, unknown> }
+  | { kind: 'PLAN'; view: Plan }
+  | { kind: 'CANDIDATE'; view: Candidate }
+  | { kind: 'VERIFICATION'; view: Verification }
   | { kind: 'DECISION'; status: 'COMMITTED' | 'PENDING'; view: RunView };
 export type Operation =
   | { kind: 'READ_HISTORY' | 'READ_READINESS' }
@@ -128,6 +149,54 @@ function run(value: unknown): RunView {
   return v as RunView;
 }
 
+function plan(value: unknown): Plan {
+  const v = object(value);
+  id(v.run_id); reference(v.plan_ref); reference(v.policy_ref);
+  hash(v.input_artifact_hash); hash(v.expected_output_artifact_hash);
+  if (!Array.isArray(v.proposals) || !Array.isArray(v.model_call_refs) || !Array.isArray(v.limitations) ||
+      v.limitations.some((item: unknown) => typeof item !== 'string')) {
+    throw new BridgeError('INVALID_EVIDENCE', 'Invalid plan projection');
+  }
+  for (const value of v.model_call_refs) reference(value);
+  for (const item of v.proposals) {
+    const p = object(item);
+    id(p.proposal_id); string(p.path); string(p.action); hash(p.before_hash); hash(p.after_hash);
+    if (!Array.isArray(p.finding_refs)) throw new BridgeError('INVALID_EVIDENCE', 'Invalid proposal references');
+    for (const value of p.finding_refs) reference(value);
+    for (const key of ['before_utf8', 'after_utf8', 'withheld_reason']) {
+      if (p[key] !== null) string(p[key]);
+    }
+  }
+  return v as Plan;
+}
+
+function candidate(value: unknown): Candidate {
+  const v = object(value);
+  id(v.run_id); hash(v.candidate_artifact_hash);
+  const checkedPlan = plan(v.plan);
+  if (checkedPlan.run_id !== v.run_id || checkedPlan.expected_output_artifact_hash !== v.candidate_artifact_hash ||
+      !Array.isArray(v.validation_refs) || v.validation_refs.length === 0 ||
+      !Array.isArray(v.limitations) || v.limitations.some((item: unknown) => typeof item !== 'string')) {
+    throw new BridgeError('INVALID_EVIDENCE', 'Invalid candidate projection');
+  }
+  for (const value of v.validation_refs) reference(value);
+  optional(v.review_ref, reference);
+  return v as Candidate;
+}
+
+function verification(value: unknown): Verification {
+  const v = object(value);
+  hash(v.output_artifact_hash); reference(v.manifest_ref); optional(v.receipt_ref, reference);
+  checkpoint(v.checkpoint);
+  for (const key of ['record_consistency', 'source_verified', 'receipt_verified', 'full_history_replayable']) {
+    if (typeof v[key] !== 'boolean') throw new BridgeError('INVALID_EVIDENCE', 'Invalid verification result');
+  }
+  if (!Array.isArray(v.limitations) || v.limitations.some((item: unknown) => typeof item !== 'string')) {
+    throw new BridgeError('INVALID_EVIDENCE', 'Invalid verification limitations');
+  }
+  return v as Verification;
+}
+
 function decode(raw: unknown, requestId: string): UiData {
   const reply = object(raw);
   if (reply.schema_version !== UI_VERSION || reply.request_id !== requestId) {
@@ -172,8 +241,9 @@ function decode(raw: unknown, requestId: string): UiData {
       }
       return { kind: 'READINESS', view: value as Readiness };
     }
-    case 'PLAN': case 'CANDIDATE': case 'VERIFICATION':
-      return { kind: data.kind, view: object(data.view) };
+    case 'PLAN': return { kind: 'PLAN', view: plan(data.view) };
+    case 'CANDIDATE': return { kind: 'CANDIDATE', view: candidate(data.view) };
+    case 'VERIFICATION': return { kind: 'VERIFICATION', view: verification(data.view) };
     default: throw new BridgeError('INVALID_EVIDENCE', 'Unknown native data kind');
   }
 }

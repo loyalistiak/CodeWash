@@ -1,61 +1,169 @@
-// F160: Verified Rust projections are refreshed after owner hints; hints never unlock gates.
+// F160: Live native projections and explicit gate actions. Progress is only a refresh hint.
 import { listen } from '@tauri-apps/api/event';
-import { bridge, request, type HistoryItem, type OwnerStatus, type Preferences, type Readiness, type RunView } from './bridge';
+import { bridge, BridgeError, request, type Binding, type Candidate, type Decision, type HistoryItem,
+  type OwnerStatus, type Plan, type Preferences, type Readiness, type RunView, type Verification } from './bridge';
 
 export type Snapshot = {
   owner: OwnerStatus | null;
   readiness: Readiness | null;
   history: HistoryItem[];
   selected: RunView | null;
+  plan: Plan | null;
+  candidate: Candidate | null;
+  verification: Verification | null;
+  verificationPath: string | null;
   preferences: Preferences | null;
   loading: boolean;
+  busy: boolean;
   error: string | null;
+  notice: string | null;
+  reconciliationNeeded: boolean;
 };
-const current: Snapshot = { owner: null, readiness: null, history: [], selected: null, preferences: null, loading: true, error: null };
+const current: Snapshot = {
+  owner: null, readiness: null, history: [], selected: null, plan: null, candidate: null,
+  verification: null, verificationPath: null, preferences: null, loading: true,
+  busy: false, error: null, notice: null, reconciliationNeeded: false,
+};
 const subscribers = new Set<(value: Snapshot) => void>();
 let generation = 0;
+let selectedRunId: string | null = null;
 
-function publish() { for (const subscriber of subscribers) subscriber({ ...current }); }
+function publish(): void { for (const subscriber of subscribers) subscriber({ ...current }); }
+export function snapshot(): Snapshot { return { ...current }; }
 export function subscribe(listener: (value: Snapshot) => void): () => void {
-  subscribers.add(listener); listener({ ...current }); return () => subscribers.delete(listener);
+  subscribers.add(listener); listener(snapshot()); return () => subscribers.delete(listener);
+}
+function message(error: unknown): string { return error instanceof Error ? error.message : 'Native state is unavailable'; }
+async function optional<T>(read: () => Promise<T>): Promise<T | null> {
+  try { return await read(); }
+  catch (error) {
+    if (error instanceof BridgeError && error.code === 'BLOCKED') return null;
+    throw error;
+  }
 }
 export async function refresh(): Promise<void> {
   const mine = ++generation;
   current.loading = true; publish();
   try {
     const [owner, readiness, history, preferences] = await Promise.all([
-      bridge.ownerStatus(), request({ kind: 'READ_READINESS' }), request({ kind: 'READ_HISTORY' }), bridge.getPreferences(),
+      bridge.ownerStatus(), request({ kind: 'READ_READINESS' }),
+      request({ kind: 'READ_HISTORY' }), bridge.getPreferences(),
     ]);
     if (mine !== generation) return;
     if (readiness.kind !== 'READINESS' || history.kind !== 'HISTORY') throw Error('Unexpected native view');
     const active = history.items.find(item => item.stage !== 'TERMINAL');
+    const chosen = history.items.find(item => item.run_id === selectedRunId) ?? active ?? history.items.at(-1);
     let selected: RunView | null = null;
-    if (active) {
-      const data = await request({ kind: 'READ_RUN', run_id: active.run_id });
+    let plan: Plan | null = null;
+    let candidate: Candidate | null = null;
+    if (chosen) {
+      const data = await request({ kind: 'READ_RUN', run_id: chosen.run_id });
       if (mine !== generation) return;
       if (data.kind !== 'RUN') throw Error('Unexpected run view');
       selected = data.view;
-    }
-    Object.assign(current, { owner, readiness: readiness.view, history: history.items, preferences, selected, loading: false, error: null });
+      const planData = await optional(() => request({ kind: 'READ_PLAN', run_id: chosen.run_id }));
+      if (mine !== generation) return;
+      if (planData && planData.kind !== 'PLAN') throw Error('Unexpected plan view');
+      // Before application, the active artifact is still the input; asking for a
+      // candidate then would incorrectly treat a valid plan stage as corrupt.
+      const candidateData = planData?.kind === 'PLAN' &&
+        selected.active_artifact === planData.view.expected_output_artifact_hash
+        ? await optional(() => request({ kind: 'READ_CANDIDATE', run_id: chosen.run_id })) : null;
+      if (mine !== generation) return;
+      if (candidateData && candidateData.kind !== 'CANDIDATE') throw Error('Unexpected candidate view');
+      plan = planData?.view ?? null;
+      candidate = candidateData?.view ?? null;
+      selectedRunId = chosen.run_id;
+    } else selectedRunId = null;
+    Object.assign(current, { owner, readiness: readiness.view, history: history.items,
+      preferences, selected, plan, candidate, loading: false, error: null });
   } catch (error) {
     if (mine !== generation) return;
-    current.error = error instanceof Error ? error.message : 'Native state is unavailable';
+    current.error = message(error);
     current.loading = false;
     current.selected = null;
+    current.plan = null;
+    current.candidate = null;
   }
   publish();
 }
+export async function selectRun(runId: string): Promise<void> {
+  if (!current.history.some(item => item.run_id === runId)) throw Error('Run is not in verified history');
+  selectedRunId = runId;
+  current.verification = null;
+  current.verificationPath = null;
+  current.reconciliationNeeded = false;
+  await refresh();
+}
+async function action(fn: () => Promise<void>): Promise<void> {
+  if (current.busy) return;
+  current.busy = true; current.error = null; current.notice = null; publish();
+  try { await fn(); }
+  catch (error) {
+    current.error = message(error);
+    if (error instanceof BridgeError && ['PENDING', 'EFFECT_UNCERTAIN'].includes(error.code)) {
+      current.reconciliationNeeded = true;
+    }
+  }
+  finally { current.busy = false; publish(); }
+}
+export async function startWash(startRequest: Parameters<typeof bridge.start>[0]): Promise<void> {
+  await action(async () => {
+    await bridge.start(startRequest);
+    selectedRunId = null;
+    current.verification = null;
+    current.verificationPath = null;
+    await refresh();
+    current.notice = 'Owner started. Review the current run before authorizing execution.';
+  });
+}
+export async function decide(runId: string, binding: Binding, decision: Decision): Promise<void> {
+  await action(async () => {
+    if (!current.selected || current.selected.run_id !== runId || !current.selected.binding ||
+        JSON.stringify(current.selected.binding) !== JSON.stringify(binding)) {
+      throw Error('Decision view changed. Refresh the run before deciding.');
+    }
+    const result = await request({ kind: 'DECIDE', run_id: runId, binding, decision });
+    if (result.kind !== 'DECISION') throw Error('Unexpected native decision result');
+    const pending = result.status === 'PENDING';
+    await refresh();
+    current.reconciliationNeeded = pending;
+    current.notice = pending
+      ? 'Decision is pending. Use Reconcile decision before any new decision.'
+      : 'Decision recorded. Review the refreshed run and evidence.';
+  });
+}
+export async function reconcile(runId: string): Promise<void> {
+  await action(async () => {
+    const result = await request({ kind: 'RECONCILE', run_id: runId });
+    if (result.kind !== 'DECISION') throw Error('Unexpected reconciliation result');
+    await refresh();
+    current.reconciliationNeeded = result.status === 'PENDING';
+    current.notice = result.status === 'PENDING' ? 'The decision is still pending.' : 'Decision reconciled.';
+  });
+}
+export async function verifyBundle(path: string): Promise<void> {
+  await action(async () => {
+    const result = await request({ kind: 'VERIFY_BUNDLE', path });
+    if (result.kind !== 'VERIFICATION') throw Error('Unexpected verification result');
+    current.verification = result.view;
+    current.verificationPath = path;
+    current.notice = 'Verification result is from the selected on-disk bundle.';
+  });
+}
 export async function setTheme(theme: Preferences['theme']): Promise<void> {
-  const before = current.preferences;
-  if (!before) return;
-  current.preferences = await bridge.setPreferences({ ...before, theme });
-  publish();
+  if (!current.preferences) return;
+  await action(async () => {
+    current.preferences = await bridge.setPreferences({ ...current.preferences!, theme });
+    current.notice = 'Appearance saved on this device.';
+  });
 }
 export async function toggleSidebar(): Promise<void> {
-  const before = current.preferences;
-  if (!before) return;
-  current.preferences = await bridge.setPreferences({ ...before, sidebar_collapsed: !before.sidebar_collapsed });
-  publish();
+  if (!current.preferences) return;
+  await action(async () => {
+    current.preferences = await bridge.setPreferences({ ...current.preferences!,
+      sidebar_collapsed: !current.preferences!.sidebar_collapsed });
+  });
 }
 export async function initialize(): Promise<void> {
   await listen('owner-progress', () => { void refresh(); });

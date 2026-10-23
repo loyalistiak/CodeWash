@@ -1,0 +1,240 @@
+// F178: CodeWash screens render verified native projections; there are no sample run records.
+import type { Candidate, Gate, Plan, RunView } from './bridge';
+import type { Snapshot } from './state';
+
+export type Screen = 'wash' | 'runs' | 'setup' | 'settings' | 'monitor' | 'plan' |
+  'review' | 'export' | 'detail' | 'verify';
+export type Draft = {
+  source: string; policy: string; include: string; exclude: string; refactor: string;
+  targets: string; contexts: string; destination: string; verifyPath: string;
+};
+export type ViewContext = {
+  screen: Screen; state: Snapshot; draft: Draft; proposalIndex: number;
+  historyQuery: string; historyFilter: 'all' | 'active' | 'terminal';
+};
+export const blankDraft: Draft = {
+  source: '', policy: 'approved-cleanup', include: '', exclude: '', refactor: '',
+  targets: '', contexts: '', destination: '', verifyPath: '',
+};
+
+const glyphs: Record<string, string> = {
+  wash: '<path d="m7 4-4 4 4 4m10-8 4 4-4 4M3 17c5 3 11 2 17-3M8 21c4 0 8-1 11-3"/>',
+  runs: '<path d="M4 9a8 8 0 1 1 .5 7M3 4v5h5M12 7v5l3.5 2"/>',
+  setup: '<path d="M8 3v5m8-5v5M5 8h14v4a7 7 0 0 1-7 7h0a7 7 0 0 1-7-7V8Zm7 11v3M9 12h6"/>',
+  settings: '<path d="m10 2-.6 3-2 .9-2.6-1.1-2 3.4 2 1.9v3.8l-2 1.9 2 3.4 2.6-1.1 2 .9.6 3h4l.6-3 2-.9 2.6 1.1 2-3.4-2-1.9v-3.8l2-1.9-2-3.4-2.6 1.1-2-.9-.6-3Z"/><circle cx="12" cy="12" r="3.1"/>',
+};
+// Preserve the approved outline icon vocabulary; a native screen adds no stock glyphs.
+const icon = (name: string) => `<svg class="cw-icon" viewBox="0 0 24 24" aria-hidden="true">${glyphs[name]}</svg>`;
+export const escape = (value: unknown): string => String(value ?? '').replace(/[&<>"']/g,
+  char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]!);
+const button = (label: string, action: string, style = '', disabled = false) =>
+  `<button type="button" class="cw-button ${style}" data-action="${action}" ${disabled ? 'disabled' : ''}>${label}</button>`;
+const header = (eyebrow: string, title: string, subtitle: string) =>
+  `<div class="cw-heading"><div><span class="cw-eyebrow">${eyebrow}</span><h1>${title}</h1><p>${subtitle}</p></div></div>`;
+const rows = (items: [string, unknown][]) => `<dl class="cw-summary">${items.map(([key, value]) =>
+  `<div><dt>${escape(key)}</dt><dd>${escape(value)}</dd></div>`).join('')}</dl>`;
+const limitations = (items: string[]) => items.length
+  ? `<section class="cw-panel cw-section-gap"><h2>Limitations</h2><ul>${items.map(item => `<li>${escape(item)}</li>`).join('')}</ul></section>` : '';
+const selected = (s: Snapshot) => s.selected;
+const has = (run: RunView | null, gate: Gate) => !!run?.owner_online && !!run.binding && run.allowed_gates.includes(gate);
+const controls = (s: Snapshot) => {
+  const run = selected(s);
+  if (!run) return '';
+  const buttons: string[] = [];
+  if (has(run, 'RUN')) buttons.push(button('Review run permission', 'authorize', 'cw-primary', s.busy));
+  if (has(run, 'CHANGE')) buttons.push(button('Review exact plan', 'plan', 'cw-primary', s.busy || !s.plan));
+  if (has(run, 'REVIEW')) buttons.push(button('Review candidate', 'review', 'cw-primary', s.busy || !s.candidate));
+  if (has(run, 'EXPORT')) buttons.push(button('Review export', 'export', 'cw-primary', s.busy || !s.candidate));
+  if (has(run, 'CANCEL')) buttons.push(button('Cancel run', 'cancel', 'cw-ghost cw-danger', s.busy));
+  if (s.reconciliationNeeded) buttons.push(button('Reconcile pending decision', 'reconcile', 'cw-ghost', s.busy));
+  return buttons.length ? `<div class="cw-controls">${buttons.join('')}</div>` : '';
+};
+const runRows = (run: RunView) => rows([
+  ['RUN ID', run.run_id], ['SOURCE', run.source_label], ['STAGE', run.stage],
+  ['MODE', run.mode], ['OUTCOME', run.outcome ?? 'No terminal outcome'],
+  ['POLICY RECORD', run.policy_ref.record_hash],
+  ['ARTIFACT', run.active_artifact ?? 'Not recorded at this stage'],
+  ['CHECKPOINT', run.checkpoint ? `${run.checkpoint.sequence} · ${run.checkpoint.event_hash}` : 'Not recorded'],
+  ['OWNER', run.owner_online ? 'Online' : 'Offline'],
+]);
+
+function wash(ctx: ViewContext): string {
+  const { draft, state: s } = ctx;
+  return header('WASH / NEW REQUEST', 'New wash', 'Select a Rust Cargo workspace and a registered policy.') +
+    `<div class="cw-columns"><div class="cw-stack"><section class="cw-panel"><div class="cw-panel-head"><span class="cw-number">01</span><h2>Source workspace</h2></div>
+      <label class="cw-field">Absolute project directory<input class="cw-input cw-mono" id="source" value="${escape(draft.source)}" placeholder="/home/me/project" spellcheck="false"></label>
+      <div class="cw-section-gap"><label class="cw-field">Include patterns, one per line<input class="cw-input cw-mono" id="include" value="${escape(draft.include)}"></label>
+      <label class="cw-field">Exclude patterns, one per line<input class="cw-input cw-mono" id="exclude" value="${escape(draft.exclude)}"></label></div>
+      <p class="cw-note">The original source remains unchanged. Scope is bound when the owner captures it.</p></section>
+      <section class="cw-panel"><div class="cw-panel-head"><span class="cw-number">02</span><h2>Processing policy</h2></div>
+      <label class="cw-field">Registered policy name<input class="cw-input cw-mono" id="policy" value="${escape(draft.policy)}" spellcheck="false"></label>
+      <div class="cw-rule"><span>Registered optional markers</span><em>POLICY DECIDES</em></div>
+      <div class="cw-rule"><span>Required attribution</span><em>PRESERVE</em></div>
+      <label class="cw-field cw-section-gap">Optional local model instruction<textarea class="cw-textarea" id="refactor" placeholder="Requires a qualified model-bound policy">${escape(draft.refactor)}</textarea></label>
+      <label class="cw-field">Model target paths, one per line<input class="cw-input cw-mono" id="targets" value="${escape(draft.targets)}"></label>
+      <label class="cw-field">Model context paths, one per line<input class="cw-input cw-mono" id="contexts" value="${escape(draft.contexts)}"></label></section></div>
+      <aside class="cw-aside"><section class="cw-panel"><span class="cw-caps">Execution contract</span>${rows([
+        ['RUN AUTHORITY', 'Explicit permission after the owner records the run'],
+        ['CHANGE', 'Separate exact-plan approval'], ['REVIEW', 'Validated candidate decision'],
+        ['EXPORT', 'Separate destination and confirmation'],
+      ])}</section><p class="cw-quiet">A model name or profile presence alone does not qualify inference.</p></aside></div>
+      <div class="cw-actions"><span class="cw-small">Starting creates a pending run; it does not grant execution.</span>${button('Start pending wash', 'start', 'cw-primary', s.busy || s.owner?.running === true)}</div>`;
+}
+
+function runs(ctx: ViewContext): string {
+  const { state: s, historyQuery, historyFilter } = ctx;
+  const list = s.history.filter(item =>
+    (historyFilter === 'all' || (historyFilter === 'terminal') === (item.stage === 'TERMINAL')) &&
+    `${item.run_id} ${item.source_label} ${item.stage} ${item.outcome ?? ''}`.toLowerCase().includes(historyQuery.toLowerCase()));
+  const listing = s.loading && !s.history.length ? '<p role="status">Loading verified runs…</p>' : !list.length
+    ? '<div class="cw-state-box"><h2>No matching retained runs</h2><p>Start a wash or change the filter.</p></div>'
+    : `<div class="cw-live-list">${list.map(item => `<article><span class="cw-caps">${escape(item.mode)} · ${escape(item.stage)}</span><h2>${escape(item.source_label)}</h2>
+      <p class="cw-mono">${escape(item.run_id)}</p><p>${escape(item.outcome ?? 'In progress')} · checkpoint ${escape(item.checkpoint.sequence)}</p>
+      <button class="cw-button" type="button" data-run="${escape(item.run_id)}">Open verified run</button></article>`).join('')}</div>`;
+  return header('RUNS / RETAINED HISTORY', 'Run history', 'Read verified local attempts; opening a row never resumes execution.') +
+    `<section class="cw-panel"><div class="cw-history-controls"><label class="cw-field">Search<input class="cw-input" id="historyQuery" type="search" value="${escape(historyQuery)}" placeholder="Run ID or source"></label>
+      <label class="cw-field">Status<select class="cw-select" id="historyFilter"><option value="all" ${historyFilter === 'all' ? 'selected' : ''}>All</option><option value="active" ${historyFilter === 'active' ? 'selected' : ''}>Active</option><option value="terminal" ${historyFilter === 'terminal' ? 'selected' : ''}>Terminal</option></select></label></div>
+      <div class="cw-section-gap">${listing}</div></section><div class="cw-actions">${button('Verify an exported bundle', 'verify')}${button('New wash', 'wash', 'cw-primary')}</div>`;
+}
+
+function detail(ctx: ViewContext): string {
+  const { state: s } = ctx; const run = selected(s);
+  if (!run) return header('RUNS / DETAIL', 'Run unavailable', 'Select a verified run from history.');
+  return header('RUNS / DETAIL', 'Run detail', 'Current verified run projection and authority state.') +
+    (run.quarantined ? '<div class="cw-callout cw-error">This retained run is quarantined. Do not use it as a verified result.</div>' : '') +
+    `<div class="cw-columns"><section class="cw-panel"><h2>${escape(run.source_label)}</h2>${runRows(run)}</section>
+    <aside class="cw-aside"><section class="cw-panel"><h2>Authority</h2>${rows([
+      ['AVAILABLE GATES', run.allowed_gates.join(', ') || 'None'],
+      ['PREDECESSOR', run.predecessor_run_id ?? 'None'],
+      ['PLAN', s.plan?.plan_ref.record_hash ?? 'Unavailable'],
+      ['CANDIDATE', s.candidate?.candidate_artifact_hash ?? 'Unavailable'],
+    ])}</section></aside></div>${controls(s)}<div class="cw-actions">${button('Back to history', 'runs')}${button('Refresh verified view', 'refresh')}</div>`;
+}
+
+function monitor(ctx: ViewContext): string {
+  const { state: s } = ctx; const run = selected(s);
+  if (!run) return header('WASH / CURRENT RUN', 'Waiting for a run', 'No active run is available yet.') + button('Refresh', 'refresh');
+  return header('WASH / CURRENT RUN', 'Run monitor', 'Only the current native owner may admit a gate decision.') +
+    `<section class="cw-panel"><span class="cw-caps">${escape(run.run_id)}</span><h2>${escape(run.source_label)}</h2>
+      ${runRows(run)}</section>${controls(s)}<div class="cw-actions">${button('Run history', 'runs')}${button('Refresh verified view', 'refresh')}</div>`;
+}
+
+function proposalList(plan: Plan, index: number): string {
+  const choice = plan.proposals[index] ?? plan.proposals[0];
+  if (!choice) return '<div class="cw-state-box">This plan records no text replacements. Review its hashes and limitations.</div>';
+  const tabs = plan.proposals.map((item, i) => `<button type="button" class="cw-button" data-proposal="${i}" aria-pressed="${i === index}">${escape(item.path)}</button>`).join('');
+  const withheld = choice.withheld_reason ? `<p class="cw-error">Text withheld: ${escape(choice.withheld_reason)}. Verify the record before approving.</p>` : '';
+  const pane = (label: string, value: string | null, hash: string) => `<section><span class="cw-caps">${label} · ${escape(hash)}</span>
+    ${value === null ? '<pre class="cw-withheld">Text unavailable. Compare the recorded hashes and limitations.</pre>' : `<pre>${escape(value)}</pre>`}</section>`;
+  return `<div class="cw-files">${tabs}</div><section class="cw-panel"><h2>${escape(choice.path)} · ${escape(choice.action)}</h2>
+    ${rows([['PROPOSAL', choice.proposal_id], ['FINDINGS', String(choice.finding_refs.length)]])}${withheld}
+    <div class="cw-live-diff">${pane('BEFORE', choice.before_utf8, choice.before_hash)}${pane('AFTER', choice.after_utf8, choice.after_hash)}</div></section>`;
+}
+
+function plan(ctx: ViewContext): string {
+  const { state: s } = ctx; const item = s.plan; const run = selected(s);
+  if (!item || !run) return header('WASH / PLAN', 'Plan unavailable', 'Refresh the run before viewing a decision.') + button('Refresh', 'refresh');
+  const withheld = item.proposals.some(p => p.before_utf8 === null || p.after_utf8 === null);
+  return header('WASH / PLAN DECISION', 'Review the plan', 'Approve the complete recorded replacement plan only after checking every proposal.') +
+    `<section class="cw-panel"><h2>Exact plan binding</h2>${rows([
+      ['RUN', item.run_id], ['PLAN', item.plan_ref.record_hash], ['POLICY', item.policy_ref.record_hash],
+      ['INPUT', item.input_artifact_hash], ['EXPECTED OUTPUT', item.expected_output_artifact_hash],
+      ['PROPOSALS', String(item.proposals.length)], ['MODEL CALLS', String(item.model_call_refs.length)],
+    ])}</section><div class="cw-section-gap">${proposalList(item, ctx.proposalIndex)}</div>${limitations(item.limitations)}
+    ${withheld ? '<div class="cw-callout cw-error">Some replacement text is withheld or unavailable. This screen cannot authorize a blind plan.</div>' : ''}
+    <div class="cw-actions">${button('Back to run', 'monitor')}${button('Approve complete plan', 'approve-plan', 'cw-primary', !has(run, 'CHANGE') || s.busy || withheld)}</div>`;
+}
+
+function review(ctx: ViewContext): string {
+  const { state: s } = ctx; const item: Candidate | null = s.candidate; const run = selected(s);
+  if (!item || !run) return header('WASH / CANDIDATE', 'Candidate unavailable', 'A validated candidate is required.') + button('Refresh', 'refresh');
+  const withheld = item.plan.proposals.some(p => p.before_utf8 === null || p.after_utf8 === null);
+  return header('WASH / CANDIDATE DECISION', 'Review the candidate', 'Review the recorded changes and validation references before deciding.') +
+    `<section class="cw-panel"><h2>Candidate evidence</h2>${rows([
+      ['RUN', item.run_id], ['CANDIDATE', item.candidate_artifact_hash],
+      ['PLAN', item.plan.plan_ref.record_hash], ['VALIDATION RECORDS', String(item.validation_refs.length)],
+      ['REVIEW RECORD', item.review_ref?.record_hash ?? 'Not yet recorded'],
+    ])}</section><div class="cw-section-gap">${proposalList(item.plan, ctx.proposalIndex)}</div>${limitations(item.limitations)}
+    ${withheld ? '<div class="cw-callout cw-error">Some replacement text is unavailable. This screen cannot approve an unseen candidate.</div>' : ''}
+    <div class="cw-actions"><div class="cw-buttons">${button('Back to run', 'monitor')}${button('Reject candidate', 'reject', 'cw-ghost cw-danger', !has(run, 'REVIEW') || s.busy)}
+      ${button('Request rework', 'rework', 'cw-ghost', !has(run, 'REVIEW') || s.busy)}</div>
+      ${button('Approve candidate for export', 'approve-candidate', 'cw-primary', !has(run, 'REVIEW') || s.busy || withheld)}</div>`;
+}
+
+function exportScreen(ctx: ViewContext): string {
+  const { state: s, draft } = ctx; const item = s.candidate; const run = selected(s);
+  if (!item || !run) return header('WASH / EXPORT', 'Export unavailable', 'A reviewed candidate is required.') + button('Refresh', 'refresh');
+  return header('WASH / EXPORT DECISION', 'Export the candidate', 'Choose a new absolute directory and confirm this publication separately.') +
+    `<div class="cw-columns"><section class="cw-panel"><h2>New destination</h2>
+      <label class="cw-field">Output directory<input class="cw-input cw-mono" id="destination" value="${escape(draft.destination)}" placeholder="/home/me/exports/project-washed" spellcheck="false"></label>
+      <p class="cw-note">Source, evidence and receipt are published together. The original workspace stays unchanged.</p></section>
+      <aside class="cw-aside"><section class="cw-panel"><span class="cw-caps">Exact candidate</span>${rows([
+        ['RUN', run.run_id], ['CANDIDATE', item.candidate_artifact_hash],
+        ['REVIEW', item.review_ref?.record_hash ?? 'Review record unavailable'],
+      ])}</section></aside></div>${limitations(item.limitations)}
+      <div class="cw-actions">${button('Back to run', 'monitor')}${button('Confirm export destination', 'export-decision', 'cw-primary', !has(run, 'EXPORT') || s.busy || !item.review_ref)}</div>`;
+}
+
+function verify(ctx: ViewContext): string {
+  const { state: s, draft } = ctx; const view = s.verification;
+  return header('EVIDENCE / VERIFICATION', 'Verify a bundle', 'Verify an exported source/evidence bundle from an absolute path.') +
+    `<section class="cw-panel"><label class="cw-field">Bundle directory<input class="cw-input cw-mono" id="verifyPath" value="${escape(draft.verifyPath)}" placeholder="/home/me/exports/project-washed" spellcheck="false"></label>
+      <div class="cw-controls">${button('Verify local bundle', 'verify-bundle', 'cw-primary', s.busy)}</div></section>` +
+    (view ? `<section class="cw-panel cw-section-gap"><h2>Recorded verification</h2>${rows([
+      ['PATH', s.verificationPath ?? ''], ['SOURCE VERIFIED', String(view.source_verified)],
+      ['RECEIPT VERIFIED', String(view.receipt_verified)], ['RECORD CONSISTENCY', String(view.record_consistency)],
+      ['FULL HISTORY REPLAYABLE', String(view.full_history_replayable)],
+      ['OUTPUT ARTIFACT', view.output_artifact_hash], ['MANIFEST', view.manifest_ref.record_hash],
+      ['RECEIPT', view.receipt_ref?.record_hash ?? 'Not present'],
+    ])}</section>${limitations(view.limitations)}` : '');
+}
+
+function setup(s: Snapshot): string {
+  const readiness = s.readiness;
+  return header('SETUP / RUNTIME', 'Runtime setup', 'Read local installation status without assuming model qualification.') +
+    `<div class="cw-columns"><section class="cw-panel"><h2>Observed readiness</h2>${rows([
+      ['RUNNER PROFILE', readiness?.installed_runner_profile ?? 'Not installed'],
+      ['MODEL COUNT', readiness?.installed_model_count ?? 'Unavailable'],
+      ['QUALIFICATION', readiness?.qualification ?? 'Unavailable'],
+      ['OWNER', s.owner?.status ?? 'Unavailable'],
+    ])}</section><aside class="cw-aside"><section class="cw-panel"><h2>Setup boundary</h2>
+      <p class="cw-note">Use the CLI to install and qualify a pinned runner or local model. An installed profile is not automatically measured.</p>
+      <p class="cw-note cw-mono">codewash doctor --profile PROFILE<br>codewash qualify --profile PROFILE</p></section></aside></div>
+      ${limitations(readiness?.limitations ?? [])}<div class="cw-actions">${button('Refresh readiness', 'refresh')}${button('New wash', 'wash', 'cw-primary')}</div>`;
+}
+
+function settings(s: Snapshot): string {
+  const selectedTheme = s.preferences?.theme ?? 'system';
+  return header('SETTINGS / APPEARANCE', 'Preferences', 'Native presentation settings are stored privately on this device.') +
+    `<section class="cw-panel"><h2>Theme</h2><div class="cw-controls">${(['dark', 'light', 'system'] as const).map(theme =>
+      `<button type="button" class="cw-button" data-theme-choice="${theme}" aria-pressed="${selectedTheme === theme}" ${s.busy ? 'disabled' : ''}>${theme.charAt(0).toUpperCase() + theme.slice(1)}</button>`).join('')}</div>
+      <p class="cw-note">Text and surfaces follow the selected palette. System follows the device theme.</p></section>
+      <section class="cw-panel cw-section-gap"><h2>Navigation</h2><p class="cw-note">Collapse the sidebar to CodeWash outline icons. The toggle stays beside the name.</p>
+      ${button(s.preferences?.sidebar_collapsed ? 'Expand sidebar' : 'Collapse sidebar', 'toggle-sidebar')}</section>`;
+}
+
+export function renderApp(ctx: ViewContext): string {
+  const { state: s, screen } = ctx;
+  const active = screen === 'runs' || screen === 'detail' || screen === 'verify' ? 'runs' :
+    screen === 'setup' ? 'setup' : screen === 'settings' ? 'settings' : 'wash';
+  const nav = (['wash', 'runs', 'setup', 'settings'] as const).map(key =>
+    `<button type="button" data-action="${key}" aria-label="${key}" ${active === key ? 'aria-current="page"' : ''}>${icon(key)}<span class="cw-nav-label">${key === 'wash' ? 'Wash' : key === 'runs' ? 'Runs' : key === 'setup' ? 'Setup' : 'Settings'}</span></button>`).join('');
+  const label: Record<Screen, string> = { wash: 'New wash', runs: 'Run history', setup: 'Runtime setup',
+    settings: 'Preferences', monitor: 'Run monitor', plan: 'Plan review', review: 'Candidate review',
+    export: 'Export', detail: 'Run detail', verify: 'Bundle verification' };
+  const body = { wash: () => wash(ctx), runs: () => runs(ctx), setup: () => setup(s),
+    settings: () => settings(s), monitor: () => monitor(ctx), plan: () => plan(ctx),
+    review: () => review(ctx), export: () => exportScreen(ctx), detail: () => detail(ctx),
+    verify: () => verify(ctx) }[screen]();
+  return `<div class="cw-shell"><aside class="cw-sidebar"><div class="cw-sidebar-head"><button type="button" class="cw-toggle" data-action="toggle-sidebar"
+      aria-label="${s.preferences?.sidebar_collapsed ? 'Expand sidebar' : 'Collapse sidebar'}" aria-controls="cw-nav" aria-expanded="${!s.preferences?.sidebar_collapsed}" title="${s.preferences?.sidebar_collapsed ? 'Expand sidebar' : 'Collapse sidebar'}">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14v16H5zM9 4v16M12 9h5M12 13h5"/></svg></button>
+      <strong class="cw-brand">Code<span>Wash</span></strong></div><div class="cw-edition">LOCAL DESKTOP</div>
+      <nav id="cw-nav" class="cw-nav" aria-label="CodeWash navigation">${nav}</nav>
+      <div class="cw-sidebottom"><span>VERIFIED LOCAL STATE</span><span>${escape(s.owner?.status ?? 'OWNER UNAVAILABLE')}</span></div></aside>
+      <div class="cw-work"><header class="cw-topbar"><div>Workspace <span aria-hidden="true">/</span> <strong>${label[screen]}</strong></div>
+      <span class="cw-badge">DEVELOPMENT BUILD</span></header><main class="cw-main" id="cw-main">
+      ${s.error ? `<div class="cw-callout cw-error" role="alert"><strong>Native operation unavailable</strong><p>${escape(s.error)}</p></div>` : ''}
+      ${s.notice ? `<div class="cw-callout" role="status"><p>${escape(s.notice)}</p></div>` : ''}
+      ${body}</main></div></div>`;
+}

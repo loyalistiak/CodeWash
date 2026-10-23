@@ -1,39 +1,213 @@
-// F158: Transitional live shell. The full reviewed screen system is wired in later files.
-import { initialize, refresh, setTheme, subscribe, toggleSidebar } from './state';
+// F158: Native desktop controller. Every effect goes through the verified Rust bridge.
+import './styles.css';
+import type { Binding, Decision, Gate, RunView } from './bridge';
+import { blankDraft, escape, renderApp, type Draft, type Screen } from './screens';
+import { decide, initialize, reconcile, refresh, selectRun, setTheme, snapshot, startWash,
+  subscribe, toggleSidebar, verifyBundle } from './state';
 
-const root = document.querySelector<HTMLElement>('#app');
+const root = document.querySelector<HTMLElement>('#codewash-preview');
 if (!root) throw Error('CodeWash root is missing');
-root.innerHTML = `<header><button id="sidebar" aria-label="Toggle sidebar" aria-controls="navigation" title="Toggle sidebar">CW</button><strong>CodeWash</strong><span class="spacer"></span><button id="theme" type="button">Theme</button></header>
-  <div class="layout"><nav id="navigation" aria-label="CodeWash navigation"><span>Workspace</span><span>Runs</span><span>Evidence</span><span>Settings</span></nav>
-  <section><p class="eyebrow">LOCAL SYSTEM</p><h1>CodeWash</h1><p class="intro">Source, decisions, validation and provenance in one local flow.</p>
-    <div class="cards"><article><h2>Engine readiness</h2><p id="readiness">Loading verified state…</p></article>
-    <article><h2>Owner</h2><p id="owner">Checking owner…</p></article>
-    <article><h2>Run history</h2><p id="history">Checking journal…</p></article></div>
-    <p id="error" role="alert"></p><button id="refresh" type="button">Refresh state</button>
-    <p class="footnote">Decisions require the current run binding. Progress alone cannot authorize a change.</p>
-  </section></div>`;
-const element = (id: string) => {
-  const found = document.getElementById(id); if (!found) throw Error(`Missing ${id}`); return found;
-};
-element('refresh').addEventListener('click', () => { void refresh(); });
-element('theme').addEventListener('click', () => {
-  const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
-  void setTheme(next).catch((error: unknown) => { element('error').textContent = String(error); });
+const mount: HTMLElement = root;
+root.innerHTML = '<div id="cw-shell"></div><dialog class="cw-modal" id="cw-dialog" aria-labelledby="cw-dialog-title"></dialog>';
+const shell = root.querySelector<HTMLElement>('#cw-shell')!;
+const dialog = root.querySelector<HTMLDialogElement>('#cw-dialog')!;
+const prefersDark = matchMedia('(prefers-color-scheme: dark)');
+const draft: Draft = { ...blankDraft };
+let screen: Screen = 'runs';
+let proposalIndex = 0;
+let historyQuery = '';
+let historyFilter: 'all' | 'active' | 'terminal' = 'all';
+let formError: string | null = null;
+let confirmation: (() => Promise<void>) | null = null;
+const draftKeys = new Set<keyof Draft>(Object.keys(draft) as (keyof Draft)[]);
+
+function render(): void {
+  const s = snapshot();
+  const theme = s.preferences?.theme ?? 'system';
+  mount.dataset.theme = theme === 'system' ? (prefersDark.matches ? 'dark' : 'light') : theme;
+  mount.dataset.sidebarCollapsed = String(s.preferences?.sidebar_collapsed ?? false);
+  const focused = document.activeElement;
+  const focusId = focused instanceof HTMLInputElement || focused instanceof HTMLTextAreaElement || focused instanceof HTMLSelectElement
+    ? focused.id : null;
+  const selection: [number | null, number | null] | null = focused instanceof HTMLInputElement || focused instanceof HTMLTextAreaElement
+    ? [focused.selectionStart, focused.selectionEnd] : null;
+  const mainScroll = shell.querySelector('.cw-work')?.scrollTop ?? 0;
+  shell.innerHTML = renderApp({ screen, state: s, draft, proposalIndex, historyQuery, historyFilter });
+  if (formError) shell.querySelector('#cw-main')?.insertAdjacentHTML('afterbegin',
+    `<div class="cw-callout cw-error" role="alert"><p>${escape(formError)}</p></div>`);
+  if (focusId) {
+    const next = shell.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(`#${focusId}`);
+    if (next) {
+      next.focus({ preventScroll: true });
+      if (selection && selection[0] !== null && selection[1] !== null && next instanceof HTMLInputElement && next.type !== 'search') {
+        next.setSelectionRange(selection[0], selection[1]);
+      }
+      if (selection && selection[0] !== null && selection[1] !== null && next instanceof HTMLTextAreaElement) {
+        next.setSelectionRange(selection[0], selection[1]);
+      }
+    }
+  }
+  const work = shell.querySelector('.cw-work');
+  if (work) work.scrollTop = mainScroll;
+}
+
+function go(destination: Screen): void { screen = destination; formError = null; proposalIndex = 0; render(); }
+function fail(message: string): void { formError = message; render(); }
+function lines(value: string): string[] { return value.split(/\r?\n/).map(item => item.trim()).filter(Boolean); }
+function absolute(path: string): boolean { return path.startsWith('/') && path.trim() !== '/'; }
+function confirm(title: string, description: string, details: [string, string][], label: string,
+  execute: () => Promise<void>): void {
+  confirmation = execute;
+  dialog.innerHTML = `<span class="cw-caps">EXPLICIT LOCAL DECISION</span><h2 id="cw-dialog-title">${escape(title)}</h2>
+    <p>${escape(description)}</p><dl class="cw-summary">${details.map(([name, value]) =>
+      `<div><dt>${escape(name)}</dt><dd>${escape(value)}</dd></div>`).join('')}</dl>
+    <div class="cw-actions"><button type="button" class="cw-button" data-confirm="back">Back</button>
+    <button type="button" class="cw-button cw-primary" data-confirm="submit">${escape(label)}</button></div>`;
+  dialog.showModal();
+}
+
+function bound(gate: Gate): { run: RunView; binding: Binding } | null {
+  const s = snapshot();
+  const run = s.selected;
+  if (!run || !run.owner_online || !run.allowed_gates.includes(gate) || !run.binding) {
+    fail('The current run has no verified binding for this decision. Refresh it first.');
+    return null;
+  }
+  return { run, binding: structuredClone(run.binding) };
+}
+
+function gateDetails(run: RunView, binding: Binding): [string, string][] {
+  return [ ['RUN', run.run_id], ['STAGE', binding.stage],
+    ['POLICY', binding.policy_ref.record_hash],
+    ['CHECKPOINT', binding.checkpoint?.event_hash ?? 'Not recorded'],
+    ['ARTIFACT', binding.artifact_hash ?? 'Not recorded'],
+    ['PLAN', binding.plan_ref?.record_hash ?? 'Not recorded'],
+    ['REVIEW', binding.review_ref?.record_hash ?? 'Not recorded'] ];
+}
+
+function gate(gateName: Gate, decision: Decision, title: string, description: string,
+  extra: [string, string][] = [], destination: Screen = 'monitor'): void {
+  const v = bound(gateName);
+  if (!v) return;
+  confirm(title, description, [...gateDetails(v.run, v.binding), ...extra], title, async () => {
+    await decide(v.run.run_id, v.binding, decision);
+    if (!snapshot().error) go(destination);
+  });
+}
+
+async function interact(action: string): Promise<void> {
+  const s = snapshot();
+  if (s.busy) return;
+  if (['wash', 'runs', 'setup', 'settings', 'monitor', 'detail', 'verify'].includes(action)) {
+    go(action as Screen); return;
+  }
+  if (action === 'toggle-sidebar') { await toggleSidebar(); return; }
+  if (action === 'refresh') { await refresh(); return; }
+  if (action === 'start') {
+    const source = draft.source.trim(), policy = draft.policy.trim();
+    if (!absolute(source)) { fail('Choose an absolute source directory.'); return; }
+    if (!/^[A-Za-z0-9._][A-Za-z0-9._-]{0,127}$/.test(policy)) { fail('Enter a registered policy name.'); return; }
+    const refactor = draft.refactor.trim();
+    const targets = lines(draft.targets), contexts = lines(draft.contexts);
+    if ((targets.length || contexts.length) && !refactor) { fail('Model target and context paths require a refactoring instruction.'); return; }
+    const request = { source, policy, include: lines(draft.include), exclude: lines(draft.exclude),
+      ...(refactor ? { refactor } : {}), targets, contexts };
+    confirm('Start pending wash', 'This creates a run with no execution grant. Authorize the recorded run separately.',
+      [['SOURCE', source], ['POLICY', policy], ['INCLUDE', request.include.join(', ') || 'Default'],
+        ['EXCLUDE', request.exclude.join(', ') || 'None'], ['MODEL INSTRUCTION', refactor || 'None']],
+      'Start pending wash', async () => { await startWash(request); if (!snapshot().error) go('monitor'); });
+    return;
+  }
+  if (action === 'authorize') {
+    gate('RUN', { kind: 'AUTHORIZE_RUN' }, 'Authorize run',
+      'Allow the owner to capture and analyze the recorded source under this policy. Changes still require a separate plan decision.');
+    return;
+  }
+  if (action === 'plan' || action === 'review' || action === 'export') { go(action); return; }
+  if (action === 'approve-plan') {
+    if (!s.plan) { fail('No verified plan is available.'); return; }
+    if (s.plan.proposals.some(p => p.before_utf8 === null || p.after_utf8 === null)) {
+      fail('This screen cannot approve a plan with withheld replacement text.'); return;
+    }
+    gate('CHANGE', { kind: 'APPROVE_CHANGE' }, 'Approve complete plan',
+      'Approve the whole recorded plan. Candidate validation follows; this is not candidate review.',
+      [['PROPOSALS', String(s.plan.proposals.length)], ['EXPECTED OUTPUT', s.plan.expected_output_artifact_hash]]);
+    return;
+  }
+  if (['approve-candidate', 'rework', 'reject'].includes(action)) {
+    if (!s.candidate) { fail('No validated candidate is available.'); return; }
+    if (action === 'approve-candidate' && s.candidate.plan.proposals.some(p =>
+      p.before_utf8 === null || p.after_utf8 === null)) {
+      fail('This screen cannot approve a candidate with withheld replacement text.'); return;
+    }
+    const outcome = action === 'approve-candidate' ? 'APPROVE_EXPORT' : action === 'rework' ? 'REWORK' : 'REJECT';
+    gate('REVIEW', { kind: 'REVIEW', decision: outcome },
+      action === 'approve-candidate' ? 'Approve candidate' : action === 'rework' ? 'Request rework' : 'Reject candidate',
+      'This decision binds the validated candidate and its recorded limitations.',
+      [['CANDIDATE', s.candidate.candidate_artifact_hash], ['VALIDATION RECORDS', String(s.candidate.validation_refs.length)]]);
+    return;
+  }
+  if (action === 'export-decision') {
+    const destination = draft.destination.trim();
+    if (!absolute(destination)) { fail('Choose a new absolute export destination.'); return; }
+    if (!s.candidate?.review_ref) { fail('A recorded candidate review is required.'); return; }
+    gate('EXPORT', { kind: 'EXPORT', destination }, 'Confirm export',
+      'Publish the exact reviewed candidate and its evidence at this new destination.',
+      [['DESTINATION', destination], ['CANDIDATE', s.candidate.candidate_artifact_hash]], 'monitor');
+    return;
+  }
+  if (action === 'cancel') {
+    gate('CANCEL', { kind: 'CANCEL' }, 'Cancel run', 'Close this live run without approving a change or export.');
+    return;
+  }
+  if (action === 'reconcile') {
+    if (!s.selected) { fail('Select a retained run to reconcile.'); return; }
+    await reconcile(s.selected.run_id);
+    return;
+  }
+  if (action === 'verify-bundle') {
+    const path = draft.verifyPath.trim();
+    if (!absolute(path)) { fail('Choose an absolute bundle directory.'); return; }
+    await verifyBundle(path);
+    return;
+  }
+}
+
+root.addEventListener('input', event => {
+  const target = event.target;
+  if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
+    if (draftKeys.has(target.id as keyof Draft)) draft[target.id as keyof Draft] = target.value;
+    if (target.id === 'historyQuery') { historyQuery = target.value; render(); }
+  }
 });
-element('sidebar').addEventListener('click', () => {
-  void toggleSidebar().catch((error: unknown) => { element('error').textContent = String(error); });
+root.addEventListener('change', event => {
+  const target = event.target;
+  if (target instanceof HTMLSelectElement && target.id === 'historyFilter') {
+    historyFilter = target.value as 'all' | 'active' | 'terminal'; render();
+  }
 });
-subscribe(snapshot => {
-  const theme = snapshot.preferences?.theme ?? 'system';
-  document.documentElement.dataset.theme = theme;
-  document.documentElement.dataset.sidebar = snapshot.preferences?.sidebar_collapsed ? 'closed' : 'open';
-  element('sidebar').setAttribute('aria-expanded', snapshot.preferences?.sidebar_collapsed ? 'false' : 'true');
-  element('theme').textContent = `Theme: ${theme}`;
-  element('owner').textContent = snapshot.loading ? 'Checking owner…' : snapshot.owner?.status ?? 'Unavailable';
-  element('readiness').textContent = snapshot.loading ? 'Loading verified state…' :
-    snapshot.readiness ? `${snapshot.readiness.qualification} · ${snapshot.readiness.installed_model_count} local model(s)` : 'Unavailable';
-  element('history').textContent = snapshot.loading ? 'Checking journal…' :
-    `${snapshot.history.length} recorded run(s)${snapshot.selected ? ` · active ${snapshot.selected.stage}` : ''}`;
-  element('error').textContent = snapshot.error ?? '';
+root.addEventListener('click', event => {
+  const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button');
+  if (!button || !root.contains(button) || button.disabled) return;
+  if (button.dataset.confirm === 'back') { confirmation = null; dialog.close(); return; }
+  if (button.dataset.confirm === 'submit') {
+    const execute = confirmation;
+    confirmation = null;
+    button.disabled = true;
+    void (async () => { try { if (execute) await execute(); }
+      catch (error) { fail(error instanceof Error ? error.message : 'Native operation failed'); }
+      finally { dialog.close(); } })();
+    return;
+  }
+  if (button.dataset.themeChoice) { void setTheme(button.dataset.themeChoice as 'dark' | 'light' | 'system'); return; }
+  if (button.dataset.proposal !== undefined) { proposalIndex = Number(button.dataset.proposal); render(); return; }
+  if (button.dataset.run) {
+    void selectRun(button.dataset.run).then(() => go('detail')).catch(error => fail(String(error)));
+    return;
+  }
+  if (button.dataset.action) void interact(button.dataset.action).catch(error => fail(String(error)));
 });
-void initialize().catch((error: unknown) => { element('error').textContent = String(error); });
+dialog.addEventListener('close', () => { confirmation = null; });
+prefersDark.addEventListener('change', () => { if (snapshot().preferences?.theme === 'system') render(); });
+subscribe(render);
+void initialize().catch(error => fail(error instanceof Error ? error.message : 'Native initialization failed'));

@@ -23,9 +23,11 @@ target/debug/codewash --help
 
 The Linux native desktop integration slice lives in `desktop/`. It keeps the
 existing CLI as the sole foreground owner sidecar and routes typed requests to
-the Rust UI bridge. The current webview exposes verified readiness, owner
-status, run history and presentation settings. The full setup, wash, review,
-export and recovery screens remain under implementation. Build the real CLI
+the Rust UI bridge. The webview displays native readiness, run history, plan
+and candidate text when available, and separate run, change, review and export
+decisions bound to the current verified view. It can start a pending wash and
+verify an exported bundle. Local setup still uses the CLI, and the desktop
+does not provide a complete recovery workflow. Build the real CLI
 sidecar and check the host with the pinned Rust toolchain, Node dependencies
 and WebKitGTK 4.1 development packages installed:
 
@@ -40,6 +42,11 @@ Rust projection; it does not authorize a gate. A second desktop owner is
 blocked by a private local lease, and an interrupted owner requires inspection
 or recovery before another run. This integration slice is not a certified
 desktop release.
+
+The GitHub Actions `main` build retains a development Linux `.deb` artifact for
+14 days. Download it from the successful workflow run's **Artifacts** section;
+it requires Linux x86_64 and is not an Android or browser dashboard. The
+standalone UI design preview is illustrative; it does not run the engine.
 
 Install an explicitly provisioned runner bundle, inspect its readiness, and run the measured checker fixtures:
 
