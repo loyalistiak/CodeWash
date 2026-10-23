@@ -61,35 +61,173 @@ jobs:
         run: node --experimental-strip-types --test desktop/tests/screens.test.mjs
       - name: Build the development Linux desktop package
         run: cd desktop && npm run tauri -- build --bundles deb
-      - name: Launch first use desktop on a virtual Linux display
+      - name: Verify native first-use UI and capture WebView screenshots
         id: first_use
         run: |
-          sudo apt-get install -y xvfb xauth x11-utils scrot python3-pil
+          sudo apt-get install -y xvfb xauth python3-pil webkit2gtk-driver
+          cargo install tauri-driver --version 2.0.0 --locked
+          cat > "$RUNNER_TEMP/codewash-first-use.py" <<'PY'
+          import base64, json, os, sys, time, urllib.error, urllib.request
+          from io import BytesIO
+          from PIL import Image
+
+          base = 'http://127.0.0.1:4444'
+
+          def call(method, path, payload=None):
+              data = None if payload is None else json.dumps(payload).encode()
+              request = urllib.request.Request(
+                  base + path, data=data, method=method,
+                  headers={'Content-Type': 'application/json'})
+              try:
+                  with urllib.request.urlopen(request, timeout=90) as response:
+                      return json.load(response)
+              except urllib.error.HTTPError as error:
+                  print('WebDriver error:', error.code,
+                        error.read().decode(errors='replace')[:3000], flush=True)
+                  raise
+
+          for attempt in range(45):
+              try:
+                  call('GET', '/status')
+                  break
+              except urllib.error.URLError:
+                  time.sleep(1)
+          else:
+              raise RuntimeError('tauri-driver never became ready')
+
+          application = os.path.abspath(sys.argv[1])
+          light_path, dark_path = sys.argv[2:4]
+          reply = call('POST', '/session', {'capabilities': {'alwaysMatch': {
+              'tauri:options': {'application': application}}}})
+          session = reply.get('sessionId') or reply.get('value', {}).get('sessionId')
+          if not session:
+              raise RuntimeError('WebDriver did not return a session: ' + repr(reply)[:3000])
+
+          def execute(script):
+              return call('POST', f'/session/{session}/execute/sync',
+                          {'script': script, 'args': []}).get('value')
+
+          def wait_for(script, expected, label):
+              for attempt in range(30):
+                  value = execute(script)
+                  if value == expected:
+                      return
+                  time.sleep(1)
+              raise AssertionError(f'{label} did not become {expected!r}; last value: {value!r}')
+
+          def click(selector):
+              result = call('POST', f'/session/{session}/element',
+                            {'using': 'css selector', 'value': selector})
+              element = result.get('value', {}).get(
+                  'element-6066-11e4-a52e-4f735466cecf')
+              if not element:
+                  raise AssertionError(f'No WebDriver element found for {selector!r}: {result!r}')
+              call('POST', f'/session/{session}/element/{element}/click', {})
+
+          def state():
+              result = execute('''return (() => {
+                const root = document.querySelector("#codewash-preview");
+                const heading = root?.querySelector(".cw-heading h1");
+                return {
+                  title: document.title,
+                  ready: document.readyState,
+                  theme: root?.dataset.theme,
+                  background: root ? getComputedStyle(root).backgroundColor : null,
+                  text: heading ? getComputedStyle(heading).color : null,
+                  screen: document.querySelector(".cw-topbar strong")?.innerText,
+                  content: root?.innerText ?? "",
+                  navigation: [...(root?.querySelectorAll(".cw-nav-label") ?? [])].map(node => node.innerText.trim())
+                };
+              })()''')
+              return result
+
+          def verify_theme(theme, background, text):
+              current = state()
+              assert current['title'] == 'CodeWash', current
+              assert current['ready'] == 'complete', current
+              assert current['theme'] == theme, current
+              assert current['background'] == background, current
+              assert current['text'] == text, current
+              assert current['screen'] == 'Runtime setup', current
+              assert all(label in current['navigation']
+                         for label in ('Wash', 'Runs', 'Setup', 'Settings')), current
+              assert 'Observed readiness' in current['content'], current
+              assert 'Not installed' in current['content'], current
+              print(f'{theme} UI checks passed:', json.dumps({
+                  key: current[key] for key in
+                  ('screen', 'theme', 'background', 'text', 'navigation')}), flush=True)
+
+          def capture(path):
+              encoded = call('GET', f'/session/{session}/screenshot').get('value')
+              if not encoded:
+                  raise AssertionError('WebDriver returned no screenshot')
+              image_bytes = base64.b64decode(encoded, validate=True)
+              image = Image.open(BytesIO(image_bytes)).convert('RGB')
+              colors = image.getcolors(maxcolors=1000000)
+              distinct = len(colors) if colors is not None else 1000000
+              if distinct <= 32:
+                  raise AssertionError(
+                      f'WebView screenshot appears blank: {image.size}, {distinct} colors')
+              with open(path, 'wb') as output:
+                  output.write(image_bytes)
+              print(f'Captured {path}: {image.width}x{image.height}, {distinct}+ colors',
+                    flush=True)
+
+          try:
+              for attempt in range(30):
+                  current = state()
+                  if current and current['screen'] == 'Runtime setup':
+                      break
+                  time.sleep(1)
+              else:
+                  raise AssertionError('First-use Runtime setup screen did not load: ' + repr(current))
+              if 'cw-nav' not in call('GET', f'/session/{session}/source').get('value', ''):
+                  raise AssertionError('CodeWash navigation did not render')
+
+              click('.cw-nav button[data-action="settings"]')
+              wait_for('return document.querySelector(".cw-topbar strong")?.innerText',
+                       'Preferences', 'Preferences screen')
+              click('button[data-theme-choice="light"]')
+              wait_for('return document.querySelector("#codewash-preview")?.dataset.theme',
+                       'light', 'Light theme')
+              click('.cw-nav button[data-action="setup"]')
+              wait_for('return document.querySelector(".cw-topbar strong")?.innerText',
+                       'Runtime setup', 'Runtime setup screen')
+              verify_theme('light', 'rgb(237, 241, 242)', 'rgb(17, 25, 29)')
+              capture(light_path)
+
+              click('.cw-nav button[data-action="settings"]')
+              click('button[data-theme-choice="dark"]')
+              wait_for('return document.querySelector("#codewash-preview")?.dataset.theme',
+                       'dark', 'Dark theme')
+              click('.cw-nav button[data-action="setup"]')
+              wait_for('return document.querySelector(".cw-topbar strong")?.innerText',
+                       'Runtime setup', 'Runtime setup screen')
+              verify_theme('dark', 'rgb(16, 18, 20)', 'rgb(247, 250, 251)')
+              capture(dark_path)
+          finally:
+              call('DELETE', f'/session/{session}')
+
+          PY
           xvfb-run -a bash -euo pipefail -c '
             export CODEWASH_STATE_DIR="$(mktemp -d)"
             chmod 700 "$CODEWASH_STATE_DIR"
-            GDK_BACKEND=x11 LIBGL_ALWAYS_SOFTWARE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1 WEBKIT_DISABLE_COMPOSITING_MODE=1 desktop/src-tauri/target/release/codewash-desktop &
+            GDK_BACKEND=x11 LIBGL_ALWAYS_SOFTWARE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1 WEBKIT_DISABLE_COMPOSITING_MODE=1 "$HOME/.cargo/bin/tauri-driver" > "$RUNNER_TEMP/tauri-driver.log" 2>&1 &
             pid=$!
-            trap '\''kill "$pid" 2>/dev/null || true; rm -rf "$CODEWASH_STATE_DIR"'\'' EXIT
-            for attempt in $(seq 1 45); do
-              if xwininfo -root -tree | grep -F "CodeWash"; then
-                scrot desktop-first-use.png
-                if /usr/bin/python3 -c "from PIL import Image; import sys; sys.exit(Image.open(\"desktop-first-use.png\").getcolors(maxcolors=32) is not None)"; then
-                  exit 0
-                fi
-              fi
-              kill -0 "$pid" 2>/dev/null || exit 1
-              sleep 2
-            done
-            echo "Desktop window never painted UI content" >&2
-            exit 1
+            trap '\''kill "$pid" 2>/dev/null || true; rm -rf "$CODEWASH_STATE_DIR" '\'' EXIT
+            if ! /usr/bin/python3 "$RUNNER_TEMP/codewash-first-use.py" "$(pwd)/desktop/src-tauri/target/release/codewash-desktop" "$(pwd)/desktop-first-use-light.png" "$(pwd)/desktop-first-use-dark.png"; then
+              cat "$RUNNER_TEMP/tauri-driver.log"
+              exit 1
+            fi
           '
-      - name: Retain first use screenshot
+      - name: Retain first-use WebView screenshots
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: codewash-desktop-first-use-${{ github.run_id }}-${{ github.run_attempt }}
-          path: desktop-first-use.png
+          path: |
+            desktop-first-use-light.png
+            desktop-first-use-dark.png
           if-no-files-found: warn
           retention-days: 14
       - name: Retain the development Linux desktop package
@@ -100,65 +238,6 @@ jobs:
           path: desktop/src-tauri/target/release/bundle/deb/*.deb
           if-no-files-found: warn
           retention-days: 14
-      - name: Diagnose WebKit DOM after a blank first use capture
-        if: failure() && steps.first_use.outcome == 'failure'
-        run: |
-          sudo apt-get install -y webkit2gtk-driver
-          cargo install tauri-driver --version 2.0.0 --locked
-          cat > "$RUNNER_TEMP/codewash-dom.py" <<'PY'
-          import json, os, sys, time, urllib.error, urllib.request
-
-          base = 'http://127.0.0.1:4444'
-          def call(method, path, payload=None):
-              data = None if payload is None else json.dumps(payload).encode()
-              req = urllib.request.Request(base + path, data=data, method=method,
-                                           headers={'Content-Type': 'application/json'})
-              try:
-                  with urllib.request.urlopen(req, timeout=90) as response:
-                      return json.load(response)
-              except urllib.error.HTTPError as error:
-                  print('WebDriver error:', error.code, error.read().decode(errors='replace')[:3000], flush=True)
-                  raise
-
-          for attempt in range(30):
-              try:
-                  call('GET', '/status')
-                  break
-              except urllib.error.URLError:
-                  time.sleep(1)
-          else:
-              raise RuntimeError('tauri-driver never became ready')
-
-          application = os.path.abspath(sys.argv[1])
-          reply = call('POST', '/session', {'capabilities': {'alwaysMatch': {
-              'tauri:options': {'application': application}}}})
-          session = reply.get('sessionId') or reply.get('value', {}).get('sessionId')
-          if not session:
-              raise RuntimeError('WebDriver did not return a session: ' + repr(reply)[:3000])
-          try:
-              source = ''
-              for attempt in range(30):
-                  source = call('GET', f'/session/{session}/source').get('value', '')
-                  if 'cw-nav' in source:
-                      break
-                  time.sleep(1)
-              print('DOM source length:', len(source), 'has CodeWash navigation:', 'cw-nav' in source, flush=True)
-              print('DOM excerpt:', source[:3000], flush=True)
-              result = call('POST', f'/session/{session}/execute/sync', {'script':
-                  'return {url:location.href, ready:document.readyState, title:document.title, root:document.querySelector("#codewash-preview")?.innerText?.slice(0,500)}',
-                  'args': []})
-              print('Webview state:', repr(result)[:3000], flush=True)
-          finally:
-              call('DELETE', f'/session/{session}')
-          PY
-          xvfb-run -a bash -euo pipefail -c '
-            export CODEWASH_STATE_DIR="$(mktemp -d)"
-            chmod 700 "$CODEWASH_STATE_DIR"
-            LIBGL_ALWAYS_SOFTWARE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1 WEBKIT_DISABLE_COMPOSITING_MODE=1 "$HOME/.cargo/bin/tauri-driver" &
-            pid=$!
-            trap '\''kill "$pid" 2>/dev/null || true; rm -rf "$CODEWASH_STATE_DIR"'\'' EXIT
-            /usr/bin/python3 "$RUNNER_TEMP/codewash-dom.py" "$(pwd)/desktop/src-tauri/target/release/codewash-desktop"
-          '
 
   backend:
     name: Rust backend checks
