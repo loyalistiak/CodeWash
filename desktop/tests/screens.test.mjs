@@ -80,13 +80,20 @@ test('primary navigation exposes labeled keyboard controls and one current locat
   const { context } = fixture();
   context.screen = 'setup';
   const html = renderApp(context);
-  for (const action of ['wash', 'runs', 'setup', 'settings']) {
+  for (const action of ['wash', 'runs', 'setup']) {
     assert.match(html, new RegExp(`<button type="button" data-action="${action}" aria-label="${action}"`));
   }
+  assert.match(html, /<nav id="cw-nav" class="cw-nav" aria-label="Primary navigation">[\s\S]*data-action="setup"/);
+  assert.match(html, /<div class="cw-sidebar-utility"><nav id="cw-settings-nav" class="cw-nav cw-settings-nav" aria-label="Utility navigation">[\s\S]*data-action="settings" aria-label="settings" title="Settings"/);
+  assert.doesNotMatch(html.match(/<nav id="cw-nav"[\s\S]*?<\/nav>/)?.[0] ?? '', /data-action="settings"/);
   assert.equal((html.match(/aria-current="page"/g) ?? []).length, 1);
   assert.match(html, /data-action="setup" aria-label="setup" aria-current="page"/);
-  assert.match(html, /class="cw-toggle"[^>]*aria-label="Collapse sidebar"[^>]*aria-controls="cw-nav"/);
+  assert.match(html, /class="cw-toggle"[^>]*aria-label="Collapse sidebar"[^>]*aria-controls="cw-nav cw-settings-nav"/);
   assert.ok(html.includes('<h1 tabindex="-1">Runtime setup</h1>'));
+
+  context.screen = 'settings';
+  const settingsHtml = renderApp(context);
+  assert.match(settingsHtml, /<nav id="cw-settings-nav"[\s\S]*data-action="settings" aria-label="settings" title="Settings" aria-current="page"/);
 });
 
 test('offline run exposes checkpoint-bound recovery and only a terminal run can link a new attempt', () => {

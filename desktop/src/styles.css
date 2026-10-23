@@ -32,7 +32,7 @@ html, body { margin: 0; min-height: 100%; }
 #codewash-preview .cw-caps, #codewash-preview .cw-eyebrow { font-size:10px; letter-spacing:1.5px; text-transform:uppercase; color:var(--cw-accent); }
 #codewash-preview .cw-shell { display:grid; grid-template-columns:192px minmax(0,1fr); min-height:100vh; }
 #codewash-preview[data-sidebar-collapsed="true"] .cw-shell { grid-template-columns:72px minmax(0,1fr); }
-#codewash-preview .cw-sidebar { display:flex; flex-direction:column; min-width:0; padding:25px 13px 20px; border-right:1px solid var(--cw-line); }
+#codewash-preview .cw-sidebar { position:sticky; top:0; display:flex; flex-direction:column; min-width:0; height:100vh; min-height:100vh; padding:25px 13px 20px; border-right:1px solid var(--cw-line); overflow-y:auto; }
 #codewash-preview .cw-sidebar-head { display:flex; align-items:center; gap:8px; }
 #codewash-preview .cw-brand { font-size:23px; letter-spacing:-1.3px; white-space:nowrap; }
 #codewash-preview .cw-brand span { color:var(--cw-accent); }
@@ -40,11 +40,13 @@ html, body { margin: 0; min-height: 100%; }
 #codewash-preview .cw-toggle { flex:none; display:grid; place-items:center; width:32px; height:32px; border:1px solid var(--cw-line); border-radius:7px; color:var(--cw-text); background:transparent; }
 #codewash-preview .cw-toggle svg { width:17px; height:17px; fill:none; stroke:currentColor; stroke-width:1.5; stroke-linecap:round; stroke-linejoin:round; }
 #codewash-preview .cw-nav { display:grid; gap:7px; margin-top:40px; }
+#codewash-preview .cw-sidebar-utility { margin-top:auto; padding-top:14px; border-top:1px solid var(--cw-line); }
+#codewash-preview .cw-sidebar-utility .cw-nav { margin-top:0; }
 #codewash-preview .cw-nav button { display:flex; align-items:center; gap:12px; min-height:46px; padding:10px; border:1px solid transparent; border-radius:10px; background:transparent; color:var(--cw-muted); text-align:left; font-size:13px; }
 #codewash-preview .cw-nav button[aria-current="page"] { color:var(--cw-text); background:var(--cw-panel); border-color:var(--cw-line); }
 #codewash-preview .cw-nav button[aria-current="page"] svg { color:var(--cw-accent); }
 #codewash-preview .cw-icon { width:23px; height:23px; flex:none; fill:none; stroke:currentColor; stroke-width:1.5; stroke-linecap:round; stroke-linejoin:round; }
-#codewash-preview .cw-sidebottom { display:grid; gap:5px; margin-top:auto; padding:20px 9px 0; font-size:10px; letter-spacing:.7px; color:var(--cw-muted); overflow-wrap:anywhere; }
+#codewash-preview .cw-sidebottom { display:grid; gap:5px; margin-top:14px; padding:10px 9px 0; font-size:10px; letter-spacing:.7px; color:var(--cw-muted); overflow-wrap:anywhere; }
 #codewash-preview[data-sidebar-collapsed="true"] .cw-sidebar { align-items:center; padding-inline:8px; }
 #codewash-preview[data-sidebar-collapsed="true"] .cw-brand,
 #codewash-preview[data-sidebar-collapsed="true"] .cw-edition,
@@ -109,11 +111,14 @@ html, body { margin: 0; min-height: 100%; }
 }
 @media(max-width:680px) {
   #codewash-preview .cw-shell, #codewash-preview[data-sidebar-collapsed="true"] .cw-shell { display:block; }
-  #codewash-preview .cw-sidebar, #codewash-preview[data-sidebar-collapsed="true"] .cw-sidebar { display:block; padding:14px; border-right:0; border-bottom:1px solid var(--cw-line); }
+  #codewash-preview .cw-sidebar, #codewash-preview[data-sidebar-collapsed="true"] .cw-sidebar { position:static; display:block; height:auto; min-height:0; padding:14px; border-right:0; border-bottom:1px solid var(--cw-line); overflow:visible; }
   #codewash-preview .cw-edition, #codewash-preview[data-sidebar-collapsed="true"] .cw-edition { margin-left:42px; }
   #codewash-preview .cw-sidebottom { display:none; }
-  #codewash-preview .cw-nav { grid-template-columns:repeat(4,minmax(0,1fr)); gap:5px; margin-top:14px; }
+  #codewash-preview .cw-nav { grid-template-columns:repeat(3,minmax(0,1fr)); gap:5px; margin-top:14px; }
   #codewash-preview .cw-nav button { flex-direction:column; justify-content:center; gap:4px; padding:8px 2px; font-size:11px; }
+  #codewash-preview .cw-sidebar-utility { margin-top:10px; padding-top:8px; }
+  #codewash-preview .cw-sidebar-utility .cw-nav { display:flex; justify-content:flex-end; margin-top:0; }
+  #codewash-preview .cw-sidebar-utility .cw-nav button { flex-direction:row; min-height:40px; gap:8px; padding:8px 12px; }
   #codewash-preview[data-sidebar-collapsed="true"] .cw-brand { display:inline; }
   #codewash-preview[data-sidebar-collapsed="true"] .cw-nav-label { display:none; }
   #codewash-preview .cw-topbar { min-height:50px; padding:12px 16px; flex-wrap:wrap; }
