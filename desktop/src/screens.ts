@@ -54,7 +54,7 @@ const controls = (s: Snapshot) => {
   if (has(run, 'REVIEW')) buttons.push(button('Review candidate', 'review', 'cw-primary', s.busy || !s.candidate));
   if (has(run, 'EXPORT')) buttons.push(button('Review export', 'export', 'cw-primary', s.busy || !s.candidate));
   if (has(run, 'CANCEL')) buttons.push(button('Cancel run', 'cancel', 'cw-ghost cw-danger', s.busy));
-  if (run.pending_decision || s.reconciliationNeeded) {
+  if (run.owner_online && run.stage !== 'TERMINAL' && (run.pending_decision || s.reconciliationNeeded)) {
     buttons.push(button('Reconcile exact pending decision', 'reconcile', 'cw-ghost', s.busy));
   }
   if (!run.owner_online && run.stage !== 'TERMINAL' && !run.quarantined) {

@@ -87,6 +87,9 @@ test('offline run exposes checkpoint-bound recovery and only a terminal run can 
   assert.match(html, /data-action="recover-confirm"[^>]*>/);
   assert.doesNotMatch(html, /data-action="recover-confirm"[^>]*disabled/);
   assert.match(html, /does not erase that marker/);
+  context.screen = 'detail';
+  assert.doesNotMatch(renderApp(context), /data-action="reconcile"/);
+  context.screen = 'recovery';
   state.selected.quarantined = true;
   html = renderApp(context);
   assert.match(html, /data-action="recover-confirm"[^>]*disabled/);
@@ -94,5 +97,7 @@ test('offline run exposes checkpoint-bound recovery and only a terminal run can 
   assert.doesNotMatch(renderApp(context), /data-action="start-linked"/);
   state.selected.quarantined = false;
   state.selected.stage = 'TERMINAL';
-  assert.match(renderApp(context), /data-action="start-linked"/);
+  html = renderApp(context);
+  assert.match(html, /data-action="start-linked"/);
+  assert.doesNotMatch(html, /data-action="reconcile"/);
 });
