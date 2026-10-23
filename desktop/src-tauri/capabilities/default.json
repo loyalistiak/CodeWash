@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "One local CodeWash webview. Only application commands can perform effects.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

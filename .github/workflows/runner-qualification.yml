@@ -12,6 +12,8 @@ on:
       - 'packaging/runner/**'
       - 'packaging/model/**'
       - 'packaging/release.sh'
+      - 'packaging/desktop/**'
+      - 'desktop/**'
       - 'schemas/**'
       - 'README.md'
   pull_request:
@@ -24,12 +26,38 @@ on:
       - 'src/**'
       - 'tests/**'
       - 'schemas/**'
+      - 'packaging/desktop/**'
+      - 'desktop/**'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  desktop:
+    name: Linux native desktop build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Install native WebKitGTK prerequisites
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.12.0'
+      - name: Provision pinned Rust toolchain
+        run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+      - name: Build real CLI sidecar and check native host
+        run: bash packaging/desktop/build.sh --check
+      - name: Format native host
+        run: cargo fmt --manifest-path desktop/src-tauri/Cargo.toml --all -- --check
+      - name: Lint native host
+        run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+      - name: Native unit checks
+        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml --locked
+
   backend:
     name: Rust backend checks
     runs-on: ubuntu-24.04
