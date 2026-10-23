@@ -20,10 +20,10 @@ pub use crate::domain::{
     records::{ProposalAction, ReviewDecision},
 };
 pub use protocol::{
-    UI_VERSION, UiBinding, UiCandidateView, UiCode, UiData, UiDecision, UiDecisionStatus,
-    UiCleanupAction, UiFailure, UiGate, UiHistoryItem, UiModelCall, UiModelProfile,
-    UiOperation, UiOutcome, UiPlanView, UiPolicy, UiPolicyRule, UiProposal, UiReadiness,
-    UiReply, UiRequest, UiRunView, UiVerification,
+    UI_VERSION, UiBinding, UiCandidateView, UiCleanupAction, UiCode, UiData, UiDecision,
+    UiDecisionStatus, UiFailure, UiGate, UiHistoryItem, UiModelCall, UiModelProfile, UiOperation,
+    UiOutcome, UiPlanView, UiPolicy, UiPolicyRule, UiProposal, UiReadiness, UiReply, UiRequest,
+    UiRunView, UiVerification,
 };
 
 use std::{

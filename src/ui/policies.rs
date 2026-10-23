@@ -29,7 +29,10 @@ fn wire(value: &impl serde::Serialize) -> Result<String, UiFailure> {
     let value = serde_json::to_value(value)
         .map_err(|_| UiFailure::new(UiCode::InvalidEvidence, "Policy projection unavailable"))?;
     value.as_str().map(str::to_owned).ok_or_else(|| {
-        UiFailure::new(UiCode::InvalidEvidence, "Policy projection has an invalid enum")
+        UiFailure::new(
+            UiCode::InvalidEvidence,
+            "Policy projection has an invalid enum",
+        )
     })
 }
 
@@ -37,7 +40,11 @@ fn summary(config: PolicyConfiguration, models: &[UiModelProfile]) -> Result<UiP
     let serialized = serde_json::to_vec(&config)
         .map_err(|e| UiFailure::new(UiCode::InvalidEvidence, e.to_string()))?;
     let bytes = canonical_json(&serialized).map_err(failure)?;
-    let model_profile_id = config.model.profile.as_ref().map(|pin| pin.profile_id.clone());
+    let model_profile_id = config
+        .model
+        .profile
+        .as_ref()
+        .map(|pin| pin.profile_id.clone());
     let model_name = model_profile_id.as_ref().and_then(|id| {
         models
             .iter()

@@ -427,7 +427,10 @@ pub(crate) fn ui_policy_configs(
     let model_profiles = ui_model_profiles(&setup)?;
     let mut configs = vec![setup.policy];
     let directory = root.join("policies");
-    if !directory.try_exists().map_err(|_| invalid("policy registry unavailable"))? {
+    if !directory
+        .try_exists()
+        .map_err(|_| invalid("policy registry unavailable"))?
+    {
         return Ok((configs, model_profiles));
     }
     blobs::private_directory(&directory)?;
@@ -481,7 +484,9 @@ pub(crate) fn ui_create_policy(
             action,
             Action::Preserve | Action::Remove | Action::Block | Action::HumanReview
         ) {
-            return Err(invalid("policy cleanup action is not supported by the dashboard"));
+            return Err(invalid(
+                "policy cleanup action is not supported by the dashboard",
+            ));
         }
     }
     let mut setup = load(root)?;
@@ -493,14 +498,18 @@ pub(crate) fn ui_create_policy(
         match rule.rule_id.as_str() {
             "registered-markers" => {
                 if rule.matcher.category != RuleCategory::Finding(FindingCategory::ExplicitMarker) {
-                    return Err(invalid("registered marker policy rule has the wrong category"));
+                    return Err(invalid(
+                        "registered marker policy rule has the wrong category",
+                    ));
                 }
                 rule.action = marker_action;
                 marker_found = true;
             }
             "registered-metadata" => {
                 if rule.matcher.category != RuleCategory::Finding(FindingCategory::Metadata) {
-                    return Err(invalid("registered metadata policy rule has the wrong category"));
+                    return Err(invalid(
+                        "registered metadata policy rule has the wrong category",
+                    ));
                 }
                 rule.action = metadata_action;
                 metadata_found = true;
@@ -509,7 +518,9 @@ pub(crate) fn ui_create_policy(
         }
     }
     if !marker_found || !metadata_found {
-        return Err(invalid("base policy lacks the registered marker or metadata rule"));
+        return Err(invalid(
+            "base policy lacks the registered marker or metadata rule",
+        ));
     }
     if let Some(profile_id) = model_profile {
         let models = load_models(root, &mut setup.registry)?;
@@ -534,10 +545,18 @@ pub(crate) fn ui_create_policy(
     }
     config.validate()?;
     let destination = root.join("policies").join(format!("{name}.json"));
-    if destination.try_exists().map_err(|_| invalid("policy registry unavailable"))? {
-        return Err(invalid("policy name already exists; policies are immutable"));
+    if destination
+        .try_exists()
+        .map_err(|_| invalid("policy registry unavailable"))?
+    {
+        return Err(invalid(
+            "policy name already exists; policies are immutable",
+        ));
     }
-    save_new(&destination, &canonical_json(&serde_json::to_vec(&config)?)?)
+    save_new(
+        &destination,
+        &canonical_json(&serde_json::to_vec(&config)?)?,
+    )
 }
 fn policy(root: &Path, setup: &Setup, name: &str) -> Result<PolicyConfiguration, IdentityError> {
     if name == "approved-cleanup" {
