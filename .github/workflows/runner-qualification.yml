@@ -81,7 +81,7 @@ jobs:
           sudo apt-get install -y xvfb xauth python3-pil webkit2gtk-driver
           cargo install tauri-driver --version 2.0.0 --locked
           cat > "$RUNNER_TEMP/codewash-first-use.py" <<'PY'
-          import base64, json, os, sys, time, urllib.error, urllib.request
+          import base64, http.client, json, os, sys, time, urllib.error, urllib.request
           from io import BytesIO
           from PIL import Image
 
@@ -92,13 +92,22 @@ jobs:
               request = urllib.request.Request(
                   base + path, data=data, method=method,
                   headers={'Content-Type': 'application/json'})
-              try:
-                  with urllib.request.urlopen(request, timeout=90) as response:
-                      return json.load(response)
-              except urllib.error.HTTPError as error:
-                  print('WebDriver error:', error.code,
-                        error.read().decode(errors='replace')[:3000], flush=True)
-                  raise
+              # Element lookup and GETs are reads; clicks, key actions and scripts are never replayed.
+              read_request = method == 'GET' or (method == 'POST' and path.endswith('/element'))
+              attempts = 3 if read_request else 1
+              for attempt in range(attempts):
+                  try:
+                      with urllib.request.urlopen(request, timeout=90) as response:
+                          return json.load(response)
+                  except (http.client.RemoteDisconnected, ConnectionResetError) as error:
+                      if attempt + 1 == attempts:
+                          raise
+                      print(f'Retrying WebDriver read after {type(error).__name__}: {path}', flush=True)
+                      time.sleep(0.2)
+                  except urllib.error.HTTPError as error:
+                      print('WebDriver error:', error.code,
+                            error.read().decode(errors='replace')[:3000], flush=True)
+                      raise
 
           for attempt in range(45):
               try:
