@@ -38,8 +38,8 @@ class Desktop:
             try:
                 with urllib.request.urlopen(request, timeout=90) as response:
                     result = json.load(response)
-                if isinstance(result.get("value"), dict) and result["value"].get("error"):
-                    raise RuntimeError(result["value"])
+                # Script results may contain an application-level "error" field.
+                # WebDriver protocol failures arrive as non-success HTTP responses.
                 return result
             except (http.client.RemoteDisconnected, ConnectionResetError):
                 if not read or attempt == 2:
