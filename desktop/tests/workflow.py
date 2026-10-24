@@ -28,12 +28,12 @@ class Desktop:
         self.application = str(application)
         self.session = None
 
-    def call(self, method, path, payload=None):
+    def call(self, method, path, payload=None, *, read_only=False):
         data = None if payload is None else json.dumps(payload).encode()
         request = urllib.request.Request(
             "http://127.0.0.1:4444" + path, data=data, method=method,
             headers={"Content-Type": "application/json"})
-        read = method == "GET" or (method == "POST" and path.endswith("/element"))
+        read = read_only or method == "GET" or (method == "POST" and path.endswith("/element"))
         for attempt in range(3 if read else 1):
             try:
                 with urllib.request.urlopen(request, timeout=90) as response:
@@ -83,7 +83,10 @@ class Desktop:
                          {"script": script, "args": list(args)})["value"]
 
     def read(self, script, *args):
-        return self.script(script, *args)
+        # Only observational scripts enter this path. Scrolling, input and
+        # application actions remain single-attempt operations through call().
+        return self.call("POST", f"/session/{self.session}/execute/sync",
+                         {"script": script, "args": list(args)}, read_only=True)["value"]
 
     def state(self):
         return self.read("""return {
