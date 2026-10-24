@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import sys
 import time
 import urllib.error
@@ -376,6 +377,22 @@ def main():
     except Exception as error:
         proof["status"] = "FAIL"
         proof["error"] = str(error)
+        # Preserve only this synthetic fixture's journal and completed control
+        # responses; never copy session tokens or pending authenticated requests.
+        try:
+            for run_root in (state_root / "runs").iterdir():
+                journal = run_root / "journal.sqlite"
+                if not journal.is_file():
+                    continue
+                diagnostic = evidence / "failed-run" / run_root.name
+                diagnostic.mkdir(parents=True)
+                with sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True) as source_db:
+                    with sqlite3.connect(diagnostic / "journal.sqlite") as target_db:
+                        source_db.backup(target_db)
+                for result in run_root.glob("control-*.result.json"):
+                    shutil.copyfile(result, diagnostic / result.name)
+        except Exception as diagnostic_error:
+            proof["journal_diagnostic_error"] = str(diagnostic_error)
         if ui.session:
             try:
                 (evidence / "failure-state.json").write_text(json.dumps(ui.state(), indent=2) + "\n")
