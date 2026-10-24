@@ -298,6 +298,71 @@ jobs:
               exit 1
             fi
           '
+      - name: Provision a rootless runner for the packaged desktop workflow
+        run: bash packaging/runner/provision.sh host
+      - name: Build the runner probe and trusted fixture supervisor
+        run: |
+          cargo build --release --bin codewash-runner-probe --locked --offline
+          cargo test --release --lib --no-run --locked --offline --message-format=json > "$RUNNER_TEMP/codewash-desktop-supervisor.jsonl"
+          python3 - <<'PY'
+          import json, os, pathlib
+          rows = [json.loads(line) for line in (pathlib.Path(os.environ['RUNNER_TEMP']) / 'codewash-desktop-supervisor.jsonl').read_text().splitlines()]
+          paths = [r['executable'] for r in rows if r.get('reason') == 'compiler-artifact' and r.get('target', {}).get('name') == 'codewash' and r.get('profile', {}).get('test') and r.get('executable')]
+          assert len(paths) == 1
+          path = pathlib.Path(paths[0]).resolve(strict=True)
+          assert path.is_file() and path.is_relative_to(pathlib.Path.cwd() / 'target/release/deps')
+          with open(os.environ['GITHUB_ENV'], 'a') as output:
+              output.write('CW_HOST_TEST_EXECUTABLE=' + str(path) + '\n')
+          PY
+      - name: Provision the desktop workflow's pinned offline runner assets
+        run: bash packaging/runner/provision.sh assets
+      - name: Exercise policy, wash, review, export and verification in the packaged app
+        run: |
+          set -euo pipefail
+          packages=(desktop/src-tauri/target/release/bundle/deb/*.deb)
+          test "${#packages[@]}" -eq 1
+          sudo dpkg-deb --extract "${packages[0]}" "$CW_RUNNER_ROOT/desktop-package"
+          sudo install -m 0500 -o cwrunner -g cwrunner "$HOME/.cargo/bin/tauri-driver" "$CW_RUNNER_ROOT/tauri-driver"
+          sudo install -m 0400 -o cwrunner -g cwrunner desktop/tests/workflow.py "$CW_RUNNER_ROOT/desktop-workflow.py"
+          sudo install -d -m 0700 -o cwrunner -g cwrunner "$CW_RUNNER_ROOT/desktop-state"
+          (
+            cd /var/tmp
+            sudo -u cwrunner env -i \
+              HOME="$CW_RUNNER_ROOT/runtime-home" PATH=/usr/bin:/bin \
+              XDG_RUNTIME_DIR="/run/user/$CW_RUNNER_UID" \
+              DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$CW_RUNNER_UID/bus" \
+              CW_RUNNER_ROOT="$CW_RUNNER_ROOT" CODEWASH_STATE_DIR="$CW_RUNNER_ROOT/desktop-state" \
+              GITHUB_SHA="$GITHUB_SHA" GITHUB_RUN_ID="$GITHUB_RUN_ID" \
+              GDK_BACKEND=x11 LIBGL_ALWAYS_SOFTWARE=1 \
+              WEBKIT_DISABLE_DMABUF_RENDERER=1 WEBKIT_DISABLE_COMPOSITING_MODE=1 \
+              timeout --kill-after=15s 20m xvfb-run -a bash -euo pipefail -c '
+                "$CW_RUNNER_ROOT/tauri-driver" > "$CW_RUNNER_ROOT/desktop-driver.log" 2>&1 &
+                driver=$!
+                trap '\''kill "$driver" 2>/dev/null || true'\'' EXIT
+                python3 "$CW_RUNNER_ROOT/desktop-workflow.py" "$CW_RUNNER_ROOT/desktop-package/usr/bin/codewash-desktop"
+              '
+          )
+      - name: Collect packaged desktop workflow evidence
+        if: always()
+        run: |
+          mkdir -p desktop-workflow-evidence
+          if test -n "${CW_RUNNER_ROOT:-}"; then
+            if sudo test -d "$CW_RUNNER_ROOT/desktop-evidence"; then
+              sudo cp -a "$CW_RUNNER_ROOT/desktop-evidence/." desktop-workflow-evidence/
+            fi
+            if sudo test -f "$CW_RUNNER_ROOT/desktop-driver.log"; then
+              sudo cp "$CW_RUNNER_ROOT/desktop-driver.log" desktop-workflow-evidence/
+            fi
+            sudo chown -R "$(id -u):$(id -g)" desktop-workflow-evidence
+          fi
+      - name: Retain packaged desktop workflow evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: codewash-desktop-workflow-${{ github.run_id }}-${{ github.run_attempt }}
+          path: desktop-workflow-evidence/
+          if-no-files-found: warn
+          retention-days: 14
       - name: Retain first-use WebView screenshots
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

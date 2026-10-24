@@ -197,6 +197,10 @@ export async function runSetup(setupRequest: SetupRequest): Promise<void> {
 }
 export async function verifyBundle(path: string): Promise<void> {
   await action(async () => {
+    // A new attempt must not leave another bundle's success visible on failure.
+    current.verification = null;
+    current.verificationPath = null;
+    publish();
     const result = await request({ kind: 'VERIFY_BUNDLE', path });
     if (result.kind !== 'VERIFICATION') throw Error('Unexpected verification result');
     current.verification = result.view;

@@ -334,7 +334,8 @@ prefersDark.addEventListener('change', () => { if (snapshot().preferences?.theme
 subscribe(s => {
   if (!initialScreenChosen && !s.loading) {
     initialScreenChosen = true;
-    draft.setupProfile = s.readiness?.installed_runner_profile ?? '';
+    // Readiness displays id@version; setup commands require the bare profile ID.
+    draft.setupProfile = s.readiness?.installed_runner_profile?.split('@')[0] ?? '';
     screen = landing(s);
   }
   render();
