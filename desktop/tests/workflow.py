@@ -196,7 +196,11 @@ def main():
         ui.confirm("Import local bundle", proof["decisions"])
         ui.wait(lambda s: s["rows"].get("ACTION") == "IMPORT" and "Profile action completed" in s["content"], "runner import")
         ui.action("setup-doctor")
-        ui.wait(lambda s: s["rows"].get("ACTION") == "DOCTOR" and "Profile action completed" in s["content"], "runner doctor")
+        doctor = ui.wait(lambda s: s["rows"].get("ACTION") == "DOCTOR" and
+                         f"Provisioned profile {proof['runner_profile']}." in s["rows"].get("RESULT", ""), "runner doctor")
+        # Doctor reports the full-release hardware target, which this smaller
+        # CI profile need not meet. The wash must still pass its actual boundary.
+        proof["host_capacity_report"] = doctor["rows"]["RESULT"]
         passed("packaged sidecar imports and inspects the real rootless runner through Setup")
 
         ui.action("policies")
@@ -322,7 +326,8 @@ def main():
         ui.action("setup")
         assert ui.read("return document.querySelector('#setupProfile').value") == proof["runner_profile"]
         ui.action("setup-doctor")
-        ui.wait(lambda s: s["rows"].get("ACTION") == "DOCTOR" and "Profile action completed" in s["content"], "doctor after restart")
+        ui.wait(lambda s: s["rows"].get("ACTION") == "DOCTOR" and
+                f"Provisioned profile {proof['runner_profile']}." in s["rows"].get("RESULT", ""), "doctor after restart")
         unchanged()
         passed("packaged app restart retains policy and verified run history with a usable setup profile")
         proof["status"] = "PASS"
