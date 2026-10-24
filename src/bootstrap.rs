@@ -1547,10 +1547,10 @@ fn run_wash_owner(
             ..empty_bindings()
         },
         wash.plan()
-            .decisions()
-            .iter()
-            .map(StoredRecord::reference)
-            .collect(),
+            .verified()
+            .ok_or(invalid("CHANGE requires a verified plan"))?
+            .decision_refs()
+            .to_vec(),
         vec![AuthorityAction::ApplyChanges],
     )?;
     let mut applied = wash
@@ -1710,10 +1710,10 @@ fn run_wash_owner(
                             ..empty_bindings()
                         },
                         wash.plan()
-                            .decisions()
-                            .iter()
-                            .map(StoredRecord::reference)
-                            .collect(),
+                            .verified()
+                            .ok_or(invalid("CHANGE requires a verified plan"))?
+                            .decision_refs()
+                            .to_vec(),
                         vec![AuthorityAction::ApplyChanges],
                     )?;
                     applied = wash
