@@ -63,6 +63,16 @@ jobs:
           node-version: '24.12.0'
       - name: Provision pinned Rust toolchain
         run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+      - name: Restore pinned native build cache
+        id: native_cache
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          key: cw-native-v1-ubuntu24.04-${{ hashFiles('Cargo.lock', 'desktop/src-tauri/Cargo.lock', 'rust-toolchain.toml') }}
+          path: |
+            ~/.cargo/registry
+            target/release
+            desktop/src-tauri/target
       - name: Build real CLI sidecar and check native host
         run: bash packaging/desktop/build.sh --check
       - name: Format native host
@@ -315,6 +325,16 @@ jobs:
           with open(os.environ['GITHUB_ENV'], 'a') as output:
               output.write('CW_HOST_TEST_EXECUTABLE=' + str(path) + '\n')
           PY
+      - name: Save pinned native build cache before workflow execution
+        if: steps.native_cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          key: ${{ steps.native_cache.outputs.cache-primary-key }}
+          path: |
+            ~/.cargo/registry
+            target/release
+            desktop/src-tauri/target
       - name: Provision the desktop workflow's pinned offline runner assets
         run: bash packaging/runner/provision.sh assets
       - name: Exercise policy, wash, review, export and verification in the packaged app

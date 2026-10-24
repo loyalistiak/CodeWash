@@ -62,15 +62,28 @@ class Desktop:
         self.session = result.get("sessionId") or result.get("value", {}).get("sessionId")
         assert self.session, result
         self.wait(lambda s: s["screen"] in ("Runtime setup", "New wash"), "desktop startup")
+        self.script("""window.__cwInteractionLog = [];
+          document.addEventListener('click', event => {
+            const button = event.target.closest('button');
+            if (!button) return;
+            window.__cwInteractionLog.push({
+              action: button.dataset.action ?? button.dataset.confirm ?? button.dataset.run,
+              disabled: button.disabled, x: event.clientX, y: event.clientY
+            });
+            window.__cwInteractionLog = window.__cwInteractionLog.slice(-40);
+          }, true); return true""")
 
     def stop(self):
         if self.session:
             self.call("DELETE", f"/session/{self.session}")
             self.session = None
 
-    def read(self, script, *args):
+    def script(self, script, *args):
         return self.call("POST", f"/session/{self.session}/execute/sync",
                          {"script": script, "args": list(args)})["value"]
+
+    def read(self, script, *args):
+        return self.script(script, *args)
 
     def state(self):
         return self.read("""return {
@@ -81,6 +94,8 @@ class Desktop:
             .map(e => [e.querySelector('dt').innerText, e.querySelector('dd').innerText])),
           enabled: [...document.querySelectorAll('button[data-action]:not(:disabled)')]
             .map(e => e.dataset.action),
+          interactions: window.__cwInteractionLog ?? [],
+          viewport: {width: innerWidth, height: innerHeight, x: scrollX, y: scrollY},
           modal: document.querySelector('#cw-dialog')?.open ?? false,
           dialog: document.querySelector('#cw-dialog')?.innerText ?? ''
         }""")
@@ -111,6 +126,29 @@ class Desktop:
         return result["value"]["element-6066-11e4-a52e-4f735466cecf"]
 
     def click(self, selector):
+        # Finish presentation-only scrolling before WebKit dispatches the click.
+        # No scripted click or backend command is used, and mutations are not retried.
+        self.script("""const element = document.querySelector(arguments[0]);
+          if (!element) throw Error('Control not found: ' + arguments[0]);
+          (element.tagName === 'OPTION' ? element.parentElement : element)
+            .scrollIntoView({block: 'center', inline: 'center', behavior: 'auto'});
+          return true""", selector)
+        previous = None
+        for attempt in range(30):
+            position = self.read("""const target = document.querySelector(arguments[0]);
+              const element = target?.tagName === 'OPTION' ? target.parentElement : target;
+              if (!element) return null;
+              const rect = element.getBoundingClientRect();
+              const x = rect.x + rect.width / 2, y = rect.y + rect.height / 2;
+              const hit = document.elementFromPoint(x, y);
+              return {x, y, visible: x >= 0 && x < innerWidth && y >= 0 && y < innerHeight,
+                hit: hit === element || element.contains(hit)}""", selector)
+            if position and position == previous and position["visible"] and position["hit"]:
+                break
+            previous = position
+            time.sleep(0.1)
+        else:
+            raise AssertionError(f"Control did not reach a stable hit target: {selector}: {position}")
         element = self.element(selector)
         self.call("POST", f"/session/{self.session}/element/{element}/click", {})
 
