@@ -302,6 +302,7 @@ jobs:
         run: bash packaging/runner/provision.sh host
       - name: Build the runner probe and trusted fixture supervisor
         run: |
+          cargo fetch --locked
           cargo build --release --bin codewash-runner-probe --locked --offline
           cargo test --release --lib --no-run --locked --offline --message-format=json > "$RUNNER_TEMP/codewash-desktop-supervisor.jsonl"
           python3 - <<'PY'
