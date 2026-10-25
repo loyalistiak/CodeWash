@@ -13,6 +13,7 @@ export type Draft = {
 };
 export type ViewContext = {
   screen: Screen; state: Snapshot; draft: Draft; proposalIndex: number;
+  preservedProposalIds: ReadonlySet<string>;
   historyQuery: string; historyFilter: 'all' | 'active' | 'terminal';
 };
 export const blankDraft: Draft = {
@@ -216,13 +217,30 @@ function proposalList(plan: Plan, index: number): string {
     <div class="cw-live-diff">${pane('BEFORE', choice.before_utf8, choice.before_hash)}${pane('AFTER', choice.after_utf8, choice.after_hash)}</div></section>`;
 }
 
-const reviewScope = '<div class="cw-callout cw-section-gap"><strong>Whole-plan review</strong><p>Each finding link is immutable evidence for this proposal. This version does not execute individual preserve, remove, or override choices. If any change is unacceptable, use the recorded whole-plan or candidate decision, then start a fresh run or use a corrected policy.</p></div>';
+const reviewScope = '<div class="cw-callout cw-section-gap"><strong>Whole-plan review</strong><p>Plan approval applies to the complete recorded replacement set. Candidate review does not carry individual preserve, remove, or override choices. Each finding link remains immutable evidence for its proposal.</p></div>';
+
+function selectedPreservation(ctx: ViewContext, item: Plan, run: RunView): string {
+  if (!item.supports_selected_preservation) return '';
+  const { state: s, preservedProposalIds } = ctx;
+  const selected = item.proposals.filter(proposal => preservedProposalIds.has(proposal.proposal_id));
+  const usable = selected.length > 0 && selected.length < item.proposals.length;
+  const canDecide = has(run, 'CHANGE') && !s.busy;
+  return `<section class="cw-panel cw-section-gap cw-preservation"><h2>Retain selected source files</h2>
+    <p class="cw-note">This deterministic plan can retain a proper subset before any source mutation. CodeWash records the selected proposal IDs as immutable review evidence, removes those replacements, then returns a fresh narrower plan to the CHANGE gate. It does not approve or apply that new plan.</p>
+    <fieldset class="cw-preserve-list"><legend>Select files to retain unchanged</legend>${item.proposals.map(proposal => {
+      const checked = preservedProposalIds.has(proposal.proposal_id);
+      return `<label class="cw-preserve-option ${checked ? 'is-selected' : ''}"><input type="checkbox" data-preserve-proposal="${escape(proposal.proposal_id)}" ${checked ? 'checked' : ''} ${canDecide ? '' : 'disabled'}>
+        <span><strong>${escape(proposal.path)}</strong><small>${escape(proposal.proposal_id)}</small></span></label>`;
+    }).join('')}</fieldset>
+    <div class="cw-actions"><span class="cw-note">${selected.length} of ${item.proposals.length} source proposals selected</span>
+      ${button('Retain selected source and create a narrower plan', 'preserve-selected', 'cw-ghost', !canDecide || !usable)}</div></section>`;
+}
 
 function plan(ctx: ViewContext): string {
   const { state: s } = ctx; const item = s.plan; const run = selected(s);
   if (!item || !run) return header('WASH / PLAN', 'Plan unavailable', 'Refresh the run before viewing a decision.') + button('Refresh', 'refresh');
   const withheld = item.proposals.some(p => p.before_utf8 === null || p.after_utf8 === null);
-  return header('WASH / PLAN DECISION', 'Review the plan', 'Approve the complete recorded replacement plan only after checking every proposal.') +
+  return header('WASH / PLAN DECISION', 'Review the plan', 'Approve the complete recorded replacement plan, or retain an eligible subset before any mutation.') +
     `<section class="cw-panel"><h2>Exact plan binding</h2>${rows([
       ['RUN', item.run_id], ['PLAN', item.plan_ref.record_hash], ['POLICY', item.policy_ref.record_hash],
       ['INPUT', item.input_artifact_hash], ['EXPECTED OUTPUT', item.expected_output_artifact_hash],
@@ -233,7 +251,7 @@ function plan(ctx: ViewContext): string {
       ['MODEL DIGEST', call.model_digest ?? 'Not recorded'], ['IDENTITY BASIS', call.identity_status],
       ['MODEL CALL RECORD', call.record_ref.record_hash],
     ])}</article>`).join('') : '<p class="cw-note">This plan has no model-call records. Cleanup was performed by registered deterministic rules.</p>'}</section>
-    <div class="cw-section-gap">${proposalList(item, ctx.proposalIndex)}</div>${reviewScope}${limitations(item.limitations)}
+    <div class="cw-section-gap">${proposalList(item, ctx.proposalIndex)}</div>${selectedPreservation(ctx, item, run)}${reviewScope}${limitations(item.limitations)}
     ${withheld ? '<div class="cw-callout cw-error">Some replacement text is withheld or unavailable. This screen cannot authorize a blind plan.</div>' : ''}
     <div class="cw-actions">${button('Back to run', 'monitor')}${button('Approve complete plan', 'approve-plan', 'cw-primary', !has(run, 'CHANGE') || s.busy || withheld)}</div>`;
 }

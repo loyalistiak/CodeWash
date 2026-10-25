@@ -75,6 +75,28 @@ fn checked_in_schema_matches_closed_request_examples() {
 }
 
 #[test]
+fn selected_source_preservation_is_a_closed_bounded_change_request() {
+    let schema: Value = serde_json::from_str(include_str!("../schemas/0.2.0/ui.json")).unwrap();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    let mut value = request();
+    value["operation"]["decision"] = json!({
+        "kind": "PRESERVE_SELECTED",
+        "preserve": [
+            "33333333-3333-4333-8333-333333333333",
+            "44444444-4444-4444-8444-444444444444"
+        ]
+    });
+    assert!(validator.is_valid(&value));
+    assert!(serde_json::from_value::<UiRequest>(value.clone()).is_ok());
+    value["operation"]["decision"]["preserve"] = json!([
+        "33333333-3333-4333-8333-333333333333",
+        "33333333-3333-4333-8333-333333333333"
+    ]);
+    assert!(!validator.is_valid(&value));
+    assert!(serde_json::from_value::<UiRequest>(value).is_ok());
+}
+
+#[test]
 fn missing_installation_is_not_reported_as_qualified() {
     let state = std::env::temp_dir().join(format!("codewash-ui-{}", std::process::id()));
     let bridge = UiBridge::new(&state).unwrap();

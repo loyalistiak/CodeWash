@@ -13,6 +13,7 @@ use crate::{
     evidence::{blobs, journal},
 };
 use std::{
+    collections::BTreeSet,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -83,6 +84,18 @@ fn action(decision: UiDecision) -> Result<(UiGate, Action), UiFailure> {
     Ok(match decision {
         UiDecision::AuthorizeRun {} => (UiGate::Run, Action::AuthorizeRun {}),
         UiDecision::ApproveChange {} => (UiGate::Change, Action::ApproveChange {}),
+        UiDecision::PreserveSelected { preserve } => {
+            if preserve.is_empty()
+                || preserve.len() > 1_024
+                || preserve.iter().collect::<BTreeSet<_>>().len() != preserve.len()
+            {
+                return Err(UiFailure::new(
+                    UiCode::InvalidRequest,
+                    "Selected source preservation requires a bounded unique proposal set",
+                ));
+            }
+            (UiGate::Change, Action::Clarify { preserve })
+        }
         UiDecision::Review { decision } => (UiGate::Review, Action::Review { decision }),
         UiDecision::Export { destination } => {
             if destination.len() > 4096
@@ -231,7 +244,7 @@ mod tests {
     use crate::{
         app::control::View,
         domain::{
-            identity::{Digest, RecordId, RecordRef, WireVersion},
+            identity::{Digest, ProposalId, RecordId, RecordRef, WireVersion},
             lifecycle::Stage,
         },
     };
@@ -301,5 +314,31 @@ mod tests {
             operation_id
         );
         fs::remove_dir_all(&state).unwrap();
+    }
+
+    #[test]
+    fn selected_source_preservation_requires_a_unique_bounded_inventory() {
+        let first = ProposalId::from_random_bytes([21; 16]);
+        let second = ProposalId::from_random_bytes([22; 16]);
+        let (gate, command) = action(UiDecision::PreserveSelected {
+            preserve: vec![first, second],
+        })
+        .unwrap();
+        assert_eq!(gate, UiGate::Change);
+        assert!(matches!(command, Action::Clarify { preserve } if preserve == vec![first, second]));
+        assert_eq!(
+            action(UiDecision::PreserveSelected { preserve: vec![] })
+                .unwrap_err()
+                .code,
+            UiCode::InvalidRequest
+        );
+        assert_eq!(
+            action(UiDecision::PreserveSelected {
+                preserve: vec![first, first],
+            })
+            .unwrap_err()
+            .code,
+            UiCode::InvalidRequest
+        );
     }
 }

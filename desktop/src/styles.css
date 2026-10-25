@@ -90,6 +90,15 @@ html, body { margin: 0; min-height: 100%; }
 #codewash-preview .cw-live-diff .cw-caps { display:block; overflow-wrap:anywhere; }
 #codewash-preview .cw-live-diff pre { overflow:auto; max-height:480px; padding:14px; margin:8px 0 0; border:1px solid var(--cw-line); border-radius:8px; background:var(--cw-field); color:var(--cw-text); white-space:pre; font:12px/1.5 Consolas,monospace; }
 #codewash-preview .cw-live-diff .cw-withheld { white-space:normal; }
+#codewash-preview .cw-preserve-list { display:grid; gap:8px; min-width:0; margin:16px 0 0; padding:0; border:0; }
+#codewash-preview .cw-preserve-list legend { padding:0; color:var(--cw-muted); font-size:12px; }
+#codewash-preview .cw-preserve-option { display:flex; align-items:flex-start; gap:10px; min-width:0; padding:10px 12px; border:1px solid var(--cw-line); border-radius:8px; background:var(--cw-field); color:var(--cw-text); cursor:pointer; }
+#codewash-preview .cw-preserve-option.is-selected { border-color:var(--cw-accent); }
+#codewash-preview .cw-preserve-option input { flex:none; width:16px; height:16px; margin:2px 0 0; accent-color:var(--cw-accent); }
+#codewash-preview .cw-preserve-option span { display:grid; min-width:0; gap:2px; }
+#codewash-preview .cw-preserve-option strong, #codewash-preview .cw-preserve-option small { overflow-wrap:anywhere; }
+#codewash-preview .cw-preserve-option small { color:var(--cw-muted); font:11px/1.4 Consolas,"Liberation Mono",monospace; }
+#codewash-preview .cw-preservation .cw-actions { align-items:center; }
 #codewash-preview .cw-live-list { display:grid; gap:12px; }
 #codewash-preview .cw-live-list article { min-width:0; padding:16px; border:1px solid var(--cw-line); border-radius:10px; background:var(--cw-panel); }
 #codewash-preview .cw-live-list p { margin-top:6px; color:var(--cw-muted); }

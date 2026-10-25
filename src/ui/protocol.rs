@@ -118,6 +118,11 @@ impl From<&crate::app::control::View> for UiBinding {
 pub enum UiDecision {
     AuthorizeRun {},
     ApproveChange {},
+    /// Retain a proper subset of an eligible deterministic cleanup plan and
+    /// derive a fresh, narrower plan. This is still a CHANGE-gate decision;
+    /// it grants neither source mutation nor automatic approval of the new
+    /// plan.
+    PreserveSelected { preserve: Vec<ProposalId> },
     Review { decision: ReviewDecision },
     Export { destination: String },
     Cancel {},
@@ -202,6 +207,10 @@ pub struct UiPlanView {
     pub proposals: Vec<UiProposal>,
     pub model_call_refs: Vec<RecordRef>,
     pub model_calls: Vec<UiModelCall>,
+    /// The immutable plan shape permits source-preservation selection. The
+    /// desktop still requires the current live CHANGE binding before exposing
+    /// a decision, and the owner validates the exact subset again.
+    pub supports_selected_preservation: bool,
     pub limitations: Vec<String>,
 }
 

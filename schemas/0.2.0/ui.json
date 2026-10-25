@@ -150,6 +150,28 @@
                       "additionalProperties": false,
                       "properties": {
                         "kind": {
+                          "const": "PRESERVE_SELECTED"
+                        },
+                        "preserve": {
+                          "type": "array",
+                          "minItems": 1,
+                          "maxItems": 1024,
+                          "uniqueItems": true,
+                          "items": {
+                            "$ref": "#/$defs/ProposalId"
+                          }
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "preserve"
+                      ]
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "kind": {
                           "const": "REVIEW"
                         },
                         "decision": {
@@ -406,6 +428,10 @@
   ],
   "$defs": {
     "RunId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "ProposalId": {
       "type": "string",
       "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
     },

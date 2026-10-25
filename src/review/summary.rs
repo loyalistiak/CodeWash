@@ -115,7 +115,7 @@ pub fn build_plan_clarification(
     let payload = plan.record().payload();
     if payload.previous_plan_ref.is_some()
         || !payload.model_call_refs.is_empty()
-        || payload.proposals.is_empty()
+        || payload.proposals.len() < 2
         || payload.proposals.iter().any(|proposal| {
             proposal.action != ProposalAction::Remove
                 || proposal.refactor_request.is_some()

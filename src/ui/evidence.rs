@@ -7,7 +7,7 @@ use super::{
 use crate::{
     domain::{
         identity::{RecordRef, RunId},
-        records::{FindingCategory, RecordType},
+        records::{FindingCategory, ProposalAction, RecordType},
     },
     evidence::{
         blobs::BlobStore,
@@ -17,6 +17,20 @@ use crate::{
 use std::path::Path;
 
 const MAX_TEXT_BYTES: usize = 262_144;
+
+/// This is intentionally the persisted-plan portion of the owner's narrower
+/// selection contract. A live CHANGE binding is checked separately by the
+/// authority path before any request reaches the owner.
+fn supports_selected_preservation(plan: &crate::domain::records::PlanPayload) -> bool {
+    plan.previous_plan_ref.is_none()
+        && plan.model_call_refs.is_empty()
+        && plan.proposals.len() > 1
+        && plan.proposals.iter().all(|proposal| {
+            proposal.action == ProposalAction::Remove
+                && proposal.refactor_request.is_none()
+                && proposal.intended_behavior_change.is_none()
+        })
+}
 
 fn latest_plan(h: &History) -> Result<RecordRef, UiFailure> {
     for event in h.events.iter().rev() {
@@ -118,6 +132,7 @@ fn from_history(h: &History, root: &Path, reference: RecordRef) -> Result<UiPlan
         proposals,
         model_call_refs: plan.model_call_refs.clone(),
         model_calls,
+        supports_selected_preservation: supports_selected_preservation(plan),
         limitations: plan.limitations.clone(),
     })
 }

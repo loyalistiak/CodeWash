@@ -52,7 +52,8 @@ export type Proposal = {
 export type Plan = {
   run_id: string; plan_ref: RecordRef; input_artifact_hash: string;
   expected_output_artifact_hash: string; policy_ref: RecordRef; proposals: Proposal[];
-  model_call_refs: RecordRef[]; model_calls: ModelCall[]; limitations: string[];
+  model_call_refs: RecordRef[]; model_calls: ModelCall[];
+  supports_selected_preservation: boolean; limitations: string[];
 };
 export type Candidate = {
   run_id: string; candidate_artifact_hash: string; plan: Plan;
@@ -83,6 +84,7 @@ export type Operation =
   | { kind: 'DECIDE'; run_id: string; binding: Binding; decision: Decision };
 export type Decision =
   | { kind: 'AUTHORIZE_RUN' | 'APPROVE_CHANGE' | 'CANCEL' }
+  | { kind: 'PRESERVE_SELECTED'; preserve: string[] }
   | { kind: 'REVIEW'; decision: 'APPROVE_EXPORT' | 'REWORK' | 'REJECT' }
   | { kind: 'EXPORT'; destination: string }
   | { kind: 'REVOKE'; grant: RecordRef };
@@ -183,6 +185,7 @@ function plan(value: unknown): Plan {
   id(v.run_id); reference(v.plan_ref); reference(v.policy_ref);
   hash(v.input_artifact_hash); hash(v.expected_output_artifact_hash);
   if (!Array.isArray(v.proposals) || !Array.isArray(v.model_call_refs) || !Array.isArray(v.model_calls) ||
+      typeof v.supports_selected_preservation !== 'boolean' ||
       !Array.isArray(v.limitations) ||
       v.limitations.some((item: unknown) => typeof item !== 'string')) {
     throw new BridgeError('INVALID_EVIDENCE', 'Invalid plan projection');
