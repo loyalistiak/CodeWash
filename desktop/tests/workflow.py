@@ -345,10 +345,10 @@ def main():
         inherited = effective["record"]["payload"]["configuration"]["inherited_policy_refs"]
         assert len(inherited) == 1
         source_ref = inherited[0]
-        source = by_hash[source_ref["record_hash"]]
-        assert source["record"]["record_id"] == source_ref["record_id"]
-        assert source["record"]["payload"]["policy_id"] == policy_id
-        assert source["record"]["payload"]["configuration"] == saved
+        source_policy = by_hash[source_ref["record_hash"]]
+        assert source_policy["record"]["record_id"] == source_ref["record_id"]
+        assert source_policy["record"]["payload"]["policy_id"] == policy_id
+        assert source_policy["record"]["payload"]["configuration"] == saved
         assert all(r["record"]["record_type"] != "MODEL_CALL" for r in records)
         reports = [r["record"]["payload"] for r in records if r["record"]["record_type"] == "VALIDATION_REPORT"]
         assert reports and all(r["aggregate"] == "PASS" for r in reports)
