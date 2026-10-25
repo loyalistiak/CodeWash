@@ -6,6 +6,7 @@
 - Result:
 - Scope, new files/dependencies, and compatibility effects:
 - Related issue:
+- Affected [Constitution](https://github.com/loyalistiak/CodeWash/blob/main/CONSTITUTION.md) rule IDs and impact (or no boundary change):
 
 ## Contribution and provenance
 
@@ -15,6 +16,7 @@ Follow the [contribution guide](https://github.com/loyalistiak/CodeWash/blob/mai
 - Original work: affected paths and authorship.
 - Third-party material: affected paths, source URL and revision/version, license or permission basis, and notices retained.
 - AI assistance: tool/provider and model when known, role, affected paths, and human inspection/validation performed.
+- Agent submissions: operator-authorized scope and submission authorization, without exposing private instructions (or N/A):
 - Transformations: what changed, was removed, or was preserved; why and under which policy or requirement.
 - Unresolved origin or permission questions:
 
@@ -46,6 +48,10 @@ Follow the [contribution guide](https://github.com/loyalistiak/CodeWash/blob/mai
 - [ ] Scope, provenance, and reuse permissions are clear; unresolved questions are closed.
 - [ ] Applicable source/provenance protections and RUN/CHANGE/REVIEW/EXPORT boundaries are preserved.
 - [ ] Applicable Rust, desktop, schema, and failure/recovery behavior remain consistent.
-- [ ] Evidence covers the current diff; required failures and gaps are resolved or explicitly scoped out without claiming completion.
+- [ ] Evidence covers the reviewed commit; required failures and security-sensitive verification gaps are resolved. A declaration of N/A does not waive a required check.
+- [ ] Significant architectural or security changes have explicit maintainer approval, impact assessment, and relevant regression evidence (CW-C09).
+- [ ] The frozen Constitution is unchanged, or a separately identified CW-C10 amendment includes rationale, impact, migration requirements, verification evidence, version, effective commit, and explicit maintainer approval.
 
 Reviewer notes / non-applicable checks:
+
+Maintainer approval record and reviewed commit (required for CW-C09 changes; AI review is not human approval):

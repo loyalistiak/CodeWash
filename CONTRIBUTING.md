@@ -2,7 +2,9 @@
 
 Contributions are voluntary and reviewed by the repository maintainer. A submission does not guarantee acceptance or a release date. Submit only work you created or have permission to contribute, and describe its origin accurately.
 
-Read the [README](README.md) for current capabilities and limitations and [AGENTS.md](AGENTS.md) for engineering boundaries. Report suspected vulnerabilities using [SECURITY.md](SECURITY.md), rather than a public issue or pull request.
+Read the adopted [Constitution](CONSTITUTION.md), the [README](README.md) for current capabilities and limitations, and [AGENTS.md](AGENTS.md) for agent working instructions. [GOVERNANCE_EVIDENCE.md](GOVERNANCE_EVIDENCE.md) separates adopted rules, implementation mechanisms, and verified coverage. Report suspected vulnerabilities using [SECURITY.md](SECURITY.md), rather than a public issue or pull request.
+
+AI-agent contributions are optional and must remain within their operator-authorized scope. Repository access is not submission or approval authority. Constitution v0.1 is frozen; amendments require explicit maintainer approval through CW-C10.
 
 ## Submit a focused change
 
@@ -43,6 +45,8 @@ This guide defines a submission workflow; it does not add a project license or r
 
 Run commands from the repository root. Use the Rust toolchain pinned in [rust-toolchain.toml](rust-toolchain.toml); the [CI workflow](.github/workflows/runner-qualification.yml) records the Node version and native prerequisites. Dependency fetching is an explicit setup step before offline checks.
 
+For governance documentation changes, run `python3 packaging/check-governance.py`. This checks the frozen Constitution digest, rule coverage, links, and referenced test names; it does not verify runtime behavior or human approval.
+
 For Rust backend changes, run the relevant focused tests and the backend checks:
 
 ```sh
@@ -77,4 +81,8 @@ Record the command, environment, outcome, and evidence for checks actually run. 
 
 ## Maintainer review
 
-The maintainer reviews scope, provenance and reuse terms, behavioral and authority changes, validation coverage, and compatibility before accepting a contribution. Review routing is recorded in [CODEOWNERS](.github/CODEOWNERS). Unresolved provenance, failing required checks, or unverified security-sensitive behavior must be resolved or explicitly scoped out before merge; do not present them as completed work.
+The maintainer reviews scope, provenance and reuse terms, behavioral and authority changes, validation coverage, and compatibility before accepting a contribution. Significant architectural or security changes require explicit maintainer approval, impact assessment, and relevant regression evidence before merge (CW-C09). Review routing is recorded in [CODEOWNERS](.github/CODEOWNERS); routing alone does not enforce approval.
+
+Unresolved provenance, failing required checks, or unverified security-sensitive behavior block acceptance of the affected change. Marking a required check as not applicable or reducing its declared scope does not waive that requirement. Removing the affected change requires reassessing and validating the remaining diff. Record the reviewed commit and approval evidence; do not present a draft, AI review, or skipped check as maintainer acceptance.
+
+Constitutional amendments must identify the affected rule IDs, rationale, impact, migration requirements, verification evidence, maintainer approval, new version, and effective commit. An amendment proposal does not replace the adopted baseline.

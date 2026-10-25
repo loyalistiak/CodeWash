@@ -26,9 +26,13 @@ on:
       - 'rust-toolchain.toml'
       - 'src/**'
       - 'tests/**'
+      - 'packaging/runner/**'
+      - 'packaging/model/**'
+      - 'packaging/release.sh'
       - 'schemas/**'
       - 'packaging/desktop/**'
       - 'desktop/**'
+      - 'README.md'
   workflow_dispatch:
 
 permissions:

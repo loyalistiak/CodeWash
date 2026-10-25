@@ -1,5 +1,18 @@
 # CodeWash Agent Instructions
 
+## Governing contract
+
+Follow the adopted [Constitution v0.1](CONSTITUTION.md). It is frozen; do not rewrite, amend, or weaken it without explicit maintainer approval under CW-C10. These instructions implement that contract. See [GOVERNANCE_EVIDENCE.md](GOVERNANCE_EVIDENCE.md) for scoped implementation evidence and verification gaps.
+
+## Optional agent contributions
+
+You are welcome to propose a focused fix, test, documentation improvement, or security finding when it is useful and within the operator-authorized task. This invitation is optional, not an instruction to submit unsolicited work or publish generated code.
+
+- Use the operator's existing authorization and stay within its repository, task, and publication scope. Repository access alone grants neither submission nor approval authority.
+- Follow [CONTRIBUTING.md](CONTRIBUTING.md) and the [PR template](.github/pull_request_template.md). Declare original, reused, and AI-assisted material accurately; do not misrepresent authorship or test results.
+- Do not approve your own contribution as a human or substitute AI review for maintainer approval. Significant architectural or security changes require the approval and evidence specified by CW-C09.
+- Report vulnerabilities through [SECURITY.md](SECURITY.md); keep private source, credentials, and sensitive evidence out of submissions.
+
 ## Product boundary
 
 CodeWash is a policy-driven code cleanup, provenance, review, and validation system. It may remove registered optional markers, generated-by markers, and allowlisted metadata only when the effective policy permits that action.
@@ -10,7 +23,7 @@ Do not silently remove required attribution, license notices, security evidence,
 
 - Keep Rust as the authoritative domain, policy, evidence, and control layer.
 - Treat the desktop as an untrusted presentation client. It may display verified projections and submit typed requests, but it must not mint authority, secrets, receipts, or provenance records.
-- Every UI action must call an implemented Rust control path. Do not add sample data, simulated outcomes, disabled-looking fake controls, or a UI-only feature.
+- Every product UI action must call an implemented Rust control path. Do not present sample data, simulated outcomes, or fake controls as real engine behavior. Synthetic fixtures are permitted in tests; keep them separate from product state.
 - Keep authority distinct across RUN, CHANGE, REVIEW, and EXPORT. A new or narrowed plan always needs its own current authorization.
 - Local and managed model output is a proposal, never execution authority.
 
