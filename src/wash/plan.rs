@@ -24,8 +24,9 @@ use crate::{
         lifecycle::RunMode,
         policy::Action,
         records::{
-            CapturePayload, DecisionPayload, FindingPayload, PlanPayload, PolicyPayload, Proposal,
-            ProposalAction, RecordEnvelope, RunPayload, StoredRecord,
+            CapturePayload, DecisionData, DecisionPayload, FindingPayload, PlanPayload,
+            PolicyPayload, Proposal, ProposalAction, RecordEnvelope, ReviewDecision,
+            ReviewPayload, RunPayload, StoredRecord,
         },
     },
     policy::{
@@ -219,6 +220,27 @@ impl BuiltCleanupPlan {
     pub fn into_verified(self) -> Result<VerifiedPlan, IdentityError> {
         self.verified
             .ok_or_else(|| invalid("cleanup plan is held by policy or unsupported operations"))
+    }
+
+    /// Selection re-planning is deliberately narrow: it can retain source for
+    /// deterministic marker/metadata removals before any mutation has started.
+    /// Model-backed or behavior-changing proposals retain the whole-plan review
+    /// path until their semantic selection contract is implemented.
+    pub fn supports_plan_clarification(&self) -> bool {
+        self.verified.is_some()
+            && self.plan.record().payload().previous_plan_ref.is_none()
+            && self.plan.record().payload().model_call_refs.is_empty()
+            && self
+                .plan
+                .record()
+                .payload()
+                .proposals
+                .iter()
+                .all(|proposal| {
+                    proposal.action == ProposalAction::Remove
+                        && proposal.refactor_request.is_none()
+                        && proposal.intended_behavior_change.is_none()
+                })
     }
 }
 
@@ -788,6 +810,340 @@ fn build_selected(
     })
 }
 
+/// Derive a narrower, still-executable plan from a human plan clarification.
+///
+/// This does not ask a model to make a second proposal, reinterpret policy, or
+/// touch source bytes. It retains exact deterministic proposals from the prior
+/// verified plan and turns every selected proposal's existing policy decision
+/// into a no-plan disposition. The immutable REVIEW record carries the human
+/// selection; callers must persist it atomically with this derivative plan.
+pub fn replan_selected(
+    original: &BuiltCleanupPlan,
+    clarification: &StoredRecord<ReviewPayload>,
+    recorded_at: Timestamp,
+    mut new_id: impl FnMut() -> Result<[u8; 16], IdentityError>,
+) -> Result<BuiltCleanupPlan, IdentityError> {
+    if !original.supports_plan_clarification() {
+        return Err(invalid(
+            "selected replan requires an initial verified deterministic cleanup plan",
+        ));
+    }
+    let old = original.plan();
+    let old_plan = old.record().payload();
+    let review = clarification.record().payload();
+    if clarification.record().run_id() != old.record().run_id()
+        || review.decision != ReviewDecision::Rework
+        || review.plan_ref != old.reference()
+        || review.policy_ref != old_plan.policy_ref
+        || review.artifact_hash != old_plan.expected_output_artifact_hash
+        || !review.transformation_refs.is_empty()
+        || !review.validation_refs.is_empty()
+        || clarification.record().recorded_at() > recorded_at
+    {
+        return Err(invalid("plan clarification does not bind the displayed plan"));
+    }
+
+    let mut proposal_by_id = BTreeMap::new();
+    for proposal in &old_plan.proposals {
+        proposal_by_id.insert(proposal.proposal_id, proposal);
+    }
+    let mut decision_by_id = BTreeMap::new();
+    for decision in original.decisions() {
+        decision.verify_reference(&decision.reference(), old.record().run_id())?;
+        decision_by_id.insert(decision.reference().record_id, decision);
+    }
+    let mut preserved = BTreeSet::new();
+    for reference in &review.disposition_refs {
+        let decision = decision_by_id
+            .get(&reference.record_id)
+            .ok_or_else(|| invalid("clarification decision is absent from the current plan"))?;
+        decision.verify_reference(reference, old.record().run_id())?;
+        let payload = decision.record().payload();
+        if payload.plan_ref() != Some(old.reference())
+            || payload.proposal_ids().is_empty()
+            || matches!(payload.action(), Action::Block | Action::HumanReview)
+        {
+            return Err(invalid(
+                "clarification may retain only current executable proposal decisions",
+            ));
+        }
+        for proposal_id in payload.proposal_ids() {
+            if !proposal_by_id.contains_key(proposal_id) {
+                return Err(invalid("clarification decision has an unknown proposal"));
+            }
+            preserved.insert(*proposal_id);
+        }
+    }
+    if preserved.is_empty() || preserved.len() >= old_plan.proposals.len() {
+        return Err(invalid(
+            "clarification must retain some, but not all, proposed source changes",
+        ));
+    }
+    let mut expected_dispositions = vec![];
+    for decision in original.decisions() {
+        let payload = decision.record().payload();
+        if payload.plan_ref() == Some(old.reference()) {
+            let has_preserved = payload
+                .proposal_ids()
+                .iter()
+                .any(|proposal_id| preserved.contains(proposal_id));
+            if has_preserved
+                && !payload
+                    .proposal_ids()
+                    .iter()
+                    .all(|proposal_id| preserved.contains(proposal_id))
+            {
+                return Err(invalid(
+                    "clarification cannot split a single policy decision across proposals",
+                ));
+            }
+            if has_preserved {
+                expected_dispositions.push(decision.reference());
+            }
+        }
+    }
+    expected_dispositions.sort_by_key(|reference| reference.record_id);
+    if review.disposition_refs != expected_dispositions {
+        return Err(invalid(
+            "clarification must contain every decision for each selected proposal",
+        ));
+    }
+
+    // The old verified candidate contains all source blobs. Reverse its exact
+    // proposals to reconstruct the original immutable input manifest.
+    let mut input_entries = original.expected().entries().to_vec();
+    for proposal in &old_plan.proposals {
+        let source = original
+            .blobs()
+            .get(&proposal.before_blob_hash)
+            .ok_or(IdentityError::MissingBlob)?;
+        let entry = input_entries
+            .iter_mut()
+            .find(|entry| entry.path() == &proposal.path)
+            .ok_or_else(|| invalid("prior proposal path is absent from its candidate"))?;
+        let Entry::File {
+            blob_hash,
+            size_bytes,
+            ..
+        } = entry
+        else {
+            return Err(invalid("prior proposal replaces a non-file entry"));
+        };
+        if *blob_hash != proposal.after_blob_hash {
+            return Err(invalid("prior candidate does not contain its proposal output"));
+        }
+        *blob_hash = proposal.before_blob_hash;
+        *size_bytes = UInt::new(
+            u64::try_from(source.len()).map_err(|_| IdentityError::InvalidUInt)?,
+        );
+    }
+    let input = ArtifactManifest::new(input_entries)?;
+    if input.digest()? != old_plan.input_artifact_hash {
+        return Err(invalid("prior plan cannot reconstruct its exact source artifact"));
+    }
+    input.verify_blobs(|hash| original.blobs().get(hash))?;
+
+    let mut used = BTreeSet::new();
+    used.insert(old.record().record_id());
+    used.insert(clarification.record().record_id());
+    for decision in original.decisions() {
+        used.insert(decision.record().record_id());
+    }
+    for proposal in &old_plan.proposals {
+        used.insert(RecordId::from_random_bytes(*proposal.proposal_id.as_bytes()));
+    }
+    let mut next_identity = || -> Result<[u8; 16], IdentityError> {
+        let bytes = new_id()?;
+        if !used.insert(RecordId::from_random_bytes(bytes)) {
+            return Err(invalid("clarified plan generated a reused identity"));
+        }
+        Ok(bytes)
+    };
+    let plan_id = RecordId::from_random_bytes(next_identity()?);
+    let mut old_to_new = BTreeMap::new();
+    let mut proposals = vec![];
+    for proposal in &old_plan.proposals {
+        if preserved.contains(&proposal.proposal_id) {
+            continue;
+        }
+        let mut next = proposal.clone();
+        next.proposal_id = ProposalId::from_random_bytes(next_identity()?);
+        old_to_new.insert(proposal.proposal_id, next.proposal_id);
+        proposals.push(next);
+    }
+
+    let mut entries = input.entries().to_vec();
+    let mut files = BTreeMap::new();
+    for entry in input.entries() {
+        if let Entry::File {
+            path, blob_hash, ..
+        } = entry
+        {
+            files.insert(
+                path.clone(),
+                original
+                    .blobs()
+                    .get(blob_hash)
+                    .ok_or(IdentityError::MissingBlob)?
+                    .clone(),
+            );
+        }
+    }
+    let mut replacement_bytes = 0u64;
+    for proposal in &proposals {
+        let entry = entries
+            .iter_mut()
+            .find(|entry| entry.path() == &proposal.path)
+            .ok_or_else(|| invalid("clarified proposal adds an unsupported path"))?;
+        let Entry::File {
+            blob_hash,
+            size_bytes,
+            ..
+        } = entry
+        else {
+            return Err(invalid("clarified proposal replaces a directory"));
+        };
+        if *blob_hash != proposal.before_blob_hash {
+            return Err(invalid("clarified proposal has a stale source binding"));
+        }
+        let replacement = original
+            .blobs()
+            .get(&proposal.after_blob_hash)
+            .ok_or(IdentityError::MissingBlob)?;
+        proposal.replacement.verify(Some(replacement))?;
+        replacement_bytes = replacement_bytes
+            .checked_add(proposal.replacement.size_bytes.get())
+            .ok_or(IdentityError::InvalidUInt)?;
+        files.insert(proposal.path.clone(), replacement.clone());
+        *blob_hash = proposal.after_blob_hash;
+        *size_bytes = proposal.replacement.size_bytes;
+    }
+    let expected = ArtifactManifest::new(entries)?;
+    let mut limitations = old_plan.limitations.clone();
+    limitations.push(
+        "Human plan clarification retained selected source proposals; the linked REVIEW record preserves the exact original decision evidence."
+            .into(),
+    );
+    limitations.sort();
+    limitations.dedup();
+    let plan = StoredRecord::new(RecordEnvelope::new(
+        plan_id,
+        old.record().run_id(),
+        recorded_at,
+        None,
+        PlanPayload {
+            previous_plan_ref: Some(old.reference()),
+            input_artifact_hash: old_plan.input_artifact_hash,
+            expected_output_artifact_hash: expected.digest()?,
+            policy_ref: old_plan.policy_ref,
+            proposals,
+            model_call_refs: vec![],
+            limitations,
+        },
+    )?)?;
+
+    let mut decisions = vec![];
+    let mut evaluations = vec![];
+    for old_decision in original.decisions() {
+        let payload = old_decision.record().payload();
+        let (plan_ref, proposal_ids) = match payload.plan_ref() {
+            Some(reference) if reference == old.reference() => {
+                if payload.proposal_ids().is_empty() {
+                    return Err(invalid("prior plan decision omits its proposal identity"));
+                }
+                if payload
+                    .proposal_ids()
+                    .iter()
+                    .all(|proposal_id| preserved.contains(proposal_id))
+                {
+                    (None, vec![])
+                } else {
+                    let ids = payload
+                        .proposal_ids()
+                        .iter()
+                        .map(|proposal_id| {
+                            old_to_new
+                                .get(proposal_id)
+                                .copied()
+                                .ok_or_else(|| invalid("clarified proposal mapping is incomplete"))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    (Some(plan.reference()), ids)
+                }
+            }
+            None => (None, vec![]),
+            _ => return Err(invalid("prior decision belongs to another plan")),
+        };
+        let payload = DecisionPayload::new(DecisionData {
+            artifact_hash: payload.artifact_hash(),
+            plan_ref,
+            proposal_ids,
+            finding_refs: payload.finding_refs().to_vec(),
+            policy_ref: payload.policy_ref(),
+            action: payload.action(),
+            matched_rule_ids: payload.matched_rule_ids().to_vec(),
+            reason_codes: payload.reason_codes().to_vec(),
+            explanation: payload.explanation().into(),
+        })?;
+        decisions.push(StoredRecord::new(RecordEnvelope::new(
+            RecordId::from_random_bytes(next_identity()?),
+            old.record().run_id(),
+            recorded_at,
+            None,
+            payload,
+        )?)?);
+    }
+    decisions.sort_by_key(|decision| decision.reference().record_id);
+    for evaluation in original.evaluations() {
+        let proposal_id = match evaluation.proposal_id {
+            Some(proposal_id) if preserved.contains(&proposal_id) => None,
+            Some(proposal_id) => Some(
+                old_to_new
+                    .get(&proposal_id)
+                    .copied()
+                    .ok_or_else(|| invalid("clarified eligibility mapping is incomplete"))?,
+            ),
+            None => None,
+        };
+        evaluations.push(EvaluationInput {
+            proposal_id,
+            finding_ref: evaluation.finding_ref,
+            facts: evaluation.facts.clone(),
+            explicit_request: evaluation.explicit_request,
+            validation_preserved: evaluation.validation_preserved,
+        });
+    }
+    let old_verified = original
+        .verified()
+        .ok_or_else(|| invalid("prior plan has no verified candidate"))?;
+    let mut decision_refs = decisions
+        .iter()
+        .map(StoredRecord::reference)
+        .collect::<Vec<_>>();
+    decision_refs.sort_by_key(|reference| reference.record_id);
+    let verified = VerifiedPlan {
+        run_id: old_verified.run_id,
+        run_ref: old_verified.run_ref,
+        capture_ref: old_verified.capture_ref,
+        policy_ref: old_verified.policy_ref,
+        plan: plan.clone(),
+        manifest: expected.clone(),
+        files,
+        decision_refs,
+        changed_files: u64::try_from(plan.record().payload().proposals.len())
+            .map_err(|_| IdentityError::InvalidUInt)?,
+        replacement_bytes,
+    };
+    Ok(BuiltCleanupPlan {
+        plan,
+        expected,
+        blobs: original.blobs().clone(),
+        decisions,
+        evaluations,
+        verified: Some(verified),
+    })
+}
+
 pub fn verify(e: PlanEvidence<'_>) -> Result<VerifiedPlan, IdentityError> {
     verify_with_calls(e, &[])
 }
@@ -1131,6 +1487,13 @@ mod cleanup_tests {
             Ok([n; 16])
         }
     }
+    fn replan_ids() -> impl FnMut() -> Result<[u8; 16], IdentityError> {
+        let mut n = 199u8;
+        move || {
+            n = n.checked_add(1).ok_or(IdentityError::InvalidUInt)?;
+            Ok([n; 16])
+        }
+    }
     impl Real {
         fn new(files: &[(&str, &[u8])]) -> Self {
             let disk = Temp::new();
@@ -1232,6 +1595,118 @@ mod cleanup_tests {
             )])
         }
     }
+
+    #[test]
+    fn selected_replan_retains_human_preserved_source_and_rebinds_decisions() {
+        let f = Real::new(&[
+            ("a.rs", b"// Generated by Sample\nfn a() {}\n"),
+            ("b.rs", b"// Generated by Sample\nfn b() {}\n"),
+        ]);
+        let original = f.build();
+        let retained = original
+            .plan()
+            .record()
+            .payload()
+            .proposals
+            .iter()
+            .find(|proposal| proposal.path.as_str() == "a.rs")
+            .unwrap();
+        let mut dispositions = original
+            .decisions()
+            .iter()
+            .filter(|decision| {
+                decision.record().payload().plan_ref() == Some(original.plan().reference())
+                    && decision
+                        .record()
+                        .payload()
+                        .proposal_ids()
+                        .contains(&retained.proposal_id)
+            })
+            .map(StoredRecord::reference)
+            .collect::<Vec<_>>();
+        dispositions.sort_by_key(|reference| reference.record_id);
+        let review = StoredRecord::new(
+            RecordEnvelope::new(
+                id(90),
+                run_id(),
+                now(11),
+                None,
+                ReviewPayload {
+                    artifact_hash: original.plan().record().payload().expected_output_artifact_hash,
+                    plan_ref: original.plan().reference(),
+                    transformation_refs: vec![],
+                    validation_refs: vec![],
+                    disposition_refs: dispositions,
+                    policy_ref: original.plan().record().payload().policy_ref,
+                    reviewer: super::tests::actor(),
+                    decision: ReviewDecision::Rework,
+                    limitations: vec!["Human-selected source preservation.".into()],
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let narrowed = replan_selected(&original, &review, now(11), replan_ids()).unwrap();
+        assert_eq!(
+            narrowed.plan().record().payload().previous_plan_ref,
+            Some(original.plan().reference())
+        );
+        assert_eq!(narrowed.plan().record().payload().proposals.len(), 1);
+        assert_eq!(
+            narrowed.plan().record().payload().proposals[0].path.as_str(),
+            "b.rs"
+        );
+        let retained_entry = narrowed
+            .expected()
+            .entry(&"a.rs".parse().unwrap())
+            .unwrap();
+        assert!(matches!(retained_entry, Entry::File { blob_hash, .. } if *blob_hash == retained.before_blob_hash));
+        assert!(narrowed.verified().is_some());
+        assert!(narrowed.decisions().iter().any(|decision| {
+            decision.record().payload().finding_refs() == retained.finding_refs.as_slice()
+                && decision.record().payload().plan_ref().is_none()
+                && decision.record().payload().proposal_ids().is_empty()
+        }));
+    }
+
+    #[test]
+    fn selected_replan_rejects_retaining_every_proposal() {
+        let f = Real::new(&[
+            ("a.rs", b"// Generated by Sample\nfn a() {}\n"),
+            ("b.rs", b"// Generated by Sample\nfn b() {}\n"),
+        ]);
+        let original = f.build();
+        let mut dispositions = original
+            .decisions()
+            .iter()
+            .filter(|decision| decision.record().payload().plan_ref() == Some(original.plan().reference()))
+            .map(StoredRecord::reference)
+            .collect::<Vec<_>>();
+        dispositions.sort_by_key(|reference| reference.record_id);
+        let review = StoredRecord::new(
+            RecordEnvelope::new(
+                id(90),
+                run_id(),
+                now(11),
+                None,
+                ReviewPayload {
+                    artifact_hash: original.plan().record().payload().expected_output_artifact_hash,
+                    plan_ref: original.plan().reference(),
+                    transformation_refs: vec![],
+                    validation_refs: vec![],
+                    disposition_refs: dispositions,
+                    policy_ref: original.plan().record().payload().policy_ref,
+                    reviewer: super::tests::actor(),
+                    decision: ReviewDecision::Rework,
+                    limitations: vec!["Human-selected source preservation.".into()],
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(replan_selected(&original, &review, now(11), replan_ids()).is_err());
+    }
+
     #[test]
     fn model_refactor_combines_registered_cleanup_and_preserves_protected_notice() {
         use crate::domain::{

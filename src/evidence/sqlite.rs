@@ -27,8 +27,9 @@ use crate::{
         },
         lifecycle::{Outcome, RunMode, Stage, Transition},
         records::{
-            AuthorizationPayload, GrantKind, PlanPayload, RecordPayload, RevocationPayload,
-            StoredRecord, TransformationPayload,
+            Actor, AuthorizationPayload, DecisionPayload, GrantKind, PlanPayload,
+            RecordPayload, RevocationPayload, ReviewPayload, StoredRecord,
+            TransformationPayload,
         },
     },
     ports::store::{MutationIntent, MutationJournal, WriterCheckpoint},
@@ -884,6 +885,18 @@ impl SqliteJournal {
             return Err(invalid("planning is outside the initial or rework gate"));
         }
         let mut h = self.wash_checkpoint(expected, stage)?;
+        if stage == Stage::Planning
+            && h.events.last().is_some_and(|event| {
+                event.event().transition().is_some_and(|transition| {
+                    transition.from() == Some(Stage::AwaitingAuthorization)
+                        && transition.to() == Stage::Planning
+                })
+            })
+        {
+            return Err(invalid(
+                "selected source replan must record its clarification and derivative plan together",
+            ));
+        }
         plan.verify_reference(&plan.reference(), h.run_id)?;
         let latest = h
             .events
@@ -941,6 +954,105 @@ impl SqliteJournal {
                 None,
             )
             .map_err(|_| invalid("invalid WASH authorization transition"))?,
+            vec![plan.reference()],
+            at,
+        )?;
+        self.commit(h, WriteKind::Other)
+    }
+    /// Atomically retain a human plan-clarification REVIEW and the narrowed
+    /// PLAN/DECISION closure it authorizes for reconsideration. This changes no
+    /// source bytes and creates no CHANGE grant; the new plan returns to the
+    /// normal AWAITING_AUTHORIZATION boundary.
+    pub fn record_clarified_wash_plan(
+        &mut self,
+        expected: Checkpoint,
+        review: &StoredRecord<ReviewPayload>,
+        batch: EvidenceBatch,
+        plan: &StoredRecord<PlanPayload>,
+        session: &Actor,
+        at: Timestamp,
+    ) -> Result<(), IdentityError> {
+        let mut h = self.wash_checkpoint(expected, Stage::AwaitingAuthorization)?;
+        review.verify_reference(&review.reference(), h.run_id)?;
+        plan.verify_reference(&plan.reference(), h.run_id)?;
+        let review_payload = review.record().payload();
+        if review_payload.reviewer != *session
+            || review.record().recorded_at() != at
+            || plan.record().recorded_at() != at
+            || Some(plan.record().payload().input_artifact_hash)
+                != self.view.writer.active_artifact
+            || review_payload.plan_ref != h
+                .events
+                .iter()
+                .rev()
+                .flat_map(|event| event.event().record_refs())
+                .find(|reference| matches!(h.resolve(**reference), Ok(RecordObject::Plan(_))))
+                .copied()
+                .ok_or(invalid("current WASH plan is missing"))?
+        {
+            return Err(invalid("clarification is stale or belongs to another plan"));
+        }
+        let mut decisions = vec![];
+        let mut plans = 0usize;
+        for record in &batch.records {
+            match record {
+                RecordObject::Plan(found) if found.reference() == plan.reference() => plans += 1,
+                RecordObject::Decision(decision) => decisions.push(decision.clone()),
+                _ => {
+                    return Err(invalid(
+                        "clarified plan batch contains unsupported evidence",
+                    ));
+                }
+            }
+        }
+        if plans != 1 {
+            return Err(invalid("clarified plan batch does not contain its exact PLAN"));
+        }
+        crate::review::binding::clarified_replan(&h, review, plan, &decisions)?;
+        let refs = batch
+            .records
+            .iter()
+            .map(RecordObject::reference)
+            .collect::<Vec<_>>();
+        for (hash, bytes) in &batch.blobs {
+            self.blobs.put(*hash, bytes)?;
+        }
+        Self::merge(
+            &mut h,
+            EvidenceBatch {
+                records: vec![RecordObject::new(review)?],
+                ..Default::default()
+            },
+        )?;
+        Self::merge(&mut h, batch)?;
+        if h.plan(plan.reference())? != plan {
+            return Err(invalid(
+                "persisted clarified plan differs from the supplied PLAN",
+            ));
+        }
+        Self::add_at(&mut h, vec![review.reference()], at)?;
+        Self::transition_at(
+            &mut h,
+            Transition::new(
+                Some(Stage::AwaitingAuthorization),
+                Stage::Planning,
+                None,
+                None,
+            )
+            .map_err(|_| invalid("invalid plan clarification transition"))?,
+            vec![review.reference()],
+            at,
+        )?;
+        Self::add_at(&mut h, refs, at)?;
+        Self::transition_at(
+            &mut h,
+            Transition::new(
+                Some(Stage::Planning),
+                Stage::AwaitingAuthorization,
+                None,
+                None,
+            )
+            .map_err(|_| invalid("invalid clarified plan authorization transition"))?,
             vec![plan.reference()],
             at,
         )?;

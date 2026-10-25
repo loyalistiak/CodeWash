@@ -102,6 +102,39 @@ impl History {
             _ => Err(invalid("reference must resolve to PLAN")),
         }
     }
+    /// Return the exact decision batch recorded alongside one PLAN. Looking at
+    /// the event batch rather than every matching decision prevents a later
+    /// replan from borrowing stale dispositions with the same artifact hash.
+    pub fn plan_decisions(
+        &self,
+        plan: RecordRef,
+    ) -> Result<Vec<&StoredRecord<DecisionPayload>>, IdentityError> {
+        self.plan(plan)?;
+        let batches = self
+            .events
+            .iter()
+            .filter(|event| {
+                event.event().event_type() == EventType::RecordsAdded
+                    && event.event().record_refs().contains(&plan)
+            })
+            .collect::<Vec<_>>();
+        let [batch] = batches.as_slice() else {
+            return Err(invalid("PLAN must have one exact recorded decision batch"));
+        };
+        let mut plans = 0usize;
+        let mut decisions = vec![];
+        for reference in batch.event().record_refs() {
+            match self.resolve(*reference)? {
+                RecordObject::Plan(found) if found.reference() == plan => plans += 1,
+                RecordObject::Decision(decision) => decisions.push(decision),
+                _ => return Err(invalid("PLAN batch contains unsupported evidence")),
+            }
+        }
+        if plans != 1 {
+            return Err(invalid("PLAN batch does not contain its exact plan once"));
+        }
+        Ok(decisions)
+    }
     pub fn authorization(
         &self,
         r: RecordRef,
@@ -564,11 +597,43 @@ impl History {
         let mut published_transition = None;
         let mut reconciled_receipt = None;
         let mut export_manifest = None;
+        let mut pending_plan_clarification = None;
         for event in &self.events {
             projection.push(event).map_err(|_| {
                 invalid("journal sequence, hash, lifecycle or operation pair is invalid")
             })?;
             let e = event.event();
+            if let Some(review_ref) = pending_plan_clarification.take() {
+                if e.event_type() != EventType::RecordsAdded {
+                    return Err(invalid(
+                        "plan clarification must be followed by its derivative plan batch",
+                    ));
+                }
+                let mut plan = None;
+                let mut decisions = vec![];
+                for reference in e.record_refs() {
+                    match self.resolve(*reference)? {
+                        RecordObject::Plan(found) => {
+                            if plan.replace(found).is_some() {
+                                return Err(invalid(
+                                    "clarified plan batch contains unsupported or repeated evidence",
+                                ));
+                            }
+                        }
+                        RecordObject::Decision(decision) => decisions.push(decision.clone()),
+                        _ => {
+                            return Err(invalid(
+                                "clarified plan batch contains unsupported or repeated evidence",
+                            ));
+                        }
+                    }
+                }
+                let plan = plan.ok_or(invalid("clarified plan batch omits PLAN"))?;
+                let RecordObject::Review(review) = self.resolve(review_ref)? else {
+                    return Err(invalid("clarification transition does not reference REVIEW"));
+                };
+                crate::review::binding::clarified_replan(self, review, plan, &decisions)?;
+            }
             if let Some(reference) = reconciled_receipt.take()
                 && (e.event_type() != EventType::ExportPublished || e.record_refs() != [reference])
             {
@@ -889,7 +954,38 @@ impl History {
                     }
                     announced.insert(reference.record_id);
                 }
-                EventType::StateChanged => {}
+                EventType::StateChanged => {
+                    if e.transition().is_some_and(|transition| {
+                        transition.from() == Some(Stage::AwaitingAuthorization)
+                            && transition.to() == Stage::Planning
+                    }) {
+                        let [review_ref] = e.record_refs() else {
+                            return Err(invalid(
+                                "plan clarification transition must reference one REVIEW",
+                            ));
+                        };
+                        let RecordObject::Review(review) = self.resolve(*review_ref)? else {
+                            return Err(invalid(
+                                "plan clarification transition does not reference REVIEW",
+                            ));
+                        };
+                        if !announced.contains(&review_ref.record_id) {
+                            return Err(invalid(
+                                "plan clarification REVIEW was not announced before its transition",
+                            ));
+                        }
+                        if !crate::review::binding::is_plan_clarification(
+                            review.record().payload(),
+                        ) {
+                            return Err(invalid(
+                                "AWAITING_AUTHORIZATION replan requires plan clarification evidence",
+                            ));
+                        }
+                        if pending_plan_clarification.replace(*review_ref).is_some() {
+                            return Err(invalid("plan clarification transition is repeated"));
+                        }
+                    }
+                }
             }
         }
         if reconciled_receipt.is_some() {
@@ -903,6 +999,11 @@ impl History {
         if validation_transition.is_some() {
             return Err(invalid(
                 "mutation completion lacks atomic VALIDATING transition",
+            ));
+        }
+        if pending_plan_clarification.is_some() {
+            return Err(invalid(
+                "plan clarification lacks its derivative plan batch",
             ));
         }
         if seen_intents.len() != self.intents.len() {

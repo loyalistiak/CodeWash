@@ -59,6 +59,7 @@ impl ChangeAction {
 
 /// Facts must be measured against these exact captured bytes and location.
 /// Optional classifications include format/syntax context and notice eligibility.
+#[derive(Clone)]
 pub struct EligibilityFacts {
     pub artifact_hash: Digest,
     pub location: Location,

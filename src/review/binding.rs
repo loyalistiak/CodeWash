@@ -2,14 +2,293 @@
 use crate::{
     domain::{
         event::EventType,
-        identity::{IdentityError, RecordRef, Timestamp},
+        identity::{IdentityError, ProposalId, RecordRef, Timestamp},
         lifecycle::Stage,
         policy::{Action, OptionalFailure},
-        records::*,
+        records::{DecisionData, ProposalAction, *},
         validation::{Aggregate, CheckStatus, ValidationStage, invalid},
     },
     evidence::journal::{History, RecordObject},
 };
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A REWORK review with no applied transformation or validation evidence is a
+/// plan clarification: the owner wants selected source proposals retained and
+/// requires a fresh plan before any CHANGE authority can exist.
+pub fn is_plan_clarification(review: &ReviewPayload) -> bool {
+    review.decision == ReviewDecision::Rework
+        && review.transformation_refs.is_empty()
+        && review.validation_refs.is_empty()
+}
+
+/// Validate the immutable human selection and return the original proposal IDs
+/// that must be absent from the derivative plan.
+pub fn plan_clarification(
+    h: &History,
+    review: &StoredRecord<ReviewPayload>,
+) -> Result<BTreeSet<ProposalId>, IdentityError> {
+    review.verify_reference(&review.reference(), h.run_id)?;
+    let p = review.record().payload();
+    if !is_plan_clarification(p) {
+        return Err(invalid("review is not a plan clarification"));
+    }
+    if !h.events.iter().any(|event| {
+        event.event().event_type() == EventType::StateChanged
+            && event.event().transition().is_some_and(|transition| {
+                transition.to() == Stage::AwaitingAuthorization
+            })
+            && event.event().record_refs() == [p.plan_ref]
+    }) {
+        return Err(invalid("plan clarification has no current plan authorization gate"));
+    }
+    let plan = h.plan(p.plan_ref)?;
+    let plan_payload = plan.record().payload();
+    let RecordObject::Policy(policy) = h.resolve(p.policy_ref)? else {
+        return Err(invalid("plan clarification policy is not POLICY"));
+    };
+    let RecordObject::Run(run) = h.resolve(RecordRef {
+        record_id: h.run_id.record_id(),
+        record_hash: h
+            .records
+            .get(&h.run_id.record_id())
+            .ok_or(invalid("plan clarification has no RUN"))?
+            .reference()
+            .record_hash,
+    })?
+    else {
+        return Err(invalid("plan clarification RUN is not RUN"));
+    };
+    if p.reviewer != run.record().payload().requested_by
+        || p.artifact_hash != plan_payload.expected_output_artifact_hash
+        || p.policy_ref != plan_payload.policy_ref
+        || review.record().recorded_at() < plan.record().recorded_at()
+        || review.record().recorded_at() >= run.record().payload().limits.deadline_at
+        || plan_payload.previous_plan_ref.is_some()
+        || !plan_payload.model_call_refs.is_empty()
+        || plan_payload.proposals.is_empty()
+        || plan_payload.proposals.iter().any(|proposal| {
+            proposal.action != ProposalAction::Remove
+                || proposal.refactor_request.is_some()
+                || proposal.intended_behavior_change.is_some()
+        })
+    {
+        return Err(invalid(
+            "plan clarification does not bind an initial deterministic plan",
+        ));
+    }
+    policy.verify_reference(&p.policy_ref, h.run_id)?;
+    h.manifest(p.artifact_hash)?;
+
+    let proposals = plan_payload
+        .proposals
+        .iter()
+        .map(|proposal| (proposal.proposal_id, proposal))
+        .collect::<BTreeMap<_, _>>();
+    let decisions = h.plan_decisions(p.plan_ref)?;
+    let by_reference = decisions
+        .iter()
+        .map(|decision| (decision.reference().record_id, *decision))
+        .collect::<BTreeMap<_, _>>();
+    let mut selected = BTreeSet::new();
+    for reference in &p.disposition_refs {
+        let decision = by_reference
+            .get(&reference.record_id)
+            .ok_or(invalid("clarification decision is outside its plan batch"))?;
+        decision.verify_reference(reference, h.run_id)?;
+        let decision = decision.record().payload();
+        if decision.plan_ref() != Some(p.plan_ref)
+            || decision.proposal_ids().is_empty()
+            || matches!(decision.action(), Action::Block | Action::HumanReview)
+        {
+            return Err(invalid(
+                "clarification decision is not an executable plan disposition",
+            ));
+        }
+        for proposal_id in decision.proposal_ids() {
+            if !proposals.contains_key(proposal_id) {
+                return Err(invalid("clarification decision has an unknown proposal"));
+            }
+            selected.insert(*proposal_id);
+        }
+    }
+    if selected.is_empty() || selected.len() >= proposals.len() {
+        return Err(invalid(
+            "clarification must retain some, but not all, source proposals",
+        ));
+    }
+    let mut expected = vec![];
+    for decision in decisions {
+        let payload = decision.record().payload();
+        if payload.plan_ref() == Some(p.plan_ref) {
+            let touches_selected = payload
+                .proposal_ids()
+                .iter()
+                .any(|proposal_id| selected.contains(proposal_id));
+            if touches_selected
+                && !payload
+                    .proposal_ids()
+                    .iter()
+                    .all(|proposal_id| selected.contains(proposal_id))
+            {
+                return Err(invalid(
+                    "clarification splits one policy disposition across proposals",
+                ));
+            }
+            if touches_selected {
+                expected.push(decision.reference());
+            }
+        }
+    }
+    expected.sort_by_key(|reference| reference.record_id);
+    if expected != p.disposition_refs {
+        return Err(invalid(
+            "clarification does not contain the complete selected decision set",
+        ));
+    }
+    Ok(selected)
+}
+
+/// Check a derivative PLAN and its newly recorded DECISION batch against the
+/// exact selected provenance above. The new proposal IDs are intentionally
+/// fresh, while every byte-level proposal and policy decision remains a direct
+/// descendant of the prior verified plan.
+pub fn clarified_replan(
+    h: &History,
+    review: &StoredRecord<ReviewPayload>,
+    plan: &StoredRecord<PlanPayload>,
+    decisions: &[StoredRecord<DecisionPayload>],
+) -> Result<(), IdentityError> {
+    let selected = plan_clarification(h, review)?;
+    let old = h.plan(review.record().payload().plan_ref)?;
+    let old_payload = old.record().payload();
+    let new_payload = plan.record().payload();
+    if plan.record().run_id() != h.run_id
+        || plan.record().recorded_at() < review.record().recorded_at()
+        || new_payload.previous_plan_ref != Some(old.reference())
+        || new_payload.input_artifact_hash != old_payload.input_artifact_hash
+        || new_payload.policy_ref != old_payload.policy_ref
+        || !new_payload.model_call_refs.is_empty()
+        || new_payload.proposals.iter().any(|proposal| {
+            proposal.action != ProposalAction::Remove
+                || proposal.refactor_request.is_some()
+                || proposal.intended_behavior_change.is_some()
+        })
+    {
+        return Err(invalid("clarified plan breaks its source or policy binding"));
+    }
+    let old_by_id = old_payload
+        .proposals
+        .iter()
+        .map(|proposal| (proposal.proposal_id, proposal))
+        .collect::<BTreeMap<_, _>>();
+    let mut mappings = BTreeMap::new();
+    for proposal in &new_payload.proposals {
+        let matching = old_payload
+            .proposals
+            .iter()
+            .filter(|old_proposal| !selected.contains(&old_proposal.proposal_id))
+            .filter(|old_proposal| {
+                let mut expected = (**old_proposal).clone();
+                expected.proposal_id = proposal.proposal_id;
+                expected.eq(proposal)
+            })
+            .collect::<Vec<_>>();
+        let [old_proposal] = matching.as_slice() else {
+            return Err(invalid(
+                "clarified plan introduces or alters a source proposal",
+            ));
+        };
+        if mappings
+            .insert(old_proposal.proposal_id, proposal.proposal_id)
+            .is_some()
+        {
+            return Err(invalid("clarified plan repeats an inherited proposal"));
+        }
+    }
+    if old_payload.proposals.iter().any(|proposal| {
+        let retained = mappings.contains_key(&proposal.proposal_id);
+        (selected.contains(&proposal.proposal_id) && retained)
+            || (!selected.contains(&proposal.proposal_id) && !retained)
+    }) {
+        return Err(invalid("clarified plan omits or retains the wrong proposal set"));
+    }
+    if mappings.len() + selected.len() != old_by_id.len() {
+        return Err(invalid("clarified proposal inventory is incomplete"));
+    }
+
+    let old_decisions = h.plan_decisions(old.reference())?;
+    if decisions.len() != old_decisions.len() {
+        return Err(invalid("clarified plan decision inventory is incomplete"));
+    }
+    let mut seen = BTreeSet::new();
+    for decision in decisions {
+        decision.verify_reference(&decision.reference(), h.run_id)?;
+        if decision.record().recorded_at() != plan.record().recorded_at()
+            || !seen.insert(decision.reference().record_id)
+        {
+            return Err(invalid("clarified decision identity or time is invalid"));
+        }
+    }
+    let mut matched = BTreeSet::new();
+    for old_decision in old_decisions {
+        let old_payload = old_decision.record().payload();
+        let (plan_ref, proposal_ids) = match old_payload.plan_ref() {
+            Some(reference) if reference == old.reference() => {
+                if old_payload.proposal_ids().is_empty() {
+                    return Err(invalid("prior plan decision omits its proposal identity"));
+                }
+                if old_payload
+                    .proposal_ids()
+                    .iter()
+                    .all(|proposal_id| selected.contains(proposal_id))
+                {
+                    (None, vec![])
+                } else {
+                    let proposal_ids = old_payload
+                        .proposal_ids()
+                        .iter()
+                        .map(|proposal_id| {
+                            mappings
+                                .get(proposal_id)
+                                .copied()
+                                .ok_or(invalid("clarified decision mapping is incomplete"))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    (Some(plan.reference()), proposal_ids)
+                }
+            }
+            None => (None, vec![]),
+            _ => return Err(invalid("prior decision belongs to a different plan")),
+        };
+        let expected = DecisionPayload::new(DecisionData {
+            artifact_hash: old_payload.artifact_hash(),
+            plan_ref,
+            proposal_ids,
+            finding_refs: old_payload.finding_refs().to_vec(),
+            policy_ref: old_payload.policy_ref(),
+            action: old_payload.action(),
+            matched_rule_ids: old_payload.matched_rule_ids().to_vec(),
+            reason_codes: old_payload.reason_codes().to_vec(),
+            explanation: old_payload.explanation().into(),
+        })?;
+        let matching = decisions
+            .iter()
+            .filter(|decision| decision.record().payload() == &expected)
+            .collect::<Vec<_>>();
+        let [decision] = matching.as_slice() else {
+            return Err(invalid(
+                "clarified plan omits or changes a policy disposition",
+            ));
+        };
+        if !matched.insert(decision.reference().record_id) {
+            return Err(invalid("clarified decisions are ambiguous"));
+        }
+    }
+    if matched.len() != decisions.len() {
+        return Err(invalid("clarified plan has an unbound decision"));
+    }
+    Ok(())
+}
 pub fn reports<'a>(
     h: &'a History,
     refs: &[RecordRef],
@@ -63,6 +342,22 @@ pub fn verify(h: &History, review: &StoredRecord<ReviewPayload>) -> Result<(), I
         ));
     }
     h.manifest(p.artifact_hash)?;
+    if is_plan_clarification(p) {
+        plan_clarification(h, review)?;
+        if !h.events.iter().any(|event| {
+            event.event().event_type() == EventType::StateChanged
+                && event.event().transition().is_some_and(|transition| {
+                    transition.from() == Some(Stage::AwaitingAuthorization)
+                        && transition.to() == Stage::Planning
+                })
+                && event.event().record_refs() == [review.reference()]
+        }) {
+            return Err(invalid(
+                "plan clarification lacks its planning transition",
+            ));
+        }
+        return Ok(());
+    }
     if p.decision != ReviewDecision::ApproveExport {
         return Ok(());
     }

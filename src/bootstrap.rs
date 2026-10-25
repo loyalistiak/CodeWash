@@ -17,8 +17,8 @@ use crate::{
         cli::{CliMessage, GateKind, MessageKind},
         error::BuiltinReason,
         identity::{
-            Digest, IdentityError, OperationId, RecordId, RecordRef, RunId, Timestamp, UInt,
-            WireVersion, canonical_json, decode_json,
+            Digest, IdentityError, OperationId, ProposalId, RecordId, RecordRef, RunId,
+            Timestamp, UInt, WireVersion, canonical_json, decode_json,
         },
         lifecycle::{Outcome, RunMode, Stage},
         policy::{Action, AutomationMode, PolicyConfiguration, ProfilePin, RuleCategory},
@@ -867,8 +867,9 @@ fn view(h: &History) -> Result<View, IdentityError> {
         }
         for p in &plan.record().payload().proposals {
             summary.push_str(&format!(
-                "\n{}: {} -> {} ({} bytes)",
+                "\n{} [proposal {}]: {} -> {} ({} bytes)",
                 crate::cli::render::label(p.path.as_str()),
+                p.proposal_id,
                 p.before_blob_hash,
                 p.after_blob_hash,
                 p.replacement.size_bytes
@@ -941,8 +942,8 @@ fn present_diffs(args: &Args, h: &History, root: &Path) -> Result<(), IdentityEr
         let before = store.read(p.before_blob_hash)?;
         let after = store.read(p.after_blob_hash)?;
         let mut chunk = format!(
-            "Complete replacement diff: {label}\nBefore {}\nAfter {}\n",
-            p.before_blob_hash, p.after_blob_hash
+            "Complete replacement diff: {label} [proposal {}]\nBefore {}\nAfter {}\n",
+            p.proposal_id, p.before_blob_hash, p.after_blob_hash
         );
         for (prefix, bytes) in [("-", before), ("+", after)] {
             let text = std::str::from_utf8(&bytes)
@@ -1018,6 +1019,7 @@ fn wait_gate(
     server: &RefCell<Server>,
     v: &View,
     gate: GateKind,
+    allow_plan_clarification: bool,
     deadline: Timestamp,
     flag: &AtomicBool,
 ) -> Result<ControlAction, IdentityError> {
@@ -1030,6 +1032,7 @@ fn wait_gate(
     }
     let choices = match gate {
         GateKind::Run => vec!["authorize", "cancel"],
+        GateKind::Change if allow_plan_clarification => vec!["approve", "preserve", "cancel"],
         GateKind::Change => vec!["approve", "cancel"],
         GateKind::Candidate => vec!["approve", "rework", "reject"],
         GateKind::Export => vec!["export", "wait", "cancel"],
@@ -1037,6 +1040,7 @@ fn wait_gate(
     };
     let mut typed = vec![];
     let mut destination_input = false;
+    let mut preserve_input = false;
     if interactive {
         print!("Choose [{}]: ", choices.join(" / "));
         ioerr(io::stdout().flush())?;
@@ -1060,6 +1064,20 @@ fn wait_gate(
                                 destination: value.into(),
                             });
                         }
+                    } else if preserve_input {
+                        let parsed = value
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                            .map(|value| value.parse::<ProposalId>())
+                            .collect::<Result<Vec<_>, _>>();
+                        if let Ok(preserve) = parsed
+                            && !preserve.is_empty()
+                        {
+                            return Ok(ControlAction::Clarify { preserve });
+                        }
+                        print!("Enter one or more comma-separated proposal IDs: ");
+                        ioerr(io::stdout().flush())?;
                     } else {
                         match value {
                             "authorize" if gate == GateKind::Run => {
@@ -1067,6 +1085,13 @@ fn wait_gate(
                             }
                             "approve" if gate == GateKind::Change => {
                                 return Ok(ControlAction::ApproveChange {});
+                            }
+                            "preserve"
+                                if gate == GateKind::Change && allow_plan_clarification =>
+                            {
+                                preserve_input = true;
+                                print!("Proposal IDs to retain as source (comma-separated): ");
+                                ioerr(io::stdout().flush())?;
                             }
                             "approve" if gate == GateKind::Candidate => {
                                 return Ok(ControlAction::Review {
@@ -1134,9 +1159,11 @@ fn wait_gate(
                     | (ControlAction::Revoke { .. }, _)
                     | (ControlAction::AuthorizeRun {}, GateKind::Run)
                     | (ControlAction::ApproveChange {}, GateKind::Change)
+                    | (ControlAction::Clarify { .. }, GateKind::Change)
                     | (ControlAction::Review { .. }, GateKind::Candidate)
                     | (ControlAction::Export { .. }, GateKind::Export)
-            );
+            ) && (!matches!(&req.command, ControlAction::Clarify { .. })
+                || allow_plan_clarification);
             let grant_valid = if let ControlAction::Revoke { grant } = req.command {
                 let root = server.borrow().root().to_path_buf();
                 SqliteJournal::snapshot(&root)
@@ -1387,7 +1414,7 @@ fn run_wash_owner(
         args.contexts
     ));
     let deadline = ctx.run.record().payload().limits.deadline_at;
-    if wait_gate(args, &server, &preview, GateKind::Run, deadline, flag)?
+    if wait_gate(args, &server, &preview, GateKind::Run, false, deadline, flag)?
         != (ControlAction::AuthorizeRun {})
     {
         let mut v = preview;
@@ -1515,26 +1542,76 @@ fn run_wash_owner(
         }
         CheckedWash::Ready { wash, validation } => (wash, validation),
     };
-    let v = view(&wash.journal().history()?)?;
+    let mut v = view(&wash.journal().history()?)?;
     present_diffs(args, &wash.journal().history()?, &root)?;
     if close_held_plan(&mut wash, &server)? {
         return finish(args, &wash);
     }
     let bounded = cfg.automation.mode == AutomationMode::Bounded;
-    let action = if bounded {
-        ControlAction::ApproveChange {}
-    } else {
-        wait_gate(args, &server, &v, GateKind::Change, deadline, flag)?
-    };
-    if action != (ControlAction::ApproveChange {}) {
-        revoke_at_gate(&mut wash, ctx, &action)?;
-        stop(&mut wash, deadline, flag)?;
-        complete_control(
-            &server,
-            &wash.journal().history()?,
-            "Controlled stop recorded.",
-        )?;
-        return finish(args, &wash);
+    loop {
+        let action = if bounded {
+            ControlAction::ApproveChange {}
+        } else {
+            wait_gate(
+                args,
+                &server,
+                &v,
+                GateKind::Change,
+                wash.plan().supports_plan_clarification(),
+                deadline,
+                flag,
+            )?
+        };
+        match action {
+            ControlAction::ApproveChange {} => break,
+            ControlAction::Clarify { preserve } if !bounded => {
+                let clarified = wash.clarify(
+                    v.checkpoint.ok_or(invalid("checkpoint missing"))?,
+                    &ctx.actor,
+                    &preserve,
+                    &mut clock,
+                    || busy(&server, &v, &root, flag),
+                );
+                if clarified.is_err() {
+                    let mut m = message(
+                        &v,
+                        None,
+                        None,
+                        "Those proposals cannot be retained through this deterministic selection path. Refresh the displayed proposal IDs and choose a supported subset, or cancel.",
+                    );
+                    m.kind = MessageKind::Error;
+                    m.code = Some("CW_CLARIFICATION_REJECTED".into());
+                    server.borrow_mut().complete(&Response {
+                        schema_version: WireVersion::V0_1_0,
+                        accepted: false,
+                        view: v.clone(),
+                        message: m.clone(),
+                    })?;
+                    emit(args, &m)?;
+                    continue;
+                }
+                complete_control(
+                    &server,
+                    &wash.journal().history()?,
+                    "Selected source proposals were preserved in immutable review evidence; a narrower plan now awaits fresh CHANGE authority.",
+                )?;
+                v = view(&wash.journal().history()?)?;
+                present_diffs(args, &wash.journal().history()?, &root)?;
+                if close_held_plan(&mut wash, &server)? {
+                    return finish(args, &wash);
+                }
+            }
+            action => {
+                revoke_at_gate(&mut wash, ctx, &action)?;
+                stop(&mut wash, deadline, flag)?;
+                complete_control(
+                    &server,
+                    &wash.journal().history()?,
+                    "Controlled stop recorded.",
+                )?;
+                return finish(args, &wash);
+            }
+        }
     }
     let change = grant(
         ctx,
@@ -1613,6 +1690,7 @@ fn run_wash_owner(
             } else {
                 GateKind::Candidate
             },
+            false,
             deadline,
             flag,
         )?;
@@ -1688,7 +1766,15 @@ fn run_wash_owner(
                     let command = if bounded {
                         ControlAction::ApproveChange {}
                     } else {
-                        wait_gate(args, &server, &current, GateKind::Change, deadline, flag)?
+                        wait_gate(
+                            args,
+                            &server,
+                            &current,
+                            GateKind::Change,
+                            false,
+                            deadline,
+                            flag,
+                        )?
                     };
                     if command != (ControlAction::ApproveChange {}) {
                         revoke_at_gate(&mut wash, ctx, &command)?;
@@ -3720,6 +3806,7 @@ mod fixture_tests {
                     &server,
                     &v,
                     GateKind::Run,
+                    false,
                     Timestamp::from_unix_millis(
                         i64::try_from(wall().unwrap().unix_millis() + 60_000).unwrap()
                     )
