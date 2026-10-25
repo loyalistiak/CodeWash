@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/branding/codewash-logo.jpg" alt="CodeWash logo" width="480" />
+  <img src="desktop/src-tauri/icons/icon.png" alt="CodeWash icon" width="128" height="128" />
 </p>
 
 # CodeWash
