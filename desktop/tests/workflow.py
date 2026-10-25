@@ -334,9 +334,21 @@ def main():
         ui.capture(evidence / "verified-export.png")
         records = [json.loads(p.read_bytes()) for p in (exported / "evidence/records").glob("*.json")]
         policies = [r for r in records if r["record"]["record_type"] == "POLICY"]
-        assert len(policies) == 1
-        assert policies[0]["record_hash"] == policy_record_hash
-        assert policies[0]["record"]["payload"]["configuration"] == saved
+        # The portable graph keeps both the selected source policy and the
+        # effective run policy that inherits it.  Bind them exactly instead of
+        # treating policy provenance as duplicate evidence.
+        assert len(policies) == 2
+        by_hash = {r["record_hash"]: r for r in policies}
+        assert len(by_hash) == len(policies)
+        effective = by_hash[policy_record_hash]
+        assert effective["record"]["payload"]["policy_id"] == "effective"
+        inherited = effective["record"]["payload"]["configuration"]["inherited_policy_refs"]
+        assert len(inherited) == 1
+        source_ref = inherited[0]
+        source = by_hash[source_ref["record_hash"]]
+        assert source["record"]["record_id"] == source_ref["record_id"]
+        assert source["record"]["payload"]["policy_id"] == policy_id
+        assert source["record"]["payload"]["configuration"] == saved
         assert all(r["record"]["record_type"] != "MODEL_CALL" for r in records)
         reports = [r["record"]["payload"] for r in records if r["record"]["record_type"] == "VALIDATION_REPORT"]
         assert reports and all(r["aggregate"] == "PASS" for r in reports)
