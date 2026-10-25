@@ -79,6 +79,29 @@ fn source_path(path: &str) -> Result<String, IdentityError> {
         .ok_or(invalid("workspace target escapes the captured source"))?;
     Ok(relative.parse::<RelativePath>()?.to_string())
 }
+fn test_identity(check: RustCheck, name: &str) -> Result<String, IdentityError> {
+    let name = name.strip_prefix("/cw/source/").unwrap_or(name);
+    if name.is_empty()
+        || name.len() > 1024
+        || name.chars().any(char::is_control)
+        || name.starts_with('/')
+        || name.contains("://")
+    {
+        return Err(invalid("nonportable compiler/test identity"));
+    }
+    // rustdoc appends a source line to a doctest display name.  A cleanup that
+    // only removes an earlier comment may shift that line without changing the
+    // doctest itself, so comparison binds the portable path/title instead.
+    if check == RustCheck::Doctest
+        && let Some((stable, line)) = name.rsplit_once(" (line ")
+        && let Some(line) = line.strip_suffix(')')
+        && !stable.is_empty()
+        && line.parse::<u64>().is_ok_and(|line| line > 0)
+    {
+        return Ok(stable.to_owned());
+    }
+    Ok(name.to_owned())
+}
 pub fn metadata(bytes: &[u8], d: &mut Diagnostic) -> Result<(), IdentityError> {
     let v: Value = decode_json(bytes)?;
     if v["workspace_root"] != "/cw/source" {
@@ -234,15 +257,9 @@ pub fn interpret(check: RustCheck, o: &RunnerObservation, d: &mut Diagnostic) ->
                 unknown = true;
                 continue;
             };
-            let name = name.strip_prefix("/cw/source/").unwrap_or(name);
-            if name.is_empty()
-                || name.len() > 1024
-                || name.chars().any(char::is_control)
-                || name.starts_with('/')
-                || name.contains("://")
-            {
+            let Ok(name) = test_identity(check, name) else {
                 return CheckStatus::Error;
-            }
+            };
             let key = format!("{summary_count}:{name}");
             match status {
                 "ok" => {
@@ -461,7 +478,18 @@ pub(crate) mod tests {
             interpret(RustCheck::Doctest, &observation(&text, "", 0), &mut d),
             CheckStatus::Pass
         );
-        assert_eq!(d.tests, ["0:src/lib.rs - value (line 1)"]);
+        assert_eq!(d.tests, ["0:src/lib.rs - value"]);
+        let shifted = text.replace("value (line 1)", "value (line 2)");
+        let mut after = diagnostic();
+        assert_eq!(
+            interpret(
+                RustCheck::Doctest,
+                &observation(&shifted, "", 0),
+                &mut after
+            ),
+            CheckStatus::Pass
+        );
+        assert_eq!(d.tests, after.tests);
         d.validate().unwrap();
         assert_eq!(
             interpret(
