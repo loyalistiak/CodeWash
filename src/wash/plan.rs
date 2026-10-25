@@ -230,6 +230,7 @@ impl BuiltCleanupPlan {
         self.verified.is_some()
             && self.plan.record().payload().previous_plan_ref.is_none()
             && self.plan.record().payload().model_call_refs.is_empty()
+            && !self.plan.record().payload().proposals.is_empty()
             && self
                 .plan
                 .record()
