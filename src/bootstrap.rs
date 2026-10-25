@@ -17,8 +17,8 @@ use crate::{
         cli::{CliMessage, GateKind, MessageKind},
         error::BuiltinReason,
         identity::{
-            Digest, IdentityError, OperationId, ProposalId, RecordId, RecordRef, RunId,
-            Timestamp, UInt, WireVersion, canonical_json, decode_json,
+            Digest, IdentityError, OperationId, ProposalId, RecordId, RecordRef, RunId, Timestamp,
+            UInt, WireVersion, canonical_json, decode_json,
         },
         lifecycle::{Outcome, RunMode, Stage},
         policy::{Action, AutomationMode, PolicyConfiguration, ProfilePin, RuleCategory},
@@ -1086,9 +1086,7 @@ fn wait_gate(
                             "approve" if gate == GateKind::Change => {
                                 return Ok(ControlAction::ApproveChange {});
                             }
-                            "preserve"
-                                if gate == GateKind::Change && allow_plan_clarification =>
-                            {
+                            "preserve" if gate == GateKind::Change && allow_plan_clarification => {
                                 preserve_input = true;
                                 print!("Proposal IDs to retain as source (comma-separated): ");
                                 ioerr(io::stdout().flush())?;
@@ -1414,8 +1412,15 @@ fn run_wash_owner(
         args.contexts
     ));
     let deadline = ctx.run.record().payload().limits.deadline_at;
-    if wait_gate(args, &server, &preview, GateKind::Run, false, deadline, flag)?
-        != (ControlAction::AuthorizeRun {})
+    if wait_gate(
+        args,
+        &server,
+        &preview,
+        GateKind::Run,
+        false,
+        deadline,
+        flag,
+    )? != (ControlAction::AuthorizeRun {})
     {
         let mut v = preview;
         v.stage = Stage::Terminal;
@@ -1572,7 +1577,7 @@ fn run_wash_owner(
                     &mut clock,
                     || busy(&server, &v, &root, flag),
                 );
-                if clarified.is_err() {
+                if let Err(coordinator::ClarificationError::Rejected) = &clarified {
                     let mut m = message(
                         &v,
                         None,
@@ -1589,6 +1594,12 @@ fn run_wash_owner(
                     })?;
                     emit(args, &m)?;
                     continue;
+                }
+                if let Err(coordinator::ClarificationError::Incomplete(error)) = clarified {
+                    // The journal may already contain the new plan. Stop the
+                    // owner; Server::drop retains an uncertain result instead
+                    // of reporting a harmless rejection against the old view.
+                    return Err(error);
                 }
                 complete_control(
                     &server,

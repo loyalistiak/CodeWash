@@ -134,7 +134,9 @@ pub fn build_plan_clarification(
                 .iter()
                 .any(|proposal| proposal.proposal_id == *proposal_id)
         {
-            return Err(invalid("selected proposal is duplicated or absent from the current plan"));
+            return Err(invalid(
+                "selected proposal is duplicated or absent from the current plan",
+            ));
         }
     }
     if selected.is_empty() || selected.len() >= payload.proposals.len() {
@@ -145,6 +147,12 @@ pub fn build_plan_clarification(
     let mut disposition_refs = vec![];
     for stored in h.plan_decisions(*plan_ref)? {
         let decision = stored.record().payload();
+        // Protected notices and other unchanged findings have a disposition
+        // in this batch without a replacement proposal. They remain evidence
+        // in the derivative plan, but cannot be selected for removal.
+        if decision.plan_ref().is_none() && decision.proposal_ids().is_empty() {
+            continue;
+        }
         if decision.plan_ref() != Some(*plan_ref) {
             return Err(invalid("current plan batch has an unbound decision"));
         }

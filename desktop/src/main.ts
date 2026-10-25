@@ -1,7 +1,7 @@
 // F158: Native desktop controller. Every effect goes through the verified Rust bridge.
 import './styles.css';
 import type { Binding, Decision, Gate, RunView, SetupRequest } from './bridge';
-import { blankDraft, escape, landing, renderApp, type Draft, type Screen } from './screens';
+import { blankDraft, canDecide, escape, landing, renderApp, type Draft, type Screen } from './screens';
 import { createPolicy as derivePolicy, decide, initialize, reconcile, recoverRun, refresh, runSetup, selectRun, setTheme,
   snapshot, startWash, subscribe, toggleSidebar, verifyBundle } from './state';
 
@@ -109,7 +109,7 @@ function confirm(title: string, description: string, details: [string, string][]
 function bound(gate: Gate): { run: RunView; binding: Binding } | null {
   const s = snapshot();
   const run = s.selected;
-  if (!run || !run.owner_online || !run.allowed_gates.includes(gate) || !run.binding) {
+  if (!run?.binding || !canDecide(s, gate)) {
     fail('The current run has no verified binding for this decision. Refresh it first.');
     return null;
   }

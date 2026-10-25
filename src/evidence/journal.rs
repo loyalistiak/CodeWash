@@ -630,7 +630,9 @@ impl History {
                 }
                 let plan = plan.ok_or(invalid("clarified plan batch omits PLAN"))?;
                 let RecordObject::Review(review) = self.resolve(review_ref)? else {
-                    return Err(invalid("clarification transition does not reference REVIEW"));
+                    return Err(invalid(
+                        "clarification transition does not reference REVIEW",
+                    ));
                 };
                 crate::review::binding::clarified_replan(self, review, plan, &decisions)?;
             }
@@ -974,9 +976,8 @@ impl History {
                                 "plan clarification REVIEW was not announced before its transition",
                             ));
                         }
-                        if !crate::review::binding::is_plan_clarification(
-                            review.record().payload(),
-                        ) {
+                        if !crate::review::binding::is_plan_clarification(review.record().payload())
+                        {
                             return Err(invalid(
                                 "AWAITING_AUTHORIZATION replan requires plan clarification evidence",
                             ));

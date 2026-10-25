@@ -34,12 +34,15 @@ pub fn plan_clarification(
     }
     if !h.events.iter().any(|event| {
         event.event().event_type() == EventType::StateChanged
-            && event.event().transition().is_some_and(|transition| {
-                transition.to() == Stage::AwaitingAuthorization
-            })
+            && event
+                .event()
+                .transition()
+                .is_some_and(|transition| transition.to() == Stage::AwaitingAuthorization)
             && event.event().record_refs() == [p.plan_ref]
     }) {
-        return Err(invalid("plan clarification has no current plan authorization gate"));
+        return Err(invalid(
+            "plan clarification has no current plan authorization gate",
+        ));
     }
     let plan = h.plan(p.plan_ref)?;
     let plan_payload = plan.record().payload();
@@ -174,7 +177,9 @@ pub fn clarified_replan(
                 || proposal.intended_behavior_change.is_some()
         })
     {
-        return Err(invalid("clarified plan breaks its source or policy binding"));
+        return Err(invalid(
+            "clarified plan breaks its source or policy binding",
+        ));
     }
     let old_by_id = old_payload
         .proposals
@@ -210,7 +215,9 @@ pub fn clarified_replan(
         (selected.contains(&proposal.proposal_id) && retained)
             || (!selected.contains(&proposal.proposal_id) && !retained)
     }) {
-        return Err(invalid("clarified plan omits or retains the wrong proposal set"));
+        return Err(invalid(
+            "clarified plan omits or retains the wrong proposal set",
+        ));
     }
     if mappings.len() + selected.len() != old_by_id.len() {
         return Err(invalid("clarified proposal inventory is incomplete"));
@@ -352,9 +359,7 @@ pub fn verify(h: &History, review: &StoredRecord<ReviewPayload>) -> Result<(), I
                 })
                 && event.event().record_refs() == [review.reference()]
         }) {
-            return Err(invalid(
-                "plan clarification lacks its planning transition",
-            ));
+            return Err(invalid("plan clarification lacks its planning transition"));
         }
         return Ok(());
     }

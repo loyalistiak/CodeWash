@@ -217,7 +217,12 @@ fn result(
     }
     if matches!(
         code,
-        Some("CW_DESTINATION_INVALID" | "CW_EXPORT_PRECONDITION" | "CW_CONTROL_REJECTED")
+        Some(
+            "CW_DESTINATION_INVALID"
+                | "CW_EXPORT_PRECONDITION"
+                | "CW_CONTROL_REJECTED"
+                | "CW_CLARIFICATION_REJECTED"
+        )
     ) {
         // These are completed rejections with no admitted effect. A fresh
         // operation may be prepared after the current view is refreshed.
@@ -314,6 +319,76 @@ mod tests {
             operation_id
         );
         fs::remove_dir_all(&state).unwrap();
+    }
+
+    #[test]
+    fn completed_clarification_rejection_clears_pending_but_uncertain_effects_do_not() {
+        use crate::domain::cli::{CliMessage, MessageKind};
+        let run_id = RunId::from_random_bytes([31; 16]);
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let state = std::env::temp_dir().join(format!("codewash-rejected-ui-{nonce}"));
+        let root = history::run_root(&state, run_id).unwrap();
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let view = View {
+            run_id,
+            stage: Stage::AwaitingAuthorization,
+            policy_ref: RecordRef {
+                record_id: RecordId::from_random_bytes([32; 16]),
+                record_hash: Digest::of_bytes(b"policy"),
+            },
+            checkpoint: None,
+            artifact_hash: None,
+            plan_ref: None,
+            review_ref: None,
+            summary: "Awaiting CHANGE".into(),
+        };
+        let request = Request {
+            schema_version: WireVersion::V0_1_0,
+            run_id,
+            operation_id: OperationId::from_random_bytes([33; 16]),
+            token: "a".repeat(64),
+            expected: Some(view.clone()),
+            command: Action::Clarify {
+                preserve: vec![ProposalId::from_random_bytes([34; 16])],
+            },
+        };
+        for (code, expected, retained) in [
+            ("CW_CLARIFICATION_REJECTED", UiCode::Blocked, false),
+            ("CW_EFFECT_UNCERTAIN", UiCode::EffectUncertain, true),
+            ("CW_UNKNOWN_FAILURE", UiCode::EffectUncertain, true),
+        ] {
+            save_pending(&root, &request).unwrap();
+            let response = Response {
+                schema_version: WireVersion::V0_1_0,
+                accepted: false,
+                view: view.clone(),
+                message: CliMessage::utility(
+                    MessageKind::Error,
+                    Some(code),
+                    "Decision did not complete",
+                ),
+            };
+            assert_eq!(
+                result(&state, &root, &request, response).unwrap_err().code,
+                expected
+            );
+            assert_eq!(has_pending(&root).unwrap(), retained);
+            if retained {
+                assert_eq!(
+                    read_pending(&root).unwrap().unwrap().operation_id,
+                    request.operation_id
+                );
+                clear_pending(&root).unwrap();
+            }
+        }
+        fs::remove_dir_all(state).unwrap();
     }
 
     #[test]

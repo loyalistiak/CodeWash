@@ -1,7 +1,7 @@
 // F179: Screen trust checks for escaped evidence and decision visibility.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { blankDraft, landing, renderApp } from '../src/screens.ts';
+import { blankDraft, canDecide, landing, renderApp } from '../src/screens.ts';
 
 const digest = char => `sha256:${char.repeat(64)}`;
 const runId = '11111111-1111-4111-8111-111111111111';
@@ -15,7 +15,7 @@ function fixture() {
     active_artifact: digest('c'), owner_online: true, quarantined: false, pending_decision: false,
     allowed_gates: ['CHANGE', 'CANCEL'],
     binding: { run_id: runId, stage: 'AWAITING_AUTHORIZATION', policy_ref: reference('a'),
-      checkpoint: null, artifact_hash: digest('c'), plan_ref: reference('d'), review_ref: null },
+      checkpoint: { sequence: '1', event_hash: digest('b') }, artifact_hash: digest('c'), plan_ref: reference('d'), review_ref: null },
   };
   const plan = {
     run_id: runId, plan_ref: reference('d'), input_artifact_hash: digest('c'),
@@ -57,6 +57,79 @@ test('missing live binding or withheld replacement blocks plan approval', () => 
   state.selected = { ...state.selected, owner_online: false, binding: null, allowed_gates: [] };
   html = renderApp(context);
   assert.match(html, /data-action="approve-plan"[^>]*disabled/);
+});
+
+test('plan actions reject evidence that differs from the current live binding', () => {
+  const mutations = [
+    state => { state.plan.run_id = '33333333-3333-4333-8333-333333333333'; },
+    state => { state.plan.plan_ref.record_hash = digest('f'); },
+    state => { state.plan.plan_ref.record_id = '33333333-3333-4333-8333-333333333333'; },
+    state => { state.plan.policy_ref.record_hash = digest('f'); },
+    state => { state.plan.input_artifact_hash = digest('f'); },
+    state => { state.selected.pending_decision = true; },
+    state => { state.selected.binding.checkpoint.sequence = '2'; },
+    state => { state.reconciliationNeeded = true; },
+  ];
+  for (const mutate of mutations) {
+    const { state, context } = fixture();
+    state.plan.supports_selected_preservation = true;
+    state.plan.proposals.push({ ...state.plan.proposals[0],
+      proposal_id: '33333333-3333-4333-8333-333333333333', path: 'src/main.rs' });
+    context.preservedProposalIds.add(runId);
+    mutate(state);
+    assert.equal(canDecide(state, 'CHANGE'), false);
+    const html = renderApp(context);
+    assert.match(html, /data-action="approve-plan"[^>]*disabled/);
+    assert.match(html, /data-action="preserve-selected"[^>]*disabled/);
+  }
+});
+
+test('candidate decisions reject stale candidate, plan, policy and review bindings', () => {
+  const mutations = [
+    state => { state.candidate.run_id = '33333333-3333-4333-8333-333333333333'; },
+    state => { state.candidate.candidate_artifact_hash = digest('f'); },
+    state => { state.candidate.plan.plan_ref.record_hash = digest('f'); },
+    state => { state.candidate.plan.policy_ref.record_hash = digest('f'); },
+    state => { state.candidate.review_ref = reference('f'); },
+    state => { state.selected.pending_decision = true; },
+  ];
+  for (const mutate of mutations) {
+    const { state, context } = fixture();
+    context.screen = 'review';
+    state.selected.stage = state.selected.binding.stage = 'AWAITING_REVIEW';
+    state.selected.active_artifact = state.selected.binding.artifact_hash = digest('e');
+    state.selected.allowed_gates = ['REVIEW', 'CANCEL'];
+    state.candidate = { run_id: runId, candidate_artifact_hash: digest('e'),
+      plan: state.plan, validation_refs: [reference('b')], review_ref: null, limitations: [] };
+    mutate(state);
+    assert.equal(canDecide(state, 'REVIEW'), false);
+    const html = renderApp(context);
+    for (const action of ['approve-candidate', 'rework', 'reject']) {
+      assert.match(html, new RegExp(`data-action="${action}"[^>]*disabled`));
+    }
+  }
+});
+
+test('matched candidate permits review and export, but stale export evidence is blocked', () => {
+  const { state, context } = fixture();
+  context.screen = 'review';
+  state.selected.stage = state.selected.binding.stage = 'AWAITING_REVIEW';
+  state.selected.active_artifact = state.selected.binding.artifact_hash = digest('e');
+  state.selected.allowed_gates = ['REVIEW', 'CANCEL'];
+  state.candidate = { run_id: runId, candidate_artifact_hash: digest('e'),
+    plan: state.plan, validation_refs: [reference('b')], review_ref: null, limitations: [] };
+  assert.equal(canDecide(state, 'REVIEW'), true);
+  assert.doesNotMatch(renderApp(context), /data-action="approve-candidate"[^>]*disabled/);
+  context.screen = 'export';
+  state.selected.stage = state.selected.binding.stage = 'AWAITING_REVIEW';
+  state.selected.allowed_gates = ['EXPORT', 'CANCEL'];
+  state.selected.binding.review_ref = reference('f');
+  state.candidate.review_ref = reference('f');
+  assert.equal(canDecide(state, 'EXPORT'), true);
+  assert.doesNotMatch(renderApp(context), /data-action="export-decision"[^>]*disabled/);
+  state.candidate.review_ref = reference('b');
+  assert.equal(canDecide(state, 'EXPORT'), false);
+  assert.match(renderApp(context), /data-action="export-decision"[^>]*disabled/);
 });
 
 test('first use presents local setup actions without claiming a qualified model', () => {

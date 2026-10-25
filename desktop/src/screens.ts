@@ -1,5 +1,5 @@
 // F178: CodeWash screens render verified native projections; there are no sample run records.
-import type { Candidate, Gate, Plan, RunView } from './bridge';
+import type { Candidate, Gate, Plan, RecordRef, RunView } from './bridge';
 import type { Snapshot } from './state';
 
 export type Screen = 'wash' | 'runs' | 'setup' | 'settings' | 'monitor' | 'plan' |
@@ -49,7 +49,31 @@ const rows = (items: [string, unknown][]) => `<dl class="cw-summary">${items.map
 const limitations = (items: string[]) => items.length
   ? `<section class="cw-panel cw-section-gap"><h2>Limitations</h2><ul>${items.map(item => `<li>${escape(item)}</li>`).join('')}</ul></section>` : '';
 const selected = (s: Snapshot) => s.selected;
-const has = (run: RunView | null, gate: Gate) => !!run?.owner_online && !!run.binding && run.allowed_gates.includes(gate);
+const has = (run: RunView | null, gate: Gate) => !!run?.owner_online && !run.pending_decision && !!run.binding && run.allowed_gates.includes(gate);
+const sameRef = (a: RecordRef | null, b: RecordRef | null): boolean =>
+  a === null || b === null ? a === b : a.record_id === b.record_id && a.record_hash === b.record_hash;
+
+// Run, plan and candidate reads may span an owner transition. Only evidence
+// matching the displayed live binding can open a decision confirmation.
+export function canDecide(s: Snapshot, gate: Gate): boolean {
+  const run = s.selected; const binding = run?.binding;
+  if (!run || !binding || !has(run, gate) || run.quarantined || s.busy || s.loading || s.reconciliationNeeded ||
+    binding.run_id !== run.run_id || binding.stage !== run.stage ||
+    !sameRef(binding.policy_ref, run.policy_ref) || binding.artifact_hash !== run.active_artifact ||
+    binding.checkpoint?.sequence !== run.checkpoint?.sequence ||
+    binding.checkpoint?.event_hash !== run.checkpoint?.event_hash) return false;
+  const matchesPlan = (plan: Plan | null): plan is Plan => !!plan && plan.run_id === run.run_id &&
+    sameRef(plan.plan_ref, binding.plan_ref) && sameRef(plan.policy_ref, binding.policy_ref);
+  if (gate === 'CHANGE') return matchesPlan(s.plan) && s.plan.input_artifact_hash === binding.artifact_hash;
+  if (gate === 'REVIEW' || gate === 'EXPORT') {
+    const candidate = s.candidate;
+    return !!candidate && candidate.run_id === run.run_id && matchesPlan(candidate.plan) &&
+      candidate.candidate_artifact_hash === binding.artifact_hash &&
+      candidate.candidate_artifact_hash === candidate.plan.expected_output_artifact_hash &&
+      sameRef(candidate.review_ref, binding.review_ref);
+  }
+  return true;
+}
 const controls = (s: Snapshot) => {
   const run = selected(s);
   if (!run) return '';
@@ -219,21 +243,21 @@ function proposalList(plan: Plan, index: number): string {
 
 const reviewScope = '<div class="cw-callout cw-section-gap"><strong>Whole-plan review</strong><p>Plan approval applies to the complete recorded replacement set. Candidate review does not carry individual preserve, remove, or override choices. Each finding link remains immutable evidence for its proposal.</p></div>';
 
-function selectedPreservation(ctx: ViewContext, item: Plan, run: RunView): string {
+function selectedPreservation(ctx: ViewContext, item: Plan): string {
   if (!item.supports_selected_preservation) return '';
   const { state: s, preservedProposalIds } = ctx;
   const selected = item.proposals.filter(proposal => preservedProposalIds.has(proposal.proposal_id));
   const usable = selected.length > 0 && selected.length < item.proposals.length;
-  const canDecide = has(run, 'CHANGE') && !s.busy;
+  const available = canDecide(s, 'CHANGE');
   return `<section class="cw-panel cw-section-gap cw-preservation"><h2>Retain selected source files</h2>
     <p class="cw-note">This deterministic plan can retain a proper subset before any source mutation. CodeWash records the selected proposal IDs as immutable review evidence, removes those replacements, then returns a fresh narrower plan to the CHANGE gate. It does not approve or apply that new plan.</p>
     <fieldset class="cw-preserve-list"><legend>Select files to retain unchanged</legend>${item.proposals.map(proposal => {
       const checked = preservedProposalIds.has(proposal.proposal_id);
-      return `<label class="cw-preserve-option ${checked ? 'is-selected' : ''}"><input type="checkbox" data-preserve-proposal="${escape(proposal.proposal_id)}" ${checked ? 'checked' : ''} ${canDecide ? '' : 'disabled'}>
+      return `<label class="cw-preserve-option ${checked ? 'is-selected' : ''}"><input type="checkbox" data-preserve-proposal="${escape(proposal.proposal_id)}" ${checked ? 'checked' : ''} ${available ? '' : 'disabled'}>
         <span><strong>${escape(proposal.path)}</strong><small>${escape(proposal.proposal_id)}</small></span></label>`;
     }).join('')}</fieldset>
     <div class="cw-actions"><span class="cw-note">${selected.length} of ${item.proposals.length} source proposals selected</span>
-      ${button('Retain selected source and create a narrower plan', 'preserve-selected', 'cw-ghost', !canDecide || !usable)}</div></section>`;
+      ${button('Retain selected source and create a narrower plan', 'preserve-selected', 'cw-ghost', !available || !usable)}</div></section>`;
 }
 
 function plan(ctx: ViewContext): string {
@@ -251,9 +275,9 @@ function plan(ctx: ViewContext): string {
       ['MODEL DIGEST', call.model_digest ?? 'Not recorded'], ['IDENTITY BASIS', call.identity_status],
       ['MODEL CALL RECORD', call.record_ref.record_hash],
     ])}</article>`).join('') : '<p class="cw-note">This plan has no model-call records. Cleanup was performed by registered deterministic rules.</p>'}</section>
-    <div class="cw-section-gap">${proposalList(item, ctx.proposalIndex)}</div>${selectedPreservation(ctx, item, run)}${reviewScope}${limitations(item.limitations)}
+    <div class="cw-section-gap">${proposalList(item, ctx.proposalIndex)}</div>${selectedPreservation(ctx, item)}${reviewScope}${limitations(item.limitations)}
     ${withheld ? '<div class="cw-callout cw-error">Some replacement text is withheld or unavailable. This screen cannot authorize a blind plan.</div>' : ''}
-    <div class="cw-actions">${button('Back to run', 'monitor')}${button('Approve complete plan', 'approve-plan', 'cw-primary', !has(run, 'CHANGE') || s.busy || withheld)}</div>`;
+    <div class="cw-actions">${button('Back to run', 'monitor')}${button('Approve complete plan', 'approve-plan', 'cw-primary', !canDecide(s, 'CHANGE') || withheld)}</div>`;
 }
 
 function review(ctx: ViewContext): string {
@@ -267,9 +291,9 @@ function review(ctx: ViewContext): string {
       ['REVIEW RECORD', item.review_ref?.record_hash ?? 'Not yet recorded'],
     ])}</section><div class="cw-section-gap">${proposalList(item.plan, ctx.proposalIndex)}</div>${reviewScope}${limitations(item.limitations)}
     ${withheld ? '<div class="cw-callout cw-error">Some replacement text is unavailable. This screen cannot approve an unseen candidate.</div>' : ''}
-    <div class="cw-actions"><div class="cw-buttons">${button('Back to run', 'monitor')}${button('Reject candidate', 'reject', 'cw-ghost cw-danger', !has(run, 'REVIEW') || s.busy)}
-      ${button('Request rework', 'rework', 'cw-ghost', !has(run, 'REVIEW') || s.busy)}</div>
-      ${button('Approve candidate for export', 'approve-candidate', 'cw-primary', !has(run, 'REVIEW') || s.busy || withheld)}</div>`;
+    <div class="cw-actions"><div class="cw-buttons">${button('Back to run', 'monitor')}${button('Reject candidate', 'reject', 'cw-ghost cw-danger', !canDecide(s, 'REVIEW'))}
+      ${button('Request rework', 'rework', 'cw-ghost', !canDecide(s, 'REVIEW'))}</div>
+      ${button('Approve candidate for export', 'approve-candidate', 'cw-primary', !canDecide(s, 'REVIEW') || withheld)}</div>`;
 }
 
 function exportScreen(ctx: ViewContext): string {
@@ -283,7 +307,7 @@ function exportScreen(ctx: ViewContext): string {
         ['RUN', run.run_id], ['CANDIDATE', item.candidate_artifact_hash],
         ['REVIEW', item.review_ref?.record_hash ?? 'Review record unavailable'],
       ])}</section></aside></div>${limitations(item.limitations)}
-      <div class="cw-actions">${button('Back to run', 'monitor')}${button('Confirm export destination', 'export-decision', 'cw-primary', !has(run, 'EXPORT') || s.busy || !item.review_ref)}</div>`;
+      <div class="cw-actions">${button('Back to run', 'monitor')}${button('Confirm export destination', 'export-decision', 'cw-primary', !canDecide(s, 'EXPORT') || !item.review_ref)}</div>`;
 }
 
 function verify(ctx: ViewContext): string {

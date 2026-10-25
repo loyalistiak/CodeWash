@@ -27,9 +27,8 @@ use crate::{
         },
         lifecycle::{Outcome, RunMode, Stage, Transition},
         records::{
-            Actor, AuthorizationPayload, DecisionPayload, GrantKind, PlanPayload,
-            RecordPayload, RevocationPayload, ReviewPayload, StoredRecord,
-            TransformationPayload,
+            Actor, AuthorizationPayload, GrantKind, PlanPayload, RecordPayload, ReviewPayload,
+            RevocationPayload, StoredRecord, TransformationPayload,
         },
     },
     ports::store::{MutationIntent, MutationJournal, WriterCheckpoint},
@@ -119,6 +118,8 @@ pub(crate) enum Fault {
     None,
     BeforeCommit,
     AfterCommit,
+    BeforeClarificationCommit,
+    AfterClarificationCommit,
     ExitAfterIntent,
     ExitBeforePromotionCommit,
     ExitAfterPromotionCommit,
@@ -128,6 +129,7 @@ enum WriteKind {
     Other,
     Intent,
     Promotion,
+    Clarification,
 }
 
 pub struct SqliteJournal {
@@ -615,6 +617,9 @@ impl SqliteJournal {
         Self::write_events(&tx, &h.events[start..])?;
         #[cfg(test)]
         {
+            if kind == WriteKind::Clarification && self.fault == Fault::BeforeClarificationCommit {
+                return Err(invalid("injected failure before atomic clarification"));
+            }
             if kind == WriteKind::Promotion && self.fault == Fault::BeforeCommit {
                 return Err(invalid("injected failure before atomic promotion"));
             }
@@ -633,6 +638,9 @@ impl SqliteJournal {
         self.view = next;
         #[cfg(test)]
         {
+            if kind == WriteKind::Clarification && self.fault == Fault::AfterClarificationCommit {
+                return Err(invalid("injected lost clarification acknowledgement"));
+            }
             if kind == WriteKind::Promotion && self.fault == Fault::AfterCommit {
                 return Err(invalid("injected lost commit acknowledgement"));
             }
@@ -979,16 +987,15 @@ impl SqliteJournal {
         if review_payload.reviewer != *session
             || review.record().recorded_at() != at
             || plan.record().recorded_at() != at
-            || Some(plan.record().payload().input_artifact_hash)
-                != self.view.writer.active_artifact
-            || review_payload.plan_ref != h
-                .events
-                .iter()
-                .rev()
-                .flat_map(|event| event.event().record_refs())
-                .find(|reference| matches!(h.resolve(**reference), Ok(RecordObject::Plan(_))))
-                .copied()
-                .ok_or(invalid("current WASH plan is missing"))?
+            || Some(plan.record().payload().input_artifact_hash) != self.view.writer.active_artifact
+            || review_payload.plan_ref
+                != h.events
+                    .iter()
+                    .rev()
+                    .flat_map(|event| event.event().record_refs())
+                    .find(|reference| matches!(h.resolve(**reference), Ok(RecordObject::Plan(_))))
+                    .copied()
+                    .ok_or(invalid("current WASH plan is missing"))?
         {
             return Err(invalid("clarification is stale or belongs to another plan"));
         }
@@ -1006,7 +1013,9 @@ impl SqliteJournal {
             }
         }
         if plans != 1 {
-            return Err(invalid("clarified plan batch does not contain its exact PLAN"));
+            return Err(invalid(
+                "clarified plan batch does not contain its exact PLAN",
+            ));
         }
         crate::review::binding::clarified_replan(&h, review, plan, &decisions)?;
         let refs = batch
@@ -1056,7 +1065,7 @@ impl SqliteJournal {
             vec![plan.reference()],
             at,
         )?;
-        self.commit(h, WriteKind::Other)
+        self.commit(h, WriteKind::Clarification)
     }
     /// Persist an already checked CHANGE grant and enter TRANSFORMING for the
     /// exact currently displayed plan. The mutation executor rechecks authority.

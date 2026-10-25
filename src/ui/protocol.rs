@@ -122,11 +122,19 @@ pub enum UiDecision {
     /// derive a fresh, narrower plan. This is still a CHANGE-gate decision;
     /// it grants neither source mutation nor automatic approval of the new
     /// plan.
-    PreserveSelected { preserve: Vec<ProposalId> },
-    Review { decision: ReviewDecision },
-    Export { destination: String },
+    PreserveSelected {
+        preserve: Vec<ProposalId>,
+    },
+    Review {
+        decision: ReviewDecision,
+    },
+    Export {
+        destination: String,
+    },
     Cancel {},
-    Revoke { grant: RecordRef },
+    Revoke {
+        grant: RecordRef,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

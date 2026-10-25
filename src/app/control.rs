@@ -5,9 +5,7 @@ use crate::{
     domain::{
         cli::CliMessage,
         event::Checkpoint,
-        identity::{
-            Digest, IdentityError, OperationId, ProposalId, RecordRef, RunId, WireVersion,
-        },
+        identity::{Digest, IdentityError, OperationId, ProposalId, RecordRef, RunId, WireVersion},
         lifecycle::Stage,
         records::ReviewDecision,
         validation::invalid,
