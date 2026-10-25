@@ -230,7 +230,11 @@ impl SqliteJournal {
     /// An optional independently held prefix checkpoint detects tail loss or a
     /// changed prefix. A store owner's complete rewrite is outside this trust model.
     /// A consistent read transaction does not take the writer lease, recover,
-    /// change projections, or create a missing database.
+    /// change projections, or create a missing database. It closes as soon as
+    /// the immutable journal and saved projection are copied: blobs are
+    /// published before their references and never replaced, so validating them
+    /// afterwards cannot weaken the snapshot while it avoids holding a SQLite
+    /// read lock through potentially expensive evidence verification.
     pub fn snapshot(root: &Path) -> Result<History, IdentityError> {
         blobs::private_directory(root)?;
         blobs::private_file(&root.join("journal.sqlite"))?;
@@ -246,6 +250,7 @@ impl SqliteJournal {
         if h.replay()? != Self::saved_view(&db)? {
             return Err(invalid("read projection differs from journal"));
         }
+        sql(db.execute_batch("COMMIT;"))?;
         h.verify_objects(&BlobStore::open(root, false)?)?;
         Ok(h)
     }
