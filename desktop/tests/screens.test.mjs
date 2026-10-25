@@ -115,6 +115,19 @@ test('plan review identifies the exact model call and its recorded identity stat
   assert.match(html, new RegExp(digest('7')));
 });
 
+test('proposal review exposes immutable finding evidence without inventing per-proposal controls', () => {
+  const { state, context } = fixture();
+  const finding = reference('f');
+  state.plan.proposals[0].finding_refs = [finding];
+  const html = renderApp(context);
+  assert.match(html, /Finding evidence/);
+  assert.match(html, new RegExp(finding.record_id));
+  assert.match(html, new RegExp(finding.record_hash));
+  assert.match(html, /Whole-plan review/);
+  assert.match(html, /does not execute individual preserve, remove, or override choices/);
+  assert.doesNotMatch(html, /data-action="(?:preserve|remove|override)-proposal"/);
+});
+
 test('primary navigation exposes labeled keyboard controls and one current location', () => {
   const { context } = fixture();
   context.screen = 'setup';

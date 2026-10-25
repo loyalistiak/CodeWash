@@ -205,12 +205,18 @@ function proposalList(plan: Plan, index: number): string {
   if (!choice) return '<div class="cw-state-box">This plan records no text replacements. Review its hashes and limitations.</div>';
   const tabs = plan.proposals.map((item, i) => `<button type="button" class="cw-button" data-proposal="${i}" aria-pressed="${i === index}">${escape(item.path)}</button>`).join('');
   const withheld = choice.withheld_reason ? `<p class="cw-error">Text withheld: ${escape(choice.withheld_reason)}. Verify the record before approving.</p>` : '';
+  const findings = choice.finding_refs.length
+    ? `<section class="cw-section-gap"><h3>Finding evidence</h3><ul class="cw-note">${choice.finding_refs.map(reference =>
+      `<li><span class="cw-mono">${escape(reference.record_id)}</span><br><span class="cw-mono">${escape(reference.record_hash)}</span></li>`).join('')}</ul></section>`
+    : '<p class="cw-note">No finding record is attached. This proposal may be bound to an explicit refactoring request; review the exact plan and any recorded model call.</p>';
   const pane = (label: string, value: string | null, hash: string) => `<section><span class="cw-caps">${label} · ${escape(hash)}</span>
     ${value === null ? '<pre class="cw-withheld">Text unavailable. Compare the recorded hashes and limitations.</pre>' : `<pre>${escape(value)}</pre>`}</section>`;
   return `<div class="cw-files">${tabs}</div><section class="cw-panel"><h2>${escape(choice.path)} · ${escape(choice.action)}</h2>
-    ${rows([['PROPOSAL', choice.proposal_id], ['FINDINGS', String(choice.finding_refs.length)]])}${withheld}
+    ${rows([['PROPOSAL', choice.proposal_id], ['FINDINGS', String(choice.finding_refs.length)]])}${findings}${withheld}
     <div class="cw-live-diff">${pane('BEFORE', choice.before_utf8, choice.before_hash)}${pane('AFTER', choice.after_utf8, choice.after_hash)}</div></section>`;
 }
+
+const reviewScope = '<div class="cw-callout cw-section-gap"><strong>Whole-plan review</strong><p>Each finding link is immutable evidence for this proposal. This version does not execute individual preserve, remove, or override choices. If any change is unacceptable, use the recorded whole-plan or candidate decision, then start a fresh run or use a corrected policy.</p></div>';
 
 function plan(ctx: ViewContext): string {
   const { state: s } = ctx; const item = s.plan; const run = selected(s);
@@ -227,7 +233,7 @@ function plan(ctx: ViewContext): string {
       ['MODEL DIGEST', call.model_digest ?? 'Not recorded'], ['IDENTITY BASIS', call.identity_status],
       ['MODEL CALL RECORD', call.record_ref.record_hash],
     ])}</article>`).join('') : '<p class="cw-note">This plan has no model-call records. Cleanup was performed by registered deterministic rules.</p>'}</section>
-    <div class="cw-section-gap">${proposalList(item, ctx.proposalIndex)}</div>${limitations(item.limitations)}
+    <div class="cw-section-gap">${proposalList(item, ctx.proposalIndex)}</div>${reviewScope}${limitations(item.limitations)}
     ${withheld ? '<div class="cw-callout cw-error">Some replacement text is withheld or unavailable. This screen cannot authorize a blind plan.</div>' : ''}
     <div class="cw-actions">${button('Back to run', 'monitor')}${button('Approve complete plan', 'approve-plan', 'cw-primary', !has(run, 'CHANGE') || s.busy || withheld)}</div>`;
 }
@@ -241,7 +247,7 @@ function review(ctx: ViewContext): string {
       ['RUN', item.run_id], ['CANDIDATE', item.candidate_artifact_hash],
       ['PLAN', item.plan.plan_ref.record_hash], ['VALIDATION RECORDS', String(item.validation_refs.length)],
       ['REVIEW RECORD', item.review_ref?.record_hash ?? 'Not yet recorded'],
-    ])}</section><div class="cw-section-gap">${proposalList(item.plan, ctx.proposalIndex)}</div>${limitations(item.limitations)}
+    ])}</section><div class="cw-section-gap">${proposalList(item.plan, ctx.proposalIndex)}</div>${reviewScope}${limitations(item.limitations)}
     ${withheld ? '<div class="cw-callout cw-error">Some replacement text is unavailable. This screen cannot approve an unseen candidate.</div>' : ''}
     <div class="cw-actions"><div class="cw-buttons">${button('Back to run', 'monitor')}${button('Reject candidate', 'reject', 'cw-ghost cw-danger', !has(run, 'REVIEW') || s.busy)}
       ${button('Request rework', 'rework', 'cw-ghost', !has(run, 'REVIEW') || s.busy)}</div>
