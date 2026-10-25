@@ -115,7 +115,8 @@ function gate(gateName: Gate, decision: Decision, title: string, description: st
   if (!v) return;
   confirm(title, description, [...gateDetails(v.run, v.binding), ...extra], title, async () => {
     await decide(v.run.run_id, v.binding, decision);
-    if (!snapshot().error) go(destination);
+    // The monitor exposes pending reconciliation and terminal failures too.
+    go(destination);
   });
 }
 

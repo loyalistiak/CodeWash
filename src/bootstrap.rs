@@ -331,7 +331,7 @@ fn workflow(mut imported: ImportedRunner, _root: PathBuf) -> Result<Setup, Ident
             {"rule_id":"registered-markers","match":{"scope":{"kind":"ALL_CAPTURED","paths":[]},"category":"EXPLICIT_MARKER","detector_rule_ids":["generated-ai","generated-chatgpt","generated-copilot"]},"action":"REMOVE","reason_code":"PROFILE_OPTIONAL_MARKER"},
             {"rule_id":"registered-metadata","match":{"scope":{"kind":"ALL_CAPTURED","paths":[]},"category":"METADATA","detector_rule_ids":["optional-generator"]},"action":"REMOVE","reason_code":"PROFILE_OPTIONAL_METADATA"},
             {"rule_id":"explicit-refactor","match":{"scope":{"kind":"ALL_CAPTURED","paths":[]},"category":"REFACTOR_REQUEST","detector_rule_ids":[]},"action":"TRANSFORM","reason_code":"PROFILE_EXPLICIT_REFACTOR"}],
-        "protected_paths":[],"automation":{"mode":"REVIEW_EACH_PLAN","automatic_rule_ids":[]},
+        "protected_paths":["Cargo.toml","Cargo.lock"],"automation":{"mode":"REVIEW_EACH_PLAN","automatic_rule_ids":[]},
         "model":{"profile":null,"secret_context":"EXCLUDE_FILE","raw_prompt_logging":"OFF"},
         "execution":{"profile":imported.pin,"network":"DENY","credentials":"DENY","dependency_fetch":"DENY","limits":imported.limits},
         "budget_caps":{"max_files":"10000","max_input_bytes":"268435456","max_context_tokens":"0","max_model_calls":"0","max_repair_attempts":"0","max_tool_output_bytes":"1048576","max_tool_runtime_ms":"300000","max_run_runtime_ms":"1800000","max_changed_files":"8","max_replacement_bytes":"65536","max_model_response_bytes":"0"},
@@ -1517,6 +1517,9 @@ fn run_wash_owner(
     };
     let v = view(&wash.journal().history()?)?;
     present_diffs(args, &wash.journal().history()?, &root)?;
+    if close_held_plan(&mut wash, &server)? {
+        return finish(args, &wash);
+    }
     let bounded = cfg.automation.mode == AutomationMode::Bounded;
     let action = if bounded {
         ControlAction::ApproveChange {}
@@ -1678,6 +1681,9 @@ fn run_wash_owner(
                             busy(&server, &v, &root, flag)
                         })?)
                     };
+                    if close_held_plan(&mut wash, &server)? {
+                        return finish(args, &wash);
+                    }
                     let current = view(&wash.journal().history()?)?;
                     let command = if bounded {
                         ControlAction::ApproveChange {}
@@ -1925,6 +1931,29 @@ impl Drop for Signals {
         }
     }
 }
+fn close_held_plan(
+    wash: &mut PreparedWash,
+    server: &RefCell<Server>,
+) -> Result<bool, IdentityError> {
+    if wash.plan().verified().is_some() {
+        return Ok(false);
+    }
+    // A retained proposal is not an executable plan while policy holds remain.
+    let checkpoint = wash.journal().view()?.journal;
+    wash.stop(
+        checkpoint,
+        Outcome::Blocked,
+        BuiltinReason::ReviewRequired,
+        wall()?,
+    )?;
+    complete_control(
+        server,
+        &wash.journal().history()?,
+        "Policy holds block application; revise policy or source in a new run.",
+    )?;
+    Ok(true)
+}
+
 fn stop(
     wash: &mut PreparedWash,
     deadline: Timestamp,
