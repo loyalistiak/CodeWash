@@ -85,6 +85,8 @@ jobs:
         run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
       - name: Native unit checks
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml --locked
+      - name: Optimized GLib string iterator regression
+        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml --release --locked --test glib_variant_iter
       - name: Desktop evidence and gate screens
         run: node --experimental-strip-types --test desktop/tests/screens.test.mjs
       - name: Build the development Linux desktop package
