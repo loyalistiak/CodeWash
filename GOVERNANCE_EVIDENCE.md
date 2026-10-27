@@ -102,6 +102,23 @@ The [native workflow artifact](https://github.com/loyalistiak/CodeWash/actions/r
 
 [Runner evidence](https://github.com/loyalistiak/CodeWash/actions/runs/40427802405/artifacts/12701441926), [first-use screenshots](https://github.com/loyalistiak/CodeWash/actions/runs/40427802405/artifacts/12701244738), the [development desktop package](https://github.com/loyalistiak/CodeWash/actions/runs/40427802405/artifacts/12701688486), and the [CLI development distribution](https://github.com/loyalistiak/CodeWash/actions/runs/40427802405/artifacts/12700034892) were retained with the workflow's 14-day artifact retention. These links are not permanent archives. A documentation-only follow-up records these results; it is not a new runtime execution for that later documentation commit. The failed attempts remain historical failures, and the maintenance, enforcement, real-model, cold-run, and independent-review gaps remain open.
 
+## D28 - Dependency regression automation
+
+This AI-assisted change adds [F185 audit orchestration](packaging/dependency_audit.py), [F186 regression tests](packaging/test_dependency_audit.py), and [F187 dependency CI](.github/workflows/dependency-audit.yml), developed from `9746214d3a5e333515fd71fcc0ce229491f4e3e6`. Application sources, manifests, lockfiles, and Constitution v0.1 are unchanged. This check monitors dependency regressions; it does not resolve the existing maintenance debt or extend D27 runtime qualification.
+
+Cargo Audit 0.22.2 scans both lockfiles against a downloaded public RustSec checkout with `--no-fetch --no-yanked`. Its no-fetch JSON has null Git metadata, so the wrapper independently records the clean checkout revision and commit time and checks that they remain unchanged. OSV-Scanner 2.7.0, verified against its pinned binary SHA-256, matches the complete npm lockfile using `--offline` and the downloaded public npm ecosystem dump. The scanner configuration contains no overrides. Package identities are not sent to advisory or registry APIs. The report retains raw scanner output, exit codes, diagnostics, six input-file hashes, and database provenance.
+
+| Check | Locally observed result on 2026-10-27 UTC | Scope or limitation |
+| --- | --- | --- |
+| Regression tests | All 26 F186 tests passed. | Covers incomplete or filtered reports, unknown advisories, changed Git sources, baseline expiry, stale/dirty/changing databases, input mutation, and tool failures that otherwise resemble clean reports. |
+| Actual lockfile scans | Backend inventory: 171 packages; desktop inventory: 482 packages; npm inventory: 78 distinct package/version identities. All scanner processes exited successfully. | RustSec revision `3279c99911354c400e1d41e47c7d60e39258b147`; npm dump SHA-256 `f04a1e697f2f1485adfc8675c646acbe2d55f6787ff198472ac82c9e9672ab64`, last modified `2026-10-26T21:33:12+00:00`. |
+| Git-source coverage | The five reviewed GLib Git packages were additionally matched through a temporary registry-version projection; the expected GLib unsoundness advisory remained visible. | Cargo Audit does not match Git packages against registry advisories. The projection is not a build lockfile or proof about arbitrary forks; only D27's exact reviewed source pin can use the backport classification. |
+| Aggregate decision | `PASS_WITH_OPEN_MAINTENANCE`, with no new blocking findings. | `paste 1.0.15` remains unmaintained in both Rust graphs; `proc-macro-error 1.0.4` remains unmaintained in the desktop graph. Their exact advisory/package/version tuples stay visible. |
+
+The baseline review deadline is **2026-11-26 UTC**; known findings fail the check after that date unless an explicitly reviewed change updates the baseline. New vulnerabilities and unknown informational advisories fail immediately. Missing packages, tool errors, filtered reports, changed source pins, and advisory databases older than seven days also fail. The workflow runs on every `main` push, pull request targeting `main`, manual dispatch, and Mondays at 03:23 UTC, retaining its report for 14 days. A passing job is not a required merge check unless repository protection separately enforces it.
+
+Registry yanked status is deliberately not queried. Advisory matching cannot establish the absence of unknown vulnerabilities or replace dependency-source review. D28's local scan is not a GitHub runner result; exact-commit CI evidence must be inspected separately. The GLib end-of-life migration, maintenance replacements, repository enforcement, real-model matrices, cold-run qualification, and independent human review remain open. `release_qualified` remains false.
+
 ## CW-C01-CW-C10 matrix
 
 | Rule | Adopted | Implemented | Verified | Evidence / remaining gap |
@@ -145,13 +162,13 @@ The protection/ruleset observations were first recorded on 2026-10-25 and rechec
 | Actions failure diagnostics | Run-70 job annotations identified an account payment or spending-limit block. R26 qualification and governance reruns succeeded on the same source SHA after the account settings changed. | The connector still cannot inspect billing settings or annotation text. The exact exhausted quota, payment status, and causal setting are not established; F68 alone does not identify its cause. |
 | Vulnerability reporting | SECURITY.md no longer represents an account mention as a private channel. | No verified fallback reporting address is configured; the maintainer must establish a private channel when the repository reporting feature is unavailable. |
 
-Qualification job names are `Rust backend checks`, `Linux native desktop build`, and `Measured rootless runner and wash`. The separate governance workflow defines `Governance document checks`. None is asserted to be a required status check. The qualification workflow is path-filtered; an owner configuring universally required checks must account for skipped workflows rather than leaving documentation-only pull requests waiting for a nonexistent result.
+Qualification job names are `Rust backend checks`, `Linux native desktop build`, and `Measured rootless runner and wash`. The separate governance workflow defines `Governance document checks`, and D28 adds `Dependency regression checks`. None is asserted to be a required status check. The qualification workflow is path-filtered; an owner configuring universally required checks must account for skipped workflows rather than leaving documentation-only pull requests waiting for a nonexistent result.
 
 ## Maintenance and verification procedure
 
 Run `python3 packaging/check-governance.py` for document structure, local links, the frozen Constitution digest, and referenced test names. [Governance CI](.github/workflows/governance.yml) runs this lightweight check on every `main` push and pull request targeting `main`, without path filters. It does not certify runtime behavior, provenance declarations, or maintainer consent.
 
-The [qualification workflow](.github/workflows/runner-qualification.yml) checks backend, native desktop, and runner behavior. Its push and pull-request filters cover the same source, model/runner packaging, release script, and README paths. Workflow changes also trigger qualification.
+The [qualification workflow](.github/workflows/runner-qualification.yml) checks backend, native desktop, and runner behavior. Its push and pull-request filters cover the same source, model/runner packaging, release script, and README paths. Changes to that workflow also trigger qualification. D28's dependency-audit files do not match those filters; their dedicated workflow runs independently.
 
 For a new verification claim, record the exact tested commit, run/job link, successful steps, environment, and covered rule IDs. Update affected rows and retain historical scope. A failed or unstarted run cannot close a verification gap. Do not replay an old commit's run and call it verification of current `main`.
 

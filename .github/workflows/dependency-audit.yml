@@ -1,0 +1,70 @@
+# F187: Dependency regression checks; known maintenance findings remain open.
+name: CodeWash dependency audit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '23 3 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  dependencies:
+    name: Dependency regression checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Test fail-closed audit decisions
+        run: python3 -B -m unittest discover -s packaging -p 'test_dependency_audit.py'
+      - name: Download and verify pinned offline scanner
+        run: |
+          curl --fail --location --retry 3 --max-time 180 \
+            https://github.com/google/osv-scanner/releases/download/v2.7.0/osv-scanner_linux_amd64 \
+            --output "$RUNNER_TEMP/codewash-osv-scanner"
+          printf '%s  %s\n' '160c6253e2922e9e0a6a9771c5c4c40a4b3c6090b34a3cdd5e80c96cc2e4218b' \
+            "$RUNNER_TEMP/codewash-osv-scanner" | sha256sum --check
+          chmod 0755 "$RUNNER_TEMP/codewash-osv-scanner"
+      - name: Provision pinned audit compiler
+        run: rustup toolchain install 1.99.1 --profile minimal
+      - name: Restore pinned audit tool
+        id: audit-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: cargo-audit-0.22.2-rust-1.99.1-${{ runner.os }}-${{ runner.arch }}-v1
+      - name: Install and verify pinned audit tool
+        run: |
+          if ! command -v cargo-audit >/dev/null; then
+            cargo +1.99.1 install cargo-audit --version 0.22.2 --locked
+          fi
+          test "$(cargo-audit --version)" = 'cargo-audit 0.22.2'
+      - name: Save pinned audit tool
+        if: steps.audit-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: cargo-audit-0.22.2-rust-1.99.1-${{ runner.os }}-${{ runner.arch }}-v1
+      - name: Fetch current RustSec database
+        run: git clone --depth 1 https://github.com/RustSec/advisory-db.git "$RUNNER_TEMP/codewash-rustsec"
+      - name: Match dependencies against local advisory databases
+        run: |
+          python3 packaging/dependency_audit.py \
+            --database "$RUNNER_TEMP/codewash-rustsec" \
+            --osv-scanner "$RUNNER_TEMP/codewash-osv-scanner" \
+            --output "$RUNNER_TEMP/codewash-dependency-audit/report.json"
+      - name: Retain complete reports and open maintenance findings
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: dependency-audit-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/codewash-dependency-audit/
+          if-no-files-found: warn
+          retention-days: 14
