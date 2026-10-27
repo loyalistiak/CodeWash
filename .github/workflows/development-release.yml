@@ -1,0 +1,122 @@
+# F188: Publish only digest-bound artifacts that passed exact-commit checks.
+name: CodeWash development preview
+
+on:
+  push:
+    branches: ['preview/v*-preview.*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Explicit development tag, for example v0.1.0-preview.1'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: codewash-preview-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Fresh Linux installation and preview verification
+    if: github.repository == 'loyalistiak/CodeWash'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Resolve the explicit preview tag
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          sys.path.insert(0, 'packaging')
+          from development_release import tag_name
+          value = os.environ['INPUT_TAG'] if os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch' else os.environ['GITHUB_REF_NAME'].removeprefix('preview/')
+          with open(os.environ['GITHUB_ENV'], 'a') as output:
+              output.write('PREVIEW_TAG=' + tag_name(value) + '\n')
+          PY
+      - name: Exercise promotion rejection cases
+        run: python3 -B -m unittest discover -s packaging -p 'test_development_release.py'
+      - name: Verify successful main checks and download digest-bound artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 packaging/development_release.py prepare --output "$RUNNER_TEMP/codewash-preview"
+      - name: Install the package and runtime-only test prerequisites
+        timeout-minutes: 10
+        env:
+          DEBIAN_FRONTEND: noninteractive
+          NEEDRESTART_MODE: a
+        run: |
+          ! dpkg-query -W codewash-desktop >/dev/null 2>&1
+          sudo --preserve-env=DEBIAN_FRONTEND,NEEDRESTART_MODE apt-get \
+            -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+          sudo --preserve-env=DEBIAN_FRONTEND,NEEDRESTART_MODE apt-get \
+            -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
+            -o DPkg::Lock::Timeout=120 install -y \
+            "$RUNNER_TEMP/codewash-preview/candidate/codewash-linux-amd64.deb" \
+            xvfb xauth dbus-x11 python3-pil webkit2gtk-driver
+      - name: Launch the installed desktop and verify native first use
+        run: |
+          export CODEWASH_STATE_DIR="$(mktemp -d)"
+          chmod 700 "$CODEWASH_STATE_DIR"
+          export GDK_BACKEND=x11 LIBGL_ALWAYS_SOFTWARE=1
+          export WEBKIT_DISABLE_DMABUF_RENDERER=1 WEBKIT_DISABLE_COMPOSITING_MODE=1
+          timeout --kill-after=10s 5m dbus-run-session -- xvfb-run -a bash -euo pipefail -c '
+            "$RUNNER_TEMP/codewash-preview/tools/tauri-driver" > "$RUNNER_TEMP/codewash-preview-driver.log" 2>&1 &
+            driver=$!
+            trap '\''kill "$driver" 2>/dev/null || true'\'' EXIT
+            /usr/bin/python3 desktop/tests/first_use.py /usr/bin/codewash-desktop \
+              "$RUNNER_TEMP/codewash-preview/candidate/desktop-light.png" \
+              "$RUNNER_TEMP/codewash-preview/candidate/desktop-dark.png" \
+              "$RUNNER_TEMP/codewash-preview/candidate/first-use.json"
+          '
+      - name: Verify installed contents and CLI binaries; seal the candidate
+        run: python3 packaging/development_release.py finalize --output "$RUNNER_TEMP/codewash-preview"
+      - name: Retain the complete verified candidate
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: codewash-preview-candidate-${{ github.run_id }}
+          path: ${{ runner.temp }}/codewash-preview/candidate/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Retain failed installation diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: codewash-preview-failure-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/codewash-preview-driver.log
+            ${{ runner.temp }}/codewash-preview/candidate/*.json
+            ${{ runner.temp }}/codewash-preview/candidate/*.png
+          if-no-files-found: warn
+          retention-days: 14
+
+  publish:
+    name: Publish the verified development prerelease
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Verify candidate hashes, stage uploads, and publish the prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          if test "$GITHUB_EVENT_NAME" = workflow_dispatch; then
+            export PREVIEW_TAG="$INPUT_TAG"
+          else
+            export PREVIEW_TAG="${GITHUB_REF_NAME#preview/}"
+          fi
+          python3 packaging/development_release.py publish --output "$RUNNER_TEMP/codewash-publication"

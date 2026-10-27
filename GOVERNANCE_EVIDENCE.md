@@ -123,6 +123,20 @@ At commit [`264f9f940c4be1f271b6e9585e66fe6d2e825812`](https://github.com/loyali
 
 The downloaded [dependency audit artifact](https://github.com/loyalistiak/CodeWash/actions/runs/40459904626/artifacts/12714725436) matched ZIP SHA-256 `460440517e881a1db1c5d861ac531dbb2c608b104d3e1176c68c05ee466a46d0`. The embedded report named that exact commit, matched all six current input hashes, recorded successful scanner exits and the database identities above, and kept `release_qualified: false`. Retention is 14 days. A documentation-only follow-up records this result; D28 does not execute the separate runtime qualification workflow or replace D27's exact-revision evidence.
 
+## P29 - Development preview promotion
+
+This AI-assisted change was developed from `63a4dc00a61cc2de1f300f29352f754cd0d9efed` under the maintainer's instruction to prepare, verify, and publish a Development Preview. It adds [F188 preview workflow](.github/workflows/development-release.yml), [F189 promotion and artifact verification](packaging/development_release.py), [F190 regression tests](packaging/test_development_release.py), and [F191 reusable native first-use checks](desktop/tests/first_use.py). The existing [qualification workflow](.github/workflows/runner-qualification.yml) reuses F191, runs F190, and retains the native test driver and supplied desktop dependency notices. Application Rust/TypeScript, model profiles, dependency locks, and the frozen Constitution are unchanged.
+
+Promotion requires successful backend, rootless, native, governance, and dependency jobs on the exact current `main` commit. Pull-request runs, foreign repositories, other branches, incomplete/skipped jobs, and older commits cannot substitute. Downloaded artifacts must match GitHub's archive digests. The CLI's internal manifest is checked before extraction; linked, duplicate, unsafe, omitted, or modified members reject. The dependency report must match all six source input hashes. The packaged workflow retains its seven checks and explicitly unqualified model/human/release fields.
+
+A separate fresh Ubuntu 24.04 GitHub VM installs the downloaded Debian package and runtime test prerequisites. It runs the same native light/dark and keyboard checks, compares installed application/sidecar/launcher/icon contents with the package, and executes the portable CLI/version/schema checks. This is a fresh CI host, not a claim about every Linux distribution, a minimal operating system, or independent human acceptance. The package still requires explicit local runner/model setup.
+
+Only the final publish job has repository contents-write permission. It rechecks the downloaded candidate, stages a prerelease, compares every server-side asset digest and size, then publishes it with `prerelease: true`. A differing existing tag or asset rejects instead of being replaced. The release includes source binding, checksums, supplied dependency notices, screenshots, and verification evidence. Checksums are not detached publisher signatures. Repository visibility is unchanged.
+
+Locally, all 21 F190 promotion regressions, all eight existing WebDriver transport tests, the frozen-governance checker, and Python/YAML/embedded-shell syntax checks passed. These cover source and job binding, archive traversal/links/duplicates/tampering, partial-rerun artifact identity, evidence consistency, interrupted draft discovery, and refusal to publish when an uploaded asset digest differs. Native installation and publication outcomes require the corresponding GitHub runs; local tests do not substitute for them.
+
+P29 does not close maintenance findings, GLib end-of-life migration, main-branch enforcement, full real-model matrices, nine full cold runs, or independent human review. The accepted full model qualification host target remains four CPU cores and 16 GiB RAM. A preview must retain `release_qualified: false`.
+
 ## CW-C01-CW-C10 matrix
 
 | Rule | Adopted | Implemented | Verified | Evidence / remaining gap |

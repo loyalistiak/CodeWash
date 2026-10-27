@@ -54,10 +54,51 @@ owner is blocked, and an interrupted owner requires inspection or recovery
 before another run. Native visual and keyboard acceptance remains open; this
 is not a certified desktop release.
 
-The GitHub Actions `main` build retains a development Linux `.deb` artifact for
-14 days. Download it from the successful workflow run's **Artifacts** section;
-it requires Linux x86_64 and is not an Android or browser dashboard. The
+The [Development Preview](https://github.com/loyalistiak/CodeWash/releases/tag/v0.1.0-preview.1)
+provides versioned Linux x86_64 desktop and CLI downloads. Access follows the
+repository's visibility; a private repository requires authorized GitHub access.
+These are native Linux packages, not an Android or browser dashboard. The
 standalone UI design preview is illustrative; it does not run the engine.
+
+Download `codewash-linux-amd64.deb` and `SHA256SUMS` from the same preview into
+one directory. Verify the downloaded files, then install and launch:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+sudo apt install ./codewash-linux-amd64.deb
+codewash-desktop
+```
+
+The checksum command checks the files present in that directory; confirm that
+the downloaded package reports `OK`. The application is also available as
+CodeWash in the desktop application menu. First use opens Setup. Runtime
+checker bundles, a policy, and optional model assets still require explicit
+local setup; the package contains no model weights, credentials, or qualified
+model profile. Removing the package with `sudo apt remove codewash-desktop`
+does not request deletion of retained user evidence.
+
+For the standalone CLI, download `codewash-cli-linux-amd64.tar.gz` and the same
+checksum file, verify them, and extract the archive:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+tar -xzf codewash-cli-linux-amd64.tar.gz
+./codewash-0.1.0-dev-x86_64-unknown-linux-gnu/bin/codewash --help
+```
+
+Each preview includes `source-commit.txt`, `release-manifest.json`, installation
+and CI evidence, native screenshots, and desktop dependency notices. The CLI
+archive includes its own dependency notices. Checksums provide content
+integrity, not a detached publisher signature. Preview assets are separate
+from the normal 14-day CI artifact retention. Full release qualification
+remains pending.
+
+Maintainers create a `preview/vX.Y.Z-preview.N` branch at the selected current
+`main` commit after all three main workflows pass, or manually dispatch the
+development-preview workflow with that tag. It verifies exact-commit CI and
+artifact digests, installs the downloaded package on a fresh Ubuntu 24.04 CI
+host, and publishes only after native first-use and CLI checks pass. Existing
+tags and differing release assets are never overwritten.
 
 Install an explicitly provisioned runner bundle, inspect its readiness, and run the measured checker fixtures:
 
