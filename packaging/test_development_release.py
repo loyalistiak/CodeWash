@@ -44,6 +44,15 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(tag=tag), self.assertRaises(ValueError):
                 release.tag_name(tag)
 
+    def test_debian_package_identity_uses_packaged_name_and_exact_version(self):
+        good = "Package: code-wash\nVersion: 0.1.0\nArchitecture: amd64\n"
+        release.debian_identity(good, "0.1.0")
+        for bad in (good.replace("code-wash", "codewash-desktop"),
+                    good.replace("0.1.0", "0.2.0"), good.replace("amd64", "arm64"),
+                    good + "Package: code-wash\n", good + "Extra: field\n"):
+            with self.subTest(metadata=bad), self.assertRaises(ValueError):
+                release.debian_identity(bad, "0.1.0")
+
     def test_duplicate_json_cannot_change_a_report_decision(self):
         with self.assertRaises(ValueError):
             release.decode('{"status":"FAIL","status":"PASS"}')

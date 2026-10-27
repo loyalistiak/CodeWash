@@ -74,7 +74,7 @@ the downloaded package reports `OK`. The application is also available as
 CodeWash in the desktop application menu. First use opens Setup. Runtime
 checker bundles, a policy, and optional model assets still require explicit
 local setup; the package contains no model weights, credentials, or qualified
-model profile. Removing the package with `sudo apt remove codewash-desktop`
+model profile. Removing the package with `sudo apt remove code-wash`
 does not request deletion of retained user evidence.
 
 For the standalone CLI, download `codewash-cli-linux-amd64.tar.gz` and the same

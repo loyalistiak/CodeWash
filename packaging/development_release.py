@@ -246,6 +246,16 @@ def bind_reports(dependency, workflow, commit, root):
             "packaged workflow proof is incomplete or overclaims qualification")
 
 
+def debian_identity(metadata, version):
+    fields = {}
+    for line in metadata.splitlines():
+        name, separator, value = line.partition(": ")
+        require(separator and name not in fields, "invalid or duplicate Debian identity field")
+        fields[name] = value
+    require(fields == {"Package": "code-wash", "Version": version, "Architecture": "amd64"},
+            "unexpected Debian package identity")
+
+
 def prepare(root, output, tag, commit):
     tag_name(tag)
     require(re.fullmatch(r"[0-9a-f]{40}", commit), "invalid source commit")
@@ -296,6 +306,9 @@ def prepare(root, output, tag, commit):
                           "producer_job": producer_jobs[0]["id"], "producer_attempt": attempt})
     candidate = output / "candidate"
     take_member(archives["desktop"], lambda n: "/" not in n and n.endswith(".deb"), candidate / "codewash-linux-amd64.deb")
+    metadata = subprocess.check_output(["dpkg-deb", "--field", str(candidate / "codewash-linux-amd64.deb"),
+                                        "Package", "Version", "Architecture"], text=True)
+    debian_identity(metadata, decode((root / "desktop/src-tauri/tauri.conf.json").read_bytes())["version"])
     take_member(archives["cli"], lambda n: "/" not in n and n.endswith(".tar.gz"), candidate / "codewash-cli-linux-amd64.tar.gz")
     checksum = output / "downloads" / "original-SHA256SUMS"
     take_member(archives["cli"], lambda n: n == "SHA256SUMS", checksum)
@@ -384,9 +397,9 @@ def finish_installation(output, commit):
             "fresh-host native first-use proof is incomplete")
     package = candidate / "codewash-linux-amd64.deb"
     metadata = subprocess.check_output(["dpkg-deb", "--field", str(package), "Package", "Version", "Architecture"], text=True)
-    require("Package: codewash-desktop\n" in metadata and "Architecture: amd64" in metadata,
-            "unexpected Debian package identity")
-    installed = subprocess.check_output(["dpkg-query", "-W", "-f=${Status}", "codewash-desktop"], text=True)
+    root = Path(__file__).resolve().parents[1]
+    debian_identity(metadata, decode((root / "desktop/src-tauri/tauri.conf.json").read_bytes())["version"])
+    installed = subprocess.check_output(["dpkg-query", "-W", "-f=${Status}", "code-wash"], text=True)
     require(installed == "install ok installed", "desktop package is not installed")
     payload = subprocess.check_output(["dpkg-deb", "--fsys-tarfile", str(package)])
     installed_files = []
