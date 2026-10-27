@@ -60,6 +60,8 @@ jobs:
           assert (depth, color_type) == (8, 6), 'Desktop icon must be 8-bit RGBA for Tauri'
           print(f'Desktop icon: {width}x{height}, 8-bit RGBA')
           PY
+      - name: WebDriver transport regression checks
+        run: python3 -m unittest discover -s desktop/tests -p '*_test.py'
       - name: Install native WebKitGTK prerequisites
         timeout-minutes: 10
         env:

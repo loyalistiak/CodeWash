@@ -84,8 +84,8 @@ class Desktop:
                          {"script": script, "args": list(args)})["value"]
 
     def read(self, script, *args):
-        # Only observational scripts enter this path. Scrolling, input and
-        # application actions remain single-attempt operations through call().
+        # Only observational scripts enter this path. Input and application
+        # actions stay single-attempt; click() separately bounds scroll recovery.
         return self.call("POST", f"/session/{self.session}/execute/sync",
                          {"script": script, "args": list(args)}, read_only=True)["value"]
 
@@ -131,12 +131,20 @@ class Desktop:
 
     def click(self, selector):
         # Finish presentation-only scrolling before WebKit dispatches the click.
-        # No scripted click or backend command is used, and mutations are not retried.
-        self.script("""const element = document.querySelector(arguments[0]);
-          if (!element) throw Error('Control not found: ' + arguments[0]);
-          (element.tagName === 'OPTION' ? element.parentElement : element)
-            .scrollIntoView({block: 'center', inline: 'center', behavior: 'auto'});
-          return true""", selector)
+        # Only this idempotent scroll may repeat after a lost response. The
+        # element click below and every authority action remain single-attempt.
+        for attempt in range(3):
+            try:
+                self.script("""const element = document.querySelector(arguments[0]);
+                  if (!element) throw Error('Control not found: ' + arguments[0]);
+                  (element.tagName === 'OPTION' ? element.parentElement : element)
+                    .scrollIntoView({block: 'center', inline: 'center', behavior: 'auto'});
+                  return true""", selector)
+                break
+            except (http.client.RemoteDisconnected, ConnectionResetError):
+                if attempt == 2:
+                    raise
+                time.sleep(0.2)
         previous = None
         for attempt in range(30):
             position = self.read("""const target = document.querySelector(arguments[0]);
