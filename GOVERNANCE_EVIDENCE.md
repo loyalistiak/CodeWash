@@ -80,6 +80,8 @@ On [`0a77f13e3f7eea1286c5cc2f0586c8e2ff3e8082`](https://github.com/loyalistiak/C
 
 The [F182 harness](desktop/tests/workflow.py) now permits at most three attempts of that fixed scroll operation after connection loss. It still sends input, clicks, authority decisions, and other mutating scripts once. [F184 transport tests](desktop/tests/workflow_transport_test.py) inject both disconnect types, persistent loss, uncertain authority clicks, unrelated mutating scripts, and protocol errors. The recovery cases failed against the old harness; all five tests pass with the fix. CI runs these checks before native setup. A new completed native workflow remains necessary to verify recovery in the packaged application.
 
+The earlier [native job 121786574736](https://github.com/loyalistiak/CodeWash/actions/runs/40383784042/job/121786574736) eventually passed package installation but also failed on a lost WebDriver response, this time from the refresh click while waiting for the plan gate. The refresh controller in [desktop state](desktop/src/state.ts) reads readiness, history, policies and run projections; it does not submit an authority decision. The polling harness now observes the UI again after a lost refresh response, without replaying that click, before any later scheduled refresh. It still fails on persistent transport loss, application errors, unexpected terminal outcomes or its existing deadline. Three added refresh fault-injection cases failed against `3c16bfcc633048b0016d9699fb16be58e18b425f`; all eight transport tests pass with this follow-up. No production UI/controller or backend authority code changes.
+
 ## CW-C01-CW-C10 matrix
 
 | Rule | Adopted | Implemented | Verified | Evidence / remaining gap |

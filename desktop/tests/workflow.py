@@ -119,8 +119,14 @@ class Desktop:
                 print(f"Waiting for {label}: {state['screen']} {state['rows'].get('STAGE', '')}", flush=True)
                 next_log = now + 20
             if refresh and now >= next_refresh and not state["modal"] and "refresh" in state["enabled"]:
-                self.click('[data-action="refresh"]')
-                next_refresh = now + 5
+                try:
+                    self.click('[data-action="refresh"]')
+                except (http.client.RemoteDisconnected, ConnectionResetError):
+                    # Refresh only reads projections. Do not replay this click:
+                    # observe the UI again before the next scheduled refresh.
+                    # Persistent read failures and application errors still fail.
+                    print("Refresh response lost; observing current UI state", flush=True)
+                next_refresh = time.monotonic() + 5
             time.sleep(0.5)
         raise AssertionError(f"Timed out waiting for {label}: {state}")
 

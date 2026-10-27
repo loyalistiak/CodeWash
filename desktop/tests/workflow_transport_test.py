@@ -95,6 +95,40 @@ class WorkflowTransportTests(unittest.TestCase):
         self.assertEqual(transport.scrolls, 1)
         self.assertEqual(transport.clicks, 0)
 
+    def test_lost_refresh_response_is_observed_without_replaying_the_click(self):
+        waiting = {"screen": "Run monitor", "error": "", "rows": {"STAGE": "VALIDATING"},
+                   "modal": False, "enabled": ["refresh"]}
+        ready = {**waiting, "enabled": ["review"]}
+        with patch.object(self.desktop, "state", side_effect=[waiting, ready]) as read:
+            with patch.object(self.desktop, "click", side_effect=http.client.RemoteDisconnected("refresh")) as click:
+                observed = self.desktop.wait(lambda s: "review" in s["enabled"],
+                                             "review gate", refresh=True)
+        self.assertIs(observed, ready)
+        self.assertEqual(read.call_count, 2)
+        click.assert_called_once_with('[data-action="refresh"]')
+
+    def test_lost_refresh_response_does_not_hide_application_failure(self):
+        waiting = {"screen": "Run monitor", "error": "", "rows": {"STAGE": "VALIDATING"},
+                   "modal": False, "enabled": ["refresh"]}
+        failed = {**waiting, "error": "validation failed"}
+        with patch.object(self.desktop, "state", side_effect=[waiting, failed]):
+            with patch.object(self.desktop, "click", side_effect=ConnectionResetError("refresh")) as click:
+                with self.assertRaisesRegex(AssertionError, "validation failed"):
+                    self.desktop.wait(lambda s: "review" in s["enabled"],
+                                      "review gate", refresh=True)
+        self.assertEqual(click.call_count, 1)
+
+    def test_lost_refresh_response_does_not_hide_persistent_transport_loss(self):
+        waiting = {"screen": "Run monitor", "error": "", "rows": {"STAGE": "VALIDATING"},
+                   "modal": False, "enabled": ["refresh"]}
+        with patch.object(self.desktop, "state", side_effect=[waiting, ConnectionResetError("still offline")]) as read:
+            with patch.object(self.desktop, "click", side_effect=http.client.RemoteDisconnected("refresh")) as click:
+                with self.assertRaisesRegex(ConnectionResetError, "still offline"):
+                    self.desktop.wait(lambda s: "review" in s["enabled"],
+                                      "review gate", refresh=True)
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(click.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
