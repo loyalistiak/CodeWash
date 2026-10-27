@@ -4,8 +4,10 @@ import copy
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import stat
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -56,6 +58,67 @@ class ReleaseTests(unittest.TestCase):
     def test_duplicate_json_cannot_change_a_report_decision(self):
         with self.assertRaises(ValueError):
             release.decode('{"status":"FAIL","status":"PASS"}')
+
+    def test_shared_git_license_is_copied_as_bytes_with_its_source(self):
+        checkout = self.root / "checkout"
+        package = checkout / "glib" / "sys"
+        package.mkdir(parents=True)
+        (checkout / "LICENSE").write_bytes(b"Shared fixture license\n")
+        (package / "LICENSE").symlink_to("../../LICENSE")
+        with patch.object(release.subprocess, "check_output", side_effect=[str(checkout) + "\n", COMMIT + "\n"]):
+            boundary = release.notice_boundary(package, "git+https://example.invalid/fixture#" + COMMIT)
+        data, source = release.notice_content(package / "LICENSE", boundary)
+        self.assertEqual(data, b"Shared fixture license\n")
+        self.assertEqual(source, "LICENSE")
+
+    def test_notice_links_cannot_escape_or_hide_missing_targets(self):
+        package = self.root / "package"
+        package.mkdir()
+        (self.root / "outside").write_bytes(b"must not be exported")
+        (package / "LICENSE").symlink_to("../outside")
+        with self.assertRaisesRegex(ValueError, "escapes"):
+            release.notice_content(package / "LICENSE", package)
+        (package / "LICENSE").unlink()
+        (package / "LICENSE").symlink_to("missing")
+        with self.assertRaises(FileNotFoundError):
+            release.notice_content(package / "LICENSE", package)
+        (package / "LICENSE").unlink()
+        (package / "LICENSE").write_bytes(b"x" * (1024 * 1024 + 1))
+        with self.assertRaisesRegex(ValueError, "size bound"):
+            release.notice_content(package / "LICENSE", package)
+
+    def test_git_notice_boundary_requires_the_cargo_revision(self):
+        with patch.object(release.subprocess, "check_output", side_effect=[str(self.root) + "\n", "b" * 40 + "\n"]):
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                release.notice_boundary(self.root, "git+https://example.invalid/fixture#" + COMMIT)
+        with self.assertRaisesRegex(ValueError, "exact revision"):
+            release.notice_boundary(self.root, "git+https://example.invalid/fixture#main")
+
+    def test_notice_archive_materializes_shared_license_and_copyright(self):
+        checkout = self.root / "checkout"
+        package = checkout / "glib"
+        package.mkdir(parents=True)
+        (checkout / "LICENSE").write_bytes(b"Fixture license\n")
+        (checkout / "COPYRIGHT").write_bytes(b"Fixture attribution\n")
+        (package / "LICENSE").symlink_to("../LICENSE")
+        (package / "COPYRIGHT").symlink_to("../COPYRIGHT")
+        (self.root / "desktop").mkdir()
+        (self.root / "desktop/package-lock.json").write_text('{"packages": {}}')
+        metadata = {"packages": [{"name": "glib", "version": "0.18.5",
+            "manifest_path": str(package / "Cargo.toml"), "license": "MIT",
+            "source": "git+https://example.invalid/fixture#" + COMMIT}]}
+        with patch.object(release.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, json.dumps(metadata))):
+            with patch.object(release.subprocess, "check_output", side_effect=[str(checkout) + "\n", COMMIT + "\n"]):
+                with patch.dict(os.environ, {"GITHUB_SHA": COMMIT}):
+                    release.notices(self.root, self.root / "output")
+        with tarfile.open(self.root / "output/desktop-third-party-notices.tar.gz") as archive:
+            self.assertTrue(all(m.isfile() or m.isdir() for m in archive.getmembers()))
+            prefix = "desktop-third-party-notices/"
+            self.assertEqual(archive.extractfile(prefix + "rust-glib-0.18.5/LICENSE").read(), b"Fixture license\n")
+            self.assertEqual(archive.extractfile(prefix + "rust-glib-0.18.5/COPYRIGHT").read(), b"Fixture attribution\n")
+            inventory = json.load(archive.extractfile(prefix + "dependencies.json"))
+            self.assertEqual(inventory["source_commit"], COMMIT)
+            self.assertEqual({f["resolved_source"] for f in inventory["packages"][0]["notice_files"]}, {"LICENSE", "COPYRIGHT"})
 
     def test_unsafe_archive_names_are_rejected(self):
         for name in ("", ".", "../outside", "/absolute", "root/../outside", "root//file", "root\\file", "a\nb"):

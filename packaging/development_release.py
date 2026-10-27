@@ -333,6 +333,31 @@ def prepare(root, output, tag, commit):
     print(f"Prepared {tag} from {commit}; fresh-host installation is still required.")
 
 
+def notice_boundary(source, source_id=None):
+    source = source.resolve(strict=True)
+    if not source_id or not source_id.startswith("git+"):
+        return source
+    revision = source_id.rsplit("#", 1)[-1]
+    require(re.fullmatch(r"[0-9a-f]{40}", revision), "Git notice source has no exact revision")
+    boundary = Path(subprocess.check_output(
+        ["git", "-C", str(source), "rev-parse", "--show-toplevel"], text=True).strip()).resolve(strict=True)
+    head = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
+    require(source.is_relative_to(boundary) and head == revision, "Git notice checkout does not match Cargo source")
+    return boundary
+
+
+def notice_content(path, boundary):
+    # Git packages can link LICENSE to their checkout's shared license. Copy
+    # its bytes, never the link, and reject targets outside that supplying tree.
+    resolved = path.resolve(strict=True)
+    require(resolved.is_relative_to(boundary) and resolved.is_file(),
+            f"dependency notice escapes its source or is not a file: {path.name}")
+    with resolved.open("rb") as source:
+        data = source.read(1024 * 1024 + 1)
+    require(len(data) <= 1024 * 1024, f"dependency notice exceeds size bound: {path.name}")
+    return data, resolved.relative_to(boundary).as_posix()
+
+
 def notices(root, output):
     """Preserve license/notice files supplied with installed desktop dependencies."""
     require(not output.exists(), "support destination already exists")
@@ -344,8 +369,10 @@ def notices(root, output):
     for p in decode(cargo.stdout)["packages"]:
         if p["name"] in ("codewash", "codewash-desktop"):
             continue
-        packages.append(("rust", p["name"], p["version"], Path(p["manifest_path"]).parent,
-                         p.get("license"), p.get("repository"), p.get("license_file")))
+        source = Path(p["manifest_path"]).parent
+        packages.append(("rust", p["name"], p["version"], source,
+                         p.get("license"), p.get("repository"), p.get("license_file"),
+                         notice_boundary(source, p.get("source"))))
     lock = decode((root / "desktop/package-lock.json").read_bytes())
     for path, item in lock["packages"].items():
         if not path:
@@ -356,27 +383,28 @@ def notices(root, output):
             continue
         metadata = decode((source / "package.json").read_bytes())
         packages.append(("npm", metadata["name"], metadata["version"], source,
-                         metadata.get("license"), metadata.get("repository"), None))
+                         metadata.get("license"), metadata.get("repository"), None, notice_boundary(source)))
     with tempfile.TemporaryDirectory(prefix="codewash-notices-") as temporary:
         stage = Path(temporary) / "desktop-third-party-notices"
         stage.mkdir()
         records = []
-        for ecosystem, name, version, source, license_name, repository, license_file in packages:
+        for ecosystem, name, version, source, license_name, repository, license_file, boundary in packages:
             key = re.sub(r"[^A-Za-z0-9_.-]", "_", f"{ecosystem}-{name}-{version}")
             paths = set()
-            for pattern in ("LICENSE*", "LICENCE*", "COPYING*", "NOTICE*", "license*", "licence*", "copying*", "notice*"):
-                paths.update(p for p in source.glob(pattern) if p.is_file())
+            for pattern in ("LICENSE*", "LICENCE*", "COPYING*", "COPYRIGHT*", "NOTICE*",
+                            "license*", "licence*", "copying*", "copyright*", "notice*"):
+                paths.update(p for p in source.glob(pattern) if p.is_file() or p.is_symlink())
             if license_file:
                 paths.add(source / license_file)
             saved = []
             for path in sorted(paths):
-                require(path.is_file() and not path.is_symlink() and path.stat().st_size <= 1024 * 1024,
-                        "unsupported dependency notice file")
+                data, resolved_source = notice_content(path, boundary)
                 target = stage / key / path.name
                 target.parent.mkdir(exist_ok=True)
                 require(not target.exists(), "duplicate dependency notice destination")
-                shutil.copyfile(path, target)
-                saved.append({"path": target.relative_to(stage).as_posix(), "sha256": sha256(target)})
+                target.write_bytes(data)
+                saved.append({"path": target.relative_to(stage).as_posix(), "sha256": sha256(target),
+                              "resolved_source": resolved_source})
             records.append({"ecosystem": ecosystem, "name": name, "version": version,
                             "declared_license": license_name, "repository": repository, "notice_files": saved})
         require(records, "empty desktop dependency notice inventory")

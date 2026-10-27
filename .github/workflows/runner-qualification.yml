@@ -98,6 +98,8 @@ jobs:
             desktop/src-tauri/target
       - name: Build real CLI sidecar and check native host
         run: bash packaging/desktop/build.sh --check
+      - name: Collect desktop dependency notices before native validation
+        run: python3 packaging/development_release.py notices --output "$RUNNER_TEMP/codewash-desktop-support"
       - name: Format native host
         run: cargo fmt --manifest-path desktop/src-tauri/Cargo.toml --all -- --check
       - name: Lint native host
@@ -182,10 +184,8 @@ jobs:
                 python3 "$CW_RUNNER_ROOT/desktop-workflow.py" "$CW_RUNNER_ROOT/desktop-package/usr/bin/codewash-desktop"
               '
           )
-      - name: Collect desktop dependency notices and the verified UI test driver
-        run: |
-          python3 packaging/development_release.py notices --output "$RUNNER_TEMP/codewash-desktop-support"
-          install -m 0755 "$HOME/.cargo/bin/tauri-driver" "$RUNNER_TEMP/codewash-desktop-support/tauri-driver"
+      - name: Collect the verified UI test driver
+        run: install -m 0755 "$HOME/.cargo/bin/tauri-driver" "$RUNNER_TEMP/codewash-desktop-support/tauri-driver"
       - name: Retain desktop support for preview installation verification
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
