@@ -139,6 +139,24 @@ The initial P29 qualification run [40535968927](https://github.com/loyalistiak/C
 
 The follow-up [qualification run 40573776934](https://github.com/loyalistiak/CodeWash/actions/runs/40573776934), at `6b076d40ad099771ed492ec2fbdb33f3ae8f9366`, passed backend, rootless, native first-use, and all seven packaged workflow checks. Its native job then failed in dependency notice collection: the pinned GTK checkout supplies shared `LICENSE` files through symlinks, which the initial collector rejected. The corrected collector verifies the exact Cargo Git revision, resolves notices only within the supplying checkout, and copies regular bytes with their source paths and hashes. External links, missing targets, and oversized files reject; copyright notices are retained. Four regression cases and an inspection against all five actual pinned GTK license links plus copyright passed locally. Collection now precedes native validation so packaging defects fail earlier. The failed overall run remains unsuitable for promotion; new exact-commit CI is required.
 
+### Published development preview
+
+On 2026-10-28, [v0.1.0-preview.1](https://github.com/loyalistiak/CodeWash/releases/tag/v0.1.0-preview.1) was published as a prerelease, not a draft, at exact commit `7f7463dbb77ba527f7e01ac785f2ce484365f63f`. The Git tag was independently read back and matched that commit. Repository visibility was unchanged.
+
+| Verification | Evidence | Observed result |
+| --- | --- | --- |
+| Backend, rootless and native workflow | [Qualification run 40577595347](https://github.com/loyalistiak/CodeWash/actions/runs/40577595347) | All three jobs passed. Native evidence includes 12 screen tests, first-use checks, all seven packaged workflow checks, and supplied notices for 368 dependencies. |
+| Frozen governance | [Run 40577595329](https://github.com/loyalistiak/CodeWash/actions/runs/40577595329) | Passed at the release commit. Constitution v0.1 remains unchanged. |
+| Dependency regression audit | [Run 40577595290](https://github.com/loyalistiak/CodeWash/actions/runs/40577595290) | Passed with the documented maintenance findings still open. |
+| Fresh-host installation | [Preview attempt 2, job 122812149898](https://github.com/loyalistiak/CodeWash/actions/runs/40686712359/job/122812149898) | All 26 promotion regressions passed. Installed `code-wash` version `0.1.0`, architecture `amd64`; verified all four packaged regular files, five CLI checks, native light/dark rendering, and keyboard navigation/focus. |
+| Publication | [Job 122812576703](https://github.com/loyalistiak/CodeWash/actions/runs/40686712359/job/122812576703) | Published all 12 assets after checking their server-reported sizes and SHA-256 digests. |
+
+The [first installation attempt](https://github.com/loyalistiak/CodeWash/actions/runs/40686712359/attempts/1) failed after keyboard checks when WebDriver disconnected during a Settings navigation click. Publication was skipped. [Failure diagnostics](https://github.com/loyalistiak/CodeWash/actions/runs/40686712359/artifacts/12815446565) remain retained under the CI artifact policy. The same commit passed on a new VM in attempt 2; the uncertain click was not replayed within the failed session. This establishes a passing rerun, not a permanent fix for intermittent WebDriver transport failures.
+
+The downloaded [verified candidate](https://github.com/loyalistiak/CodeWash/actions/runs/40686712359/artifacts/12815547030) matched ZIP SHA-256 `c147768e3ba96fd7cb0149c7538aad95a9be8e8223fdb1eed9ef7b97916368bd`. Its manifest, checksum list, source binding, installation report, and all 12 asset bytes were checked again locally against the published release asset metadata. The release retains the desktop and CLI packages, notices, screenshots, installation/CI evidence, source commit, manifest, and checksums beyond the CI artifact retention period. `release_qualified` remains false throughout the evidence.
+
+This documentation-only follow-up records those exact-revision results; it does not claim another runtime execution at the later documentation commit.
+
 P29 does not close maintenance findings, GLib end-of-life migration, main-branch enforcement, full real-model matrices, nine full cold runs, or independent human review. The accepted full model qualification host target remains four CPU cores and 16 GiB RAM. A preview must retain `release_qualified: false`.
 
 ## CW-C01-CW-C10 matrix
@@ -194,4 +212,4 @@ The [qualification workflow](.github/workflows/runner-qualification.yml) checks 
 
 For a new verification claim, record the exact tested commit, run/job link, successful steps, environment, and covered rule IDs. Update affected rows and retain historical scope. A failed or unstarted run cannot close a verification gap. Do not replay an old commit's run and call it verification of current `main`.
 
-R26 records resolution of the observed no-runner execution blocker. D27 supplies the latest scoped backend, rootless, native, and governance evidence for its exact tested revision. The earlier failed attempts remain failed historical records. Full real-model matrices, cold-run qualification, independent human review, dependency maintenance, and repository enforcement remain separate gates; this inventory does not claim production readiness or release certification.
+R26 records resolution of the observed no-runner execution blocker. D27 records scoped backend, rootless, native, and governance evidence for its tested revision. P29 adds later exact-revision checks, fresh-host installation evidence, and a published development prerelease. The earlier failed attempts remain failed historical records. Full real-model matrices, cold-run qualification, independent human review, dependency maintenance, and repository enforcement remain separate gates; this inventory does not claim production readiness or release certification.
