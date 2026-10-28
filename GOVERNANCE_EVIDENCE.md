@@ -159,6 +159,16 @@ This documentation-only follow-up records those exact-revision results; it does 
 
 P29 does not close maintenance findings, GLib end-of-life migration, main-branch enforcement, full real-model matrices, nine full cold runs, or independent human review. The accepted full model qualification host target remains four CPU cores and 16 GiB RAM. A preview must retain `release_qualified: false`.
 
+## N30 - Native test transport recovery
+
+P29's failed first-use attempt disconnected after a Settings click; its passing fresh-VM rerun did not establish a transport fix. [F182](desktop/tests/workflow.py) now shares its read transport with [F191](desktop/tests/first_use.py). The harness observes the current screen/theme before sending a fixed navigation or light/dark choice. After a lost response, it observes the outcome before repeating that choice, with at most three attempts. An acknowledged click that does not reach its target, a new application error, an open dialog, a protocol error, or persistent observation failure still fails the test. Only the already-asserted duplicate-policy error may be cleared by explicit navigation in the deterministic workflow.
+
+RUN, CHANGE, REVIEW, EXPORT, confirmation, text input, relative keyboard actions, and other mutating scripts retain single-attempt semantics. The original keyboard/focus, native color, nonblank screenshot, and seven deterministic workflow checks remain. Recovery details are retained in workflow evidence and first-use logs/reports. No application code, dependency lockfile, authority boundary, or constitutional rule changes in N30.
+
+[Qualification CI](.github/workflows/runner-qualification.yml) copies the shared helper with the first-use script. [Preview CI](.github/workflows/development-release.yml) also runs the transport regressions and starts its D-Bus session inside Xvfb so activated services inherit the display. The earlier portal display warning does not establish the cause of the disconnected click; this ordering change is not claimed as a proven root-cause fix.
+
+Local verification on 2026-10-28 passed all 26 [transport regressions](desktop/tests/workflow_transport_test.py), 26 [promotion regressions](packaging/test_development_release.py), 12 [screen tests](desktop/tests/screens.test.mjs), the frozen-governance checker, Python syntax, both changed workflow YAML files, and all 46 embedded shell steps. Fault injection covers both disconnect types, success without replay, bounded recovery before an effect, persistent failure, acknowledged no-ops, error/dialog rejection, and single-attempt authority/input/keyboard behavior. Local Rust/native execution was unavailable; exact-revision qualification CI is pending for this change. The previously published preview remains bound to P29's source and assets.
+
 ## CW-C01-CW-C10 matrix
 
 | Rule | Adopted | Implemented | Verified | Evidence / remaining gap |
@@ -171,7 +181,7 @@ P29 does not close maintenance findings, GLib end-of-life migration, main-branch
 | CW-C06 | Yes, v0.1 | Scoped runtime mechanisms: [journal verification](src/evidence/journal.rs), [SQLite persistence](src/evidence/sqlite.rs), [orphan retention](src/evidence/retention.rs). | D27 backend T06 and L25 clarification fault regressions; D27 export/tamper checks. | Before/after-commit faults preserve uncertainty and recovery evidence. Native bundle verification and tampered-bundle rejection passed; full original-source history replay is not provided. |
 | CW-C07 | Yes, v0.1 | Scoped runtime mechanisms: [Rust UI authority](src/ui/authority.rs), [local control](src/app/control.rs), [closed protocol](src/ui/protocol.rs). | D27 backend T07, all six live transport tests, 12 screen tests, and native workflow. | Pending rejection, evidence-binding consistency, and tested native control paths passed. Automated native execution does not establish independent human usability or operator acceptance. |
 | CW-C08 | Yes, v0.1 | Procedure documented in [AGENTS.md](AGENTS.md), [CONTRIBUTING.md](CONTRIBUTING.md), and the [PR template](.github/pull_request_template.md). | D27 governance structure passed; per-submission consent/authorization is not automatically verified. | Actual contributions need an accurate origin declaration and operator-authorized scope. No test can infer that permission from repository access. |
-| CW-C09 | Yes, v0.1 | Partial: maintainer review and evidence procedure documented; [CODEOWNERS](.github/CODEOWNERS) routes review. Server-side review/required-check enforcement is not active on audited `main`. | Rechecked 2026-10-27: main protection remains disabled; required-check metadata remains off. | The integration cannot administer protection. A checked template box, passing CI, or AI review is not a maintainer approval record. |
+| CW-C09 | Yes, v0.1 | Partial: maintainer review and evidence procedure documented; [CODEOWNERS](.github/CODEOWNERS) routes review. Server-side review/required-check enforcement is not active on audited `main`. | Rechecked 2026-10-28: main protection remains disabled; required-check metadata remains off. | The integration cannot administer protection. A checked template box, passing CI, or AI review is not a maintainer approval record. |
 | CW-C10 | Yes, v0.1 | Partial: versioned adopted contract, amendment procedure, and [frozen-document checker](packaging/check-governance.py). | D27 governance check passed the frozen v0.1 digest; an amendment process has not been exercised. | The checker detects drift, not approval authenticity. Authorized amendments must update the baseline only with the required rationale, evidence, approval, version, and effective commit. |
 
 ## Named tests
@@ -190,7 +200,7 @@ Each reference identifies a real test in the audited source and passing results 
 
 ## Repository enforcement audit
 
-The protection/ruleset observations were first recorded on 2026-10-25 and rechecked on 2026-10-26 and 2026-10-27. They are snapshots, not a claim that settings will remain unchanged.
+The protection/ruleset observations were first recorded on 2026-10-25 and rechecked through 2026-10-28. They are snapshots, not a claim that settings will remain unchanged.
 
 | Control | Observation | Inspection or change limitation |
 | --- | --- | --- |

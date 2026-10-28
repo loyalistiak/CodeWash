@@ -43,6 +43,8 @@ jobs:
           PY
       - name: Exercise promotion rejection cases
         run: python3 -B -m unittest discover -s packaging -p 'test_development_release.py'
+      - name: WebDriver transport regression checks
+        run: python3 -B -m unittest discover -s desktop/tests -p '*_test.py'
       - name: Verify successful main checks and download digest-bound artifacts
         env:
           GH_TOKEN: ${{ github.token }}
@@ -70,7 +72,7 @@ jobs:
           chmod 700 "$CODEWASH_STATE_DIR"
           export GDK_BACKEND=x11 LIBGL_ALWAYS_SOFTWARE=1
           export WEBKIT_DISABLE_DMABUF_RENDERER=1 WEBKIT_DISABLE_COMPOSITING_MODE=1
-          timeout --kill-after=10s 5m dbus-run-session -- xvfb-run -a bash -euo pipefail -c '
+          timeout --kill-after=10s 5m xvfb-run -a dbus-run-session -- bash -euo pipefail -c '
             "$RUNNER_TEMP/codewash-preview/tools/tauri-driver" > "$RUNNER_TEMP/codewash-preview-driver.log" 2>&1 &
             driver=$!
             trap '\''kill "$driver" 2>/dev/null || true'\'' EXIT

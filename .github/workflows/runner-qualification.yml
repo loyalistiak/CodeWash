@@ -118,6 +118,7 @@ jobs:
           sudo apt-get install -y xvfb xauth python3-pil webkit2gtk-driver
           cargo install tauri-driver --version 2.0.0 --locked
           cp desktop/tests/first_use.py "$RUNNER_TEMP/codewash-first-use.py"
+          cp desktop/tests/workflow.py "$RUNNER_TEMP/workflow.py"
           xvfb-run -a bash -euo pipefail -c '
             export CODEWASH_STATE_DIR="$(mktemp -d)"
             chmod 700 "$CODEWASH_STATE_DIR"

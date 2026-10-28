@@ -28,6 +28,7 @@ class Desktop:
     def __init__(self, application):
         self.application = str(application)
         self.session = None
+        self.presentation_transport_recoveries = []
 
     def call(self, method, path, payload=None, *, read_only=False):
         data = None if payload is None else json.dumps(payload).encode()
@@ -92,6 +93,7 @@ class Desktop:
     def state(self):
         return self.read("""return {
           screen: document.querySelector('.cw-topbar strong')?.innerText ?? null,
+          theme: document.querySelector('#codewash-preview')?.dataset.theme ?? null,
           content: document.querySelector('#cw-main')?.innerText ?? '',
           error: [...document.querySelectorAll('[role=alert]')].map(e => e.innerText).join(' | '),
           rows: Object.fromEntries([...document.querySelectorAll('#cw-main .cw-summary > div')]
@@ -182,6 +184,67 @@ class Desktop:
         self.click(f'{selector} option[value="{value}"]')
         assert self.read("return document.querySelector(arguments[0]).value", selector) == value
 
+    def _presentation_choice(self, selector, predicate, label, *, clear_existing_error=False):
+        # Only the fixed navigation/theme choices below use this recovery path.
+        # Observe an uncertain response before repeating an idempotent choice;
+        # acknowledged no-ops, new application errors and read failures fail.
+        state = self.state()
+        initial_error = state["error"] if clear_existing_error else ""
+
+        def reached(current):
+            if current["modal"]:
+                raise AssertionError(f"{label}: presentation change blocked by open dialog")
+            if current["error"] and current["error"] != initial_error:
+                raise AssertionError(f"{label}: {current['error']}")
+            return not current["error"] and predicate(current)
+
+        if reached(state):
+            return state
+        for attempt in range(1, 4):
+            loss = None
+            try:
+                self.click(selector)
+            except (http.client.RemoteDisconnected, ConnectionResetError) as error:
+                loss = error
+            for observation in range(50):
+                state = self.state()
+                if reached(state):
+                    if loss is not None:
+                        self.presentation_transport_recoveries.append({
+                            "choice": label, "attempt": attempt,
+                            "error": type(loss).__name__, "outcome": "observed-without-replay"})
+                    return state
+                time.sleep(0.2)
+            if loss is None:
+                raise AssertionError(f"{label}: acknowledged click did not reach target: {state}")
+            outcome = "retry" if attempt < 3 else "failed"
+            self.presentation_transport_recoveries.append({
+                "choice": label, "attempt": attempt, "error": type(loss).__name__, "outcome": outcome})
+            print(f"Presentation response lost: {label}; attempt {attempt}/3; {outcome}", flush=True)
+            if attempt == 3:
+                raise loss
+
+    def navigate(self, name, *, clear_existing_error=False):
+        screens = {"wash": "New wash", "policies": "Policy Studio", "runs": "Run history",
+                   "setup": "Runtime setup", "settings": "Preferences"}
+        if name not in screens:
+            raise ValueError(f"Not a presentation navigation choice: {name}")
+        return self._presentation_choice(
+            f'.cw-nav button[data-action="{name}"]', lambda s: s["screen"] == screens[name],
+            "navigate " + name, clear_existing_error=clear_existing_error)
+
+    def select_theme(self, theme):
+        if theme not in ("light", "dark"):
+            raise ValueError(f"Not an explicit theme choice: {theme}")
+
+        def selected(state):
+            if state["screen"] != "Preferences":
+                raise AssertionError("Theme selection requires the Preferences screen")
+            return state["theme"] == theme
+
+        return self._presentation_choice(
+            f'button[data-theme-choice="{theme}"]', selected, "theme " + theme)
+
     def action(self, name):
         self.wait(lambda s: name in s["enabled"] and not s["modal"], name)
         self.click(f'[data-action="{name}"]')
@@ -259,7 +322,7 @@ def main():
         proof["host_capacity_report"] = doctor["rows"]["RESULT"]
         passed("packaged sidecar imports and inspects the real rootless runner through Setup")
 
-        ui.action("policies")
+        ui.navigate("policies")
         policy_id = "native-preserve-metadata"
         ui.fill("#policyName", policy_id)
         ui.choose("#metadataAction", "PRESERVE")
@@ -280,7 +343,7 @@ def main():
         assert (state_root / "policies" / (policy_id + ".json")).read_bytes() == saved_bytes
         passed("Dashboard policy is durable, exact and immutable; nondefault metadata action is preserved")
 
-        ui.click('[data-action="wash"]')
+        ui.navigate("wash", clear_existing_error=True)
         ui.fill("#source", str(source))
         assert ui.read("return document.querySelector('#policy').value") == policy_id
         assert ui.read("return ['refactor','targets','contexts'].every(id => document.getElementById(id).disabled)")
@@ -336,7 +399,7 @@ def main():
             assert actual == expected, name
         passed("CHANGE, REVIEW and EXPORT gates complete with real validation and unchanged original files")
 
-        ui.action("runs")
+        ui.navigate("runs")
         ui.action("verify")
         ui.fill("#verifyPath", str(exported))
         ui.action("verify-bundle")
@@ -386,12 +449,12 @@ def main():
 
         ui.stop()
         ui.start()
-        ui.action("policies")
+        ui.navigate("policies")
         assert policy_id in ui.state()["content"] and policy_digest in ui.state()["content"]
-        ui.action("runs")
+        ui.navigate("runs")
         ui.click(f'[data-run="{run_id}"]')
         ui.wait(lambda s: s["screen"] == "Run detail" and s["rows"].get("OUTCOME") == "EXPORTED", "restart history")
-        ui.action("setup")
+        ui.navigate("setup")
         assert ui.read("return document.querySelector('#setupProfile').value") == proof["runner_profile"]
         ui.action("setup-doctor")
         ui.wait(lambda s: s["rows"].get("ACTION") == "DOCTOR" and
@@ -427,6 +490,7 @@ def main():
                 proof["diagnostic_error"] = str(diagnostic_error)
         raise
     finally:
+        proof["presentation_transport_recoveries"] = ui.presentation_transport_recoveries
         (evidence / "workflow.json").write_text(json.dumps(proof, indent=2) + "\n")
         ui.stop()
 

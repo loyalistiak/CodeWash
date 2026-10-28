@@ -8,6 +8,7 @@ import urllib.error
 from unittest.mock import patch
 
 from workflow import Desktop
+from first_use import FirstUse
 
 
 class Transport:
@@ -128,6 +129,180 @@ class WorkflowTransportTests(unittest.TestCase):
                                       "review gate", refresh=True)
         self.assertEqual(read.call_count, 2)
         self.assertEqual(click.call_count, 1)
+
+    @staticmethod
+    def presentation(screen="Runtime setup", theme="dark", error="", modal=False):
+        return {"screen": screen, "theme": theme, "error": error, "modal": modal}
+
+    def test_already_selected_navigation_and_theme_send_no_click(self):
+        with patch.object(self.desktop, "state", return_value=self.presentation("Preferences")):
+            with patch.object(self.desktop, "click") as click:
+                self.desktop.navigate("settings")
+                self.desktop.select_theme("dark")
+        click.assert_not_called()
+
+    def test_lost_navigation_response_observes_success_without_replay(self):
+        for fault in (http.client.RemoteDisconnected, ConnectionResetError):
+            with self.subTest(fault=fault.__name__):
+                target = self.presentation("Preferences")
+                with patch.object(self.desktop, "state", side_effect=[self.presentation(), target]):
+                    with patch.object(self.desktop, "click", side_effect=fault("lost click")) as click:
+                        self.assertIs(self.desktop.navigate("settings"), target)
+                click.assert_called_once_with('.cw-nav button[data-action="settings"]')
+                self.assertEqual(self.desktop.presentation_transport_recoveries[-1]["outcome"],
+                                 "observed-without-replay")
+
+    def test_navigation_retries_only_after_observing_unchanged_state(self):
+        current = self.presentation()
+        observations = []
+
+        def observe():
+            observations.append(current["screen"])
+            return current.copy()
+
+        def click_navigation(selector):
+            if click.call_count == 1:
+                raise http.client.RemoteDisconnected("not applied")
+            self.assertGreater(len(observations), 1)
+            self.assertTrue(all(screen == "Runtime setup" for screen in observations))
+            current["screen"] = "Preferences"
+
+        with patch.object(self.desktop, "state", side_effect=observe):
+            with patch.object(self.desktop, "click", side_effect=click_navigation) as click:
+                self.desktop.navigate("settings")
+        self.assertEqual(click.call_count, 2)
+        self.assertEqual(self.desktop.presentation_transport_recoveries[0]["outcome"], "retry")
+
+    def test_persistent_navigation_disconnect_is_bounded(self):
+        with patch.object(self.desktop, "state", return_value=self.presentation()):
+            with patch.object(self.desktop, "click", side_effect=ConnectionResetError("offline")) as click:
+                with self.assertRaisesRegex(ConnectionResetError, "offline"):
+                    self.desktop.navigate("settings")
+        self.assertEqual(click.call_count, 3)
+        self.assertEqual(self.desktop.presentation_transport_recoveries[-1]["outcome"], "failed")
+
+    def test_acknowledged_navigation_no_op_fails_without_retry(self):
+        with patch.object(self.desktop, "state", return_value=self.presentation()):
+            with patch.object(self.desktop, "click") as click:
+                with self.assertRaisesRegex(AssertionError, "acknowledged click"):
+                    self.desktop.navigate("settings")
+        click.assert_called_once()
+
+    def test_navigation_does_not_hide_new_application_error(self):
+        states = [self.presentation(), self.presentation(error="backend unavailable")]
+        with patch.object(self.desktop, "state", side_effect=states):
+            with patch.object(self.desktop, "click", side_effect=ConnectionResetError("lost")) as click:
+                with self.assertRaisesRegex(AssertionError, "backend unavailable"):
+                    self.desktop.navigate("settings")
+        click.assert_called_once()
+
+    def test_navigation_cannot_succeed_while_existing_error_remains(self):
+        initial = self.presentation("Policy Studio", error="policy already exists")
+        target = self.presentation("New wash", error=initial["error"])
+        with patch.object(self.desktop, "state", side_effect=[initial] + [target] * 50):
+            with patch.object(self.desktop, "click") as click:
+                with self.assertRaisesRegex(AssertionError, "acknowledged click"):
+                    self.desktop.navigate("wash", clear_existing_error=True)
+        click.assert_called_once()
+
+    def test_navigation_can_leave_an_asserted_duplicate_policy_error(self):
+        states = [self.presentation("Policy Studio", error="policy already exists"),
+                  self.presentation("New wash")]
+        with patch.object(self.desktop, "state", side_effect=states):
+            with patch.object(self.desktop, "click") as click:
+                self.desktop.navigate("wash", clear_existing_error=True)
+        click.assert_called_once_with('.cw-nav button[data-action="wash"]')
+
+    def test_navigation_rejects_unexpected_existing_error_before_click(self):
+        with patch.object(self.desktop, "state", return_value=self.presentation(error="unexpected failure")):
+            with patch.object(self.desktop, "click") as click:
+                with self.assertRaisesRegex(AssertionError, "unexpected failure"):
+                    self.desktop.navigate("settings")
+        click.assert_not_called()
+
+    def test_navigation_read_loss_fails_without_replaying_uncertain_click(self):
+        states = [self.presentation(), ConnectionResetError("observation unavailable")]
+        with patch.object(self.desktop, "state", side_effect=states):
+            with patch.object(self.desktop, "click", side_effect=ConnectionResetError("lost")) as click:
+                with self.assertRaisesRegex(ConnectionResetError, "observation unavailable"):
+                    self.desktop.navigate("settings")
+        click.assert_called_once()
+
+    def test_presentation_protocol_error_is_not_retried(self):
+        with patch.object(self.desktop, "state", return_value=self.presentation()):
+            with patch.object(self.desktop, "click", side_effect=RuntimeError("WebDriver error")) as click:
+                with self.assertRaisesRegex(RuntimeError, "WebDriver error"):
+                    self.desktop.navigate("settings")
+        click.assert_called_once()
+
+    def test_authority_and_nonpresentation_actions_cannot_enter_navigation_recovery(self):
+        with patch.object(self.desktop, "state") as read, patch.object(self.desktop, "click") as click:
+            for name in ("authorize", "approve-plan", "approve-candidate", "export-decision",
+                         "submit", "setup-import", "refresh", "start", "settings\"]"):
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    self.desktop.navigate(name)
+            for theme in ("system", "LIGHT", "dark\"]"):
+                with self.subTest(theme=theme), self.assertRaises(ValueError):
+                    self.desktop.select_theme(theme)
+        read.assert_not_called()
+        click.assert_not_called()
+
+    def test_open_dialog_blocks_presentation_changes(self):
+        with patch.object(self.desktop, "state", return_value=self.presentation("Preferences", modal=True)):
+            with patch.object(self.desktop, "click") as click:
+                with self.assertRaisesRegex(AssertionError, "open dialog"):
+                    self.desktop.navigate("setup")
+                with self.assertRaisesRegex(AssertionError, "open dialog"):
+                    self.desktop.select_theme("light")
+        click.assert_not_called()
+
+    def test_lost_theme_response_observes_success_without_replay(self):
+        states = [self.presentation("Preferences"), self.presentation("Preferences", "light")]
+        with patch.object(self.desktop, "state", side_effect=states):
+            with patch.object(self.desktop, "click", side_effect=ConnectionResetError("lost")) as click:
+                self.desktop.select_theme("light")
+        click.assert_called_once_with('button[data-theme-choice="light"]')
+
+    def test_theme_change_requires_preferences_and_no_error(self):
+        for state, message in ((self.presentation(), "Preferences"),
+                               (self.presentation("Preferences", error="save failed"), "save failed")):
+            with self.subTest(state=state), patch.object(self.desktop, "state", return_value=state):
+                with patch.object(self.desktop, "click") as click:
+                    with self.assertRaisesRegex(AssertionError, message):
+                        self.desktop.select_theme("light")
+                click.assert_not_called()
+
+    def test_relative_keyboard_actions_remain_single_attempt(self):
+        ui = FirstUse("unused-fixture-application")
+        ui.session = "transport-fixture"
+        for key in ("\ue004", "\ue007"):
+            with self.subTest(key=key):
+                with patch("workflow.urllib.request.urlopen", side_effect=ConnectionResetError("uncertain key")) as send:
+                    with self.assertRaises(ConnectionResetError):
+                        ui.press(key)
+                self.assertEqual(send.call_count, 1)
+                self.assertTrue(send.call_args.args[0].full_url.endswith("/actions"))
+
+    def test_first_use_observation_can_retry_without_an_input_action(self):
+        ui = FirstUse("unused-fixture-application")
+        ui.session = "transport-fixture"
+        responses = [ConnectionResetError("lost read"), io.BytesIO(b'{"value": "Preferences"}')]
+        with patch("workflow.urllib.request.urlopen", side_effect=responses) as send:
+            ui.wait_for("return document.title", "Preferences", "read fixture")
+        self.assertEqual(send.call_count, 2)
+        self.assertTrue(all(call.args[0].full_url.endswith("/execute/sync") for call in send.call_args_list))
+
+    def test_text_input_is_not_replayed(self):
+        for lost_step in ("clear", "value"):
+            with self.subTest(lost_step=lost_step), patch.object(self.desktop, "element", return_value="field"):
+                replies = [ConnectionResetError("uncertain input")]
+                if lost_step == "value":
+                    replies.insert(0, io.BytesIO(b'{"value": null}'))
+                with patch("workflow.urllib.request.urlopen", side_effect=replies) as send:
+                    with self.assertRaises(ConnectionResetError):
+                        self.desktop.fill("#source", "/synthetic/fixture")
+                self.assertEqual(send.call_count, 1 if lost_step == "clear" else 2)
+                self.assertTrue(send.call_args.args[0].full_url.endswith("/" + lost_step))
 
 
 if __name__ == "__main__":
