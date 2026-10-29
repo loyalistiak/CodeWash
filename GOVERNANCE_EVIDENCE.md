@@ -183,6 +183,26 @@ The [native evidence artifact](https://github.com/loyalistiak/CodeWash/actions/r
 
 This documentation follow-up records the tested source revision without claiming another runtime run at the later documentation commit. The preview workflow's D-Bus ordering change passed YAML/shell parsing; fresh-host preview promotion was not repeated and no replacement release was published. Main-branch enforcement, dependency migration, real-model/cold-run qualification, and independent human review remain open.
 
+## M31 - Dependency migration feasibility
+
+Reviewed on 2026-10-30 (Asia/Dhaka) against source commit [`c8ed7af0d63cfc486e8ec48c9dc8eeab64682c78`](https://github.com/loyalistiak/CodeWash/commit/c8ed7af0d63cfc486e8ec48c9dc8eeab64682c78). Both lockfiles and the manifests were matched to their repository blob identities before inspecting direct reverse dependencies. These are source and version-constraint observations, not a compiled migration or new runtime qualification.
+
+| Finding | Locked dependency path | Inspected replacement and disposition |
+| --- | --- | --- |
+| `paste 1.0.15` | `codewash -> tokenizers 0.23.1 -> paste` in both Cargo lockfiles. | The [Rust 0.23.2 manifest](https://github.com/huggingface/tokenizers/blob/v0.23.2/tokenizers/Cargo.toml) still requires non-optional `paste`. [v0.23.3](https://github.com/huggingface/tokenizers/releases/tag/v0.23.3) is a Python-only release; its Rust manifest remains 0.23.2 with the same dependency. Disabling default features does not remove it. An upgrade within the inspected stable line would not close this finding. |
+| `proc-macro-error 1.0.4` | Desktop `glib-macros 0.18.5` and `gtk3-macros 0.18.2` both require it. | [GTK3 bindings 0.19.0](https://github.com/gtk-rs/gtk3-rs/releases/tag/0.19.0) remove this dependency from [gtk3-macros](https://github.com/gtk-rs/gtk3-rs/blob/0.19.0/gtk3-macros/Cargo.toml), but their [workspace](https://github.com/gtk-rs/gtk3-rs/blob/0.19.0/Cargo.toml) moves core bindings to 0.22. [Tauri 2.12.5](https://github.com/tauri-apps/tauri/blob/tauri-v2.12.5/crates/tauri/Cargo.toml), the latest stable Tauri inspected, still requires GTK 0.18. This is not a compatible single-dependency update. |
+| GLib 0.18 maintenance | The five D27 Git packages remain pinned to `ea720152f28e293ef4362ee844ee5cc499f32d2a`. | [Backport PR 2009](https://github.com/gtk-rs/gtk-rs-core/pull/2009) remains closed and unmerged. Its reviewed source and optimized regression evidence remain the scoped mitigation. Moving to current bindings requires a compatible desktop dependency graph; an isolated GLib version change does not provide that graph. |
+
+GTK3 bindings now have a 0.19 release and the upstream repository is active. Earlier upstream issue/PR text describing the entire repository as permanently archived is not current migration evidence. The outstanding constraint is the locked Tauri/GTK 0.18 dependency graph, including Wry, Tao and WebKit bindings.
+
+The [tokenizers v1.0.0-rc.3 release](https://github.com/huggingface/tokenizers/releases/tag/v1.0.0-rc.3) is still a release candidate with feature-parity work in progress. A new tokenizer API or maintained fork needs separate compatibility validation; neither was substituted to clear a warning. The earlier `pastey` replacement was [reverted upstream](https://github.com/huggingface/tokenizers/commit/9bafd8262535b7a7814b2c258fbfd0ee63d682e2).
+
+**Disposition:** no compatible stable replacement closing these findings was established in this review. Runtime sources, dependency versions, lockfiles, the backport pin, advisory classifications, and the existing 2026-11-26 review deadline remain unchanged. This batch changes only this evidence document. Local validation passed the 26 existing dependency-audit regressions and the frozen-governance checker. Rust/backend/native checks were not rerun for this documentation-only change; the earlier exact-revision runtime evidence remains scoped to its recorded commit.
+
+**Closure evidence required:** a maintained compatible dependency graph; reviewed source/lockfile changes; exact tokenizer fixture and prompt-accounting regressions for tokenizer changes; backend, schema and native workflow checks for the affected stack; optimized GLib iterator tests; and an exact-commit dependency report that no longer needs the retired maintenance classifications. Real-model and full cold-run qualification remain separate.
+
+Repository enforcement was also rechecked: `main` still reports `protected: false`, required-check enforcement `off`, and empty check lists. Detailed protection reads return HTTP 403 (`Resource not accessible by integration`); ruleset reads return HTTP 403 requiring GitHub Pro or a public repository. No administration write capability is exposed through this connection. No plan, visibility or protection setting was changed. Enforcement remains open.
+
 ## CW-C01-CW-C10 matrix
 
 | Rule | Adopted | Implemented | Verified | Evidence / remaining gap |
