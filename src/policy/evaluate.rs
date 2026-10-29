@@ -7,10 +7,7 @@
 
 #![cfg_attr(
     not(test),
-    expect(
-        dead_code,
-        reason = "Evaluation helpers also serve contract tests."
-    )
+    expect(dead_code, reason = "Evaluation helpers also serve contract tests.")
 )]
 
 use super::compile::CompiledPolicy;

@@ -2,10 +2,7 @@
 //!
 //! Retain structured identities/counts, never raw tool output. Comparisons
 //! cannot gain coverage by changing the plan or dropping tests and targets.
-#![expect(
-    dead_code,
-    reason = "Comparison helpers also serve contract tests."
-)]
+#![expect(dead_code, reason = "Comparison helpers also serve contract tests.")]
 use crate::domain::{
     identity::{
         BlobRef, BlobRole, Digest, IdentityError, RecordRef, UInt, WireVersion, canonical_json,

@@ -2,7 +2,10 @@
 //!
 //! Declaring or hashing a profile does not qualify its runtime. Private host
 //! locators and live execution capabilities never enter these portable objects.
-#![expect(dead_code, reason = "Profile contracts retain helpers beyond current callers.")]
+#![expect(
+    dead_code,
+    reason = "Profile contracts retain helpers beyond current callers."
+)]
 use super::{
     identity::{Digest, IdentityError, Timestamp, UInt, WireVersion},
     policy::{CheckCategory, ExecutionLimits, ProfilePin},

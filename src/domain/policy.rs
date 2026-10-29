@@ -4,7 +4,10 @@
 //! resolves supplied inheritance graphs; profile resolution checks exact bytes.
 //! Evaluation, grants, and effect enforcement remain separate consumers.
 
-#![expect(dead_code, reason = "Policy contracts retain helpers beyond current callers.")]
+#![expect(
+    dead_code,
+    reason = "Policy contracts retain helpers beyond current callers."
+)]
 
 use super::{
     artifact::ArtifactManifest,

@@ -2,10 +2,7 @@
 //!
 //! Preflight and comparison plans remain separate. Each check gets an explicit
 //! result, including unavailability/cancellation, and fresh isolated tool state.
-#![expect(
-    dead_code,
-    reason = "Validation helpers also serve contract tests."
-)]
+#![expect(dead_code, reason = "Validation helpers also serve contract tests.")]
 use super::{
     core, dependency,
     results::{self, Diagnostic},
