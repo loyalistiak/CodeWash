@@ -8,7 +8,7 @@
     not(test),
     expect(
         dead_code,
-        reason = "Policy evaluation and application consumers are pending."
+        reason = "Policy graph compilation also serves contract tests."
     )
 )]
 

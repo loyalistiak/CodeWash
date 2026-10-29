@@ -3,7 +3,7 @@
 //! Serialize revocation, intent, private staging, and promotion under one run
 //! lock. The journal adapter must already own the cross-process writer lease.
 //! Uncertain intent/promotion poisons this coordinator until explicit recovery.
-#![expect(dead_code, reason = "Foreground coordinator composition is pending.")]
+#![expect(dead_code, reason = "Mutation helpers also serve contract tests.")]
 use crate::{
     domain::{
         identity::{IdentityError, OperationId, RecordId, RecordRef, RunId, Timestamp, UInt},

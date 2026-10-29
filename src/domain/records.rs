@@ -6,7 +6,7 @@
 
 #![expect(
     dead_code,
-    reason = "Record contracts are not yet consumed by evidence and workspace modules."
+    reason = "Record contracts retain constructors and accessors beyond current callers."
 )]
 
 use std::{collections::BTreeMap, fmt, marker::PhantomData};

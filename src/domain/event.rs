@@ -7,7 +7,7 @@
 
 #![expect(
     dead_code,
-    reason = "Event contracts are not yet consumed by coordinator and evidence modules."
+    reason = "Event contracts retain constructors and accessors beyond current callers."
 )]
 
 use std::{

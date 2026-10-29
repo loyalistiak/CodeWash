@@ -5,7 +5,7 @@
 //! bytes. Source files are opened read-only and copied, never linked or executed.
 #![cfg_attr(
     not(test),
-    expect(dead_code, reason = "Foreground capture wiring is pending.")
+    expect(dead_code, reason = "Capture metadata also serves contract tests.")
 )]
 #[cfg(target_os = "linux")]
 pub(crate) mod native {

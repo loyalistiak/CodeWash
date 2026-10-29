@@ -1,7 +1,7 @@
 //! Separate provisioning, inspection, and qualification use cases.
 #![cfg_attr(
     not(test),
-    expect(dead_code, reason = "Explicit foreground setup commands are pending.")
+    expect(dead_code, reason = "Setup helpers also serve contract tests.")
 )]
 use crate::domain::{
     identity::IdentityError,

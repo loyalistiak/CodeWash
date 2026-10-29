@@ -4,7 +4,7 @@
 //! result, including unavailability/cancellation, and fresh isolated tool state.
 #![expect(
     dead_code,
-    reason = "Validation workflow consumers are being integrated."
+    reason = "Validation helpers also serve contract tests."
 )]
 use super::{
     core, dependency,

@@ -8,7 +8,7 @@
 
 #![expect(
     dead_code,
-    reason = "Lifecycle contracts are not yet consumed by application modules."
+    reason = "Lifecycle contracts retain constructors and accessors beyond current callers."
 )]
 
 use std::{error::Error, fmt, str::FromStr};

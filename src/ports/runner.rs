@@ -2,7 +2,7 @@
 //!
 //! A runner owns only its job. A successful launcher exit is not evidence that
 //! project checks passed or that all descendants stopped.
-#![expect(dead_code, reason = "Runner consumers are being integrated.")]
+#![expect(dead_code, reason = "Runner contracts retain observations beyond current callers.")]
 use crate::domain::{
     artifact::ArtifactManifest,
     identity::{Digest, OperationId},

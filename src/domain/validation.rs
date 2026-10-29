@@ -4,7 +4,7 @@
 //! qualify a profile, grant authority or prove semantic equivalence.
 #![expect(
     dead_code,
-    reason = "Validation workflow consumers are being integrated."
+    reason = "Validation contracts retain helpers beyond current callers."
 )]
 use super::{
     artifact::{ArtifactManifest, InventoryDisposition, InventoryItem},

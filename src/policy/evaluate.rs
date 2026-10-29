@@ -9,7 +9,7 @@
     not(test),
     expect(
         dead_code,
-        reason = "Coordinator and analysis consumers are under construction."
+        reason = "Evaluation helpers also serve contract tests."
     )
 )]
 

@@ -4,7 +4,7 @@
 //! assigns identities, supplies complete captured files and computes new hashes.
 #![cfg_attr(
     not(test),
-    expect(dead_code, reason = "Model dispatch consumers are being integrated.")
+    expect(dead_code, reason = "Model helpers also serve contract tests.")
 )]
 use super::{
     identity::{Digest, IdentityError, OperationId, RelativePath, WireVersion, decode_json},

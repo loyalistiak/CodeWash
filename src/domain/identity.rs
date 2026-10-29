@@ -1,12 +1,12 @@
 //! Validated wire identities, references, and canonical content hashes.
 //!
-//! Clock reads and entropy acquisition belong to the system adapter. These
-//! values preserve wire spelling and keep malformed data out of later domains.
+//! Host clock reads and entropy acquisition stay outside these pure values.
+//! They preserve wire spelling and keep malformed data out of later domains.
 //! Hashes identify content; they do not establish authorship or grant authority.
 
 #![expect(
     dead_code,
-    reason = "Identity contracts are not yet consumed by application modules."
+    reason = "Identity contracts retain constructors and accessors beyond current callers."
 )]
 
 use std::{collections::BTreeMap, error::Error, fmt, str::FromStr};

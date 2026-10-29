@@ -4,7 +4,7 @@
 //! cannot gain coverage by changing the plan or dropping tests and targets.
 #![expect(
     dead_code,
-    reason = "Validation workflow consumers are being integrated."
+    reason = "Comparison helpers also serve contract tests."
 )]
 use crate::domain::{
     identity::{

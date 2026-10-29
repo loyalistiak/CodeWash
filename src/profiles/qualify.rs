@@ -2,7 +2,7 @@
 //!
 //! A matching report can verify an interface/boundary scope. Full CodeWash
 //! workflow qualification still requires the separate end-to-end release gates.
-#![expect(dead_code, reason = "Qualification consumers are being integrated.")]
+#![expect(dead_code, reason = "Qualification helpers also serve contract tests.")]
 use crate::domain::{
     identity::{Digest, IdentityError, UInt, WireVersion},
     policy::{ExecutionLimits, ProfilePin},

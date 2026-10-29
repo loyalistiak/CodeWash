@@ -7,7 +7,7 @@
 
 #![expect(
     dead_code,
-    reason = "Artifact contracts are not yet consumed by workspace and evidence modules."
+    reason = "Artifact contracts retain constructors and accessors beyond current callers."
 )]
 
 use std::{collections::BTreeMap, fmt, marker::PhantomData};

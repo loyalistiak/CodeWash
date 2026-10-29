@@ -203,6 +203,18 @@ The [tokenizers v1.0.0-rc.3 release](https://github.com/huggingface/tokenizers/r
 
 Repository enforcement was also rechecked: `main` still reports `protected: false`, required-check enforcement `off`, and empty check lists. Detailed protection reads return HTTP 403 (`Resource not accessible by integration`); ruleset reads return HTTP 403 requiring GitHub Pro or a public repository. No administration write capability is exposed through this connection. No plan, visibility or protection setting was changed. Enforcement remains open.
 
+## S32 - Source layout reconciliation
+
+The maintainer-authorized cleanup starts from [`a5e1f63463240745f4c874acfe0dc12ab1415191`](https://github.com/loyalistiak/CodeWash/commit/a5e1f63463240745f4c874acfe0dc12ab1415191). A blob-identity comparison matched all 187 tracked files before editing. Four Rust modules contained only a module comment and had no consumers beyond their declarations: `src/platform/filesystem.rs`, `src/ports/registry.rs`, `src/ports/system.rs`, and `src/ports/workspace.rs`. Their histories contain only the initial scaffold commit; no implemented functions were lost.
+
+Those four unused files and their module declarations are removed. Their original file IDs remain retired and must not be reassigned. Existing source access, immutable registry, clock/randomness, cancellation, staging, storage and export code remain in the implementations linked by the [source-layout map](README.md#source-layout). This is a reconciliation with the concrete implementation, not completion of previously planned interchangeable workspace, registry or system port traits.
+
+Twenty-two modules had lint-expectation explanations claiming their consumers were still being integrated. The explanations now describe the retained contract/helper API surface; lint levels and scopes are unchanged. Domain headers also distinguish pure values and policy declarations from host observations and supplied inheritance graphs. No runtime function body, wire schema, dependency manifest/lockfile, authority boundary or frozen constitutional rule changes. The 19 `.gitkeep` directory markers remain intentional placeholders, not completion evidence.
+
+The implementation changes are four deletions, two module-declaration updates, twenty-two annotation/header updates, and this evidence file plus README. Local verification found all 106 remaining Rust files connected to Cargo entry points, no unresolved file modules, and no comment-only Rust files. A source comparison allowed only module comments, lint reason strings, and the four removed module declarations; all other source bytes matched the baseline. The frozen-governance check and whitespace check passed. The local environment lacks Cargo/Rust, so runtime validation belongs to the qualification run attached to the resulting source commit; earlier runs are not relabeled as this batch's result.
+
+Existing maintenance findings, main-branch enforcement, real-model/cold-run qualification and independent human review remain open; no replacement preview or certified release is implied.
+
 ## CW-C01-CW-C10 matrix
 
 | Rule | Adopted | Implemented | Verified | Evidence / remaining gap |

@@ -5,7 +5,7 @@
 //! grants remain recordable but cannot authorize mutation through this API.
 #![cfg_attr(
     not(test),
-    expect(dead_code, reason = "Application composition is under construction.")
+    expect(dead_code, reason = "Authority predicates also serve contract tests.")
 )]
 use crate::{
     domain::{

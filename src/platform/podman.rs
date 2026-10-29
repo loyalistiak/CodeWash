@@ -3,7 +3,7 @@
 //! No image pulls, setup downloads, host project execution or alternate runner
 //! fallback occur here. A missing control is UNAVAILABLE; an unconfirmed owned
 //! container stop is uncertain, even when its launcher exited successfully.
-#![expect(dead_code, reason = "Runner consumers are being integrated.")]
+#![expect(dead_code, reason = "Runner helpers also serve contract tests.")]
 use super::process::{self, CommandRequest, Observation, Stop};
 use crate::{
     domain::{

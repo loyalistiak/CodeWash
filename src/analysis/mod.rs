@@ -5,7 +5,7 @@
 //! budgets are independent inputs to policy evaluation, not inferred here.
 #![cfg_attr(
     not(test),
-    expect(dead_code, reason = "Foreground analysis composition is pending.")
+    expect(dead_code, reason = "Analysis helpers also serve contract tests.")
 )]
 
 pub(crate) mod metadata;

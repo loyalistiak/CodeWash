@@ -4,7 +4,7 @@
 //! All files are newly created, never linked to the source. Synchronize and seal
 //! the revision, then verify it again before the journal can promote it. Runtime
 //! filesystem qualification and cross-process writer ownership remain adapters.
-#![expect(dead_code, reason = "Workflow composition is under construction.")]
+#![expect(dead_code, reason = "Staging helpers also serve contract tests.")]
 use crate::{
     domain::{
         artifact::{ArtifactManifest, Entry},
