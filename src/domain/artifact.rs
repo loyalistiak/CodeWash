@@ -10,7 +10,7 @@
     reason = "Artifact contracts retain constructors and accessors beyond current callers."
 )]
 
-use std::{collections::BTreeMap, fmt, marker::PhantomData};
+use std::{fmt, marker::PhantomData};
 
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
@@ -256,9 +256,9 @@ impl IdentityDocument for ArtifactManifest {
     const DOMAIN: HashDomain = HashDomain::Artifact;
 
     fn validate(&self) -> Result<(), IdentityError> {
-        let mut seen = BTreeMap::new();
         let mut previous: Option<&[u8]> = None;
-        for entry in &self.entries {
+        let mut verified_parent = None;
+        for (index, entry) in self.entries.iter().enumerate() {
             let path = entry.path().as_str();
             if previous.is_some_and(|prior| prior >= path.as_bytes()) {
                 return Err(IdentityError::InvalidDocument(
@@ -266,13 +266,22 @@ impl IdentityDocument for ArtifactManifest {
                 ));
             }
             if let Some((parent, _)) = path.rsplit_once('/')
-                && seen.get(parent) != Some(&true)
+                && verified_parent != Some(parent)
             {
-                return Err(IdentityError::InvalidDocument(
-                    "each artifact parent must be an explicitly captured directory",
-                ));
+                // Only the already-validated prefix is ordered. A matching
+                // parent remains valid for subsequent siblings without an index.
+                let directory = self.entries[..index]
+                    .binary_search_by(|entry| {
+                        entry.path().as_str().as_bytes().cmp(parent.as_bytes())
+                    })
+                    .is_ok_and(|index| self.entries[index].is_directory());
+                if !directory {
+                    return Err(IdentityError::InvalidDocument(
+                        "each artifact parent must be an explicitly captured directory",
+                    ));
+                }
+                verified_parent = Some(parent);
             }
-            seen.insert(path, entry.is_directory());
             previous = Some(path.as_bytes());
         }
         Ok(())
@@ -448,6 +457,178 @@ mod tests {
     use super::*;
     use crate::domain::error::BuiltinReason;
     use serde_json::{Value, json};
+    use std::{collections::BTreeMap, hint::black_box, time::Instant};
+
+    // Frozen pre-optimization behavior for differential checks and measurements.
+    fn legacy_validate(manifest: &ArtifactManifest) -> Result<(), IdentityError> {
+        let mut seen = BTreeMap::new();
+        let mut previous: Option<&[u8]> = None;
+        for entry in &manifest.entries {
+            let path = entry.path().as_str();
+            if previous.is_some_and(|prior| prior >= path.as_bytes()) {
+                return Err(IdentityError::InvalidDocument(
+                    "artifact paths must be unique and sorted by unsigned UTF-8 bytes",
+                ));
+            }
+            if let Some((parent, _)) = path.rsplit_once('/')
+                && seen.get(parent) != Some(&true)
+            {
+                return Err(IdentityError::InvalidDocument(
+                    "each artifact parent must be an explicitly captured directory",
+                ));
+            }
+            seen.insert(path, entry.is_directory());
+            previous = Some(path.as_bytes());
+        }
+        Ok(())
+    }
+
+    fn unchecked(entries: Vec<Entry>) -> ArtifactManifest {
+        ArtifactManifest {
+            manifest_version: WireVersion::V0_1_0,
+            path_profile: PathProfile::Utf8RelativeV1,
+            metadata_profile: MetadataProfile::ContentAndExecutableBitV1,
+            entries,
+        }
+    }
+
+    #[test]
+    fn parent_lookup_matches_legacy_for_subsets_and_invalid_orders() {
+        let universe = [
+            directory("a"),
+            file("a-", b"", false),
+            file("a.", b"", false),
+            directory("a/b"),
+            file("a/b-", b"", false),
+            directory("a/b/c"),
+            file("a/b/c/item.rs", b"", false),
+            directory("a0"),
+            directory("e\u{301}"),
+            file("e\u{301}/item.rs", b"", false),
+            directory("é"),
+            file("é/item.rs", b"", false),
+        ];
+        let mut accepted = 0;
+        let mut rejected = 0;
+        for mask in 0..(1 << universe.len()) {
+            let mut manifest = unchecked(
+                universe
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| mask & (1 << index) != 0)
+                    .map(|(_, entry)| entry.clone())
+                    .collect(),
+            );
+            for mutation in 0..4 {
+                let expected = legacy_validate(&manifest).map_err(|error| error.to_string());
+                let actual = manifest.validate().map_err(|error| error.to_string());
+                assert_eq!(actual, expected, "subset {mask}, mutation {mutation}");
+                if actual.is_ok() {
+                    accepted += 1;
+                } else {
+                    rejected += 1;
+                }
+                match mutation {
+                    0 => manifest.entries.reverse(),
+                    1 => {
+                        if let Some(first) = manifest.entries.first().cloned() {
+                            manifest.entries.push(first);
+                        }
+                    }
+                    _ => manifest.entries.sort_by(|a, b| a.path().cmp(b.path())),
+                }
+            }
+        }
+        assert!(accepted > 0 && rejected > 0);
+    }
+
+    #[test]
+    fn cached_parent_does_not_accept_a_missing_or_file_parent() {
+        for parent in [None, Some(file("b", b"", false))] {
+            let mut entries = vec![directory("a"), file("a/first.rs", b"", false)];
+            entries.extend(parent);
+            entries.push(file("b/second.rs", b"", false));
+            let manifest = unchecked(entries);
+            assert!(manifest.validate().is_err());
+            assert_eq!(
+                manifest.validate().unwrap_err().to_string(),
+                legacy_validate(&manifest).unwrap_err().to_string()
+            );
+        }
+    }
+
+    fn performance_fixture(shape: &str, files: usize) -> ArtifactManifest {
+        let mut entries = Vec::new();
+        for index in 0..files {
+            let name = if shape == "siblings" {
+                let parent = format!("group{:05}", index / 100);
+                if index % 100 == 0 {
+                    entries.push(directory(&parent));
+                }
+                format!("{parent}/file{index:06}.rs")
+            } else {
+                format!("file{index:06}.rs")
+            };
+            entries.push(file(&name, b"fn example() {}\n", false));
+        }
+        ArtifactManifest::new(entries).unwrap()
+    }
+
+    fn measure_validation(
+        manifest: &ArtifactManifest,
+        validate: fn(&ArtifactManifest) -> Result<(), IdentityError>,
+        iterations: usize,
+    ) -> u128 {
+        let start = Instant::now();
+        for _ in 0..iterations {
+            black_box(black_box(validate)(black_box(manifest))).unwrap();
+        }
+        start.elapsed().as_nanos() / iterations as u128
+    }
+
+    #[test]
+    #[ignore = "release-profile measurements are collected by the performance CI job"]
+    fn perf_manifest_validation() {
+        for shape in ["flat", "siblings"] {
+            for files in [100, 10_000, 50_000] {
+                let manifest = performance_fixture(shape, files);
+                legacy_validate(&manifest).unwrap();
+                manifest.validate().unwrap();
+                let iterations = (200_000 / files).max(4);
+                let mut legacy_ns = Vec::new();
+                let mut optimized_ns = Vec::new();
+                for sample in 0..11 {
+                    let (old, new) = if sample % 2 == 0 {
+                        (
+                            measure_validation(&manifest, legacy_validate, iterations),
+                            measure_validation(&manifest, ArtifactManifest::validate, iterations),
+                        )
+                    } else {
+                        let new =
+                            measure_validation(&manifest, ArtifactManifest::validate, iterations);
+                        let old = measure_validation(&manifest, legacy_validate, iterations);
+                        (old, new)
+                    };
+                    if sample >= 2 {
+                        legacy_ns.push(old);
+                        optimized_ns.push(new);
+                    }
+                }
+                println!(
+                    "CODEWASH_PERF {}",
+                    json!({
+                        "shape": shape,
+                        "files": files,
+                        "entries": manifest.entries.len(),
+                        "iterations": iterations,
+                        "legacy_ns": legacy_ns,
+                        "optimized_ns": optimized_ns,
+                        "fixture_digest": manifest.digest().unwrap().to_string(),
+                    })
+                );
+            }
+        }
+    }
 
     fn path(text: &str) -> RelativePath {
         text.parse().unwrap()

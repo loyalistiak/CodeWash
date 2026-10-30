@@ -49,3 +49,8 @@ jsonschema = { version = "0.59.0", default-features = false }
 [[bin]]
 name = "codewash-schema"
 path = "src/bin/codewash-schema.rs"
+
+# Optimize across crate boundaries while retaining portable target defaults.
+[profile.release]
+lto = "thin"
+codegen-units = 16

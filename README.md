@@ -141,6 +141,34 @@ Telemetry is reported for review; automatic telemetry removal is outside this ve
 
 `schemas/0.1.0/` contains generated closed JSON Schemas; semantic checks such as hashes, authority and graph closure also run in Rust. `packaging/release.sh NEW_DIRECTORY` assembles a checksum-verified development distribution after building the release binaries. It never publishes a GitHub Release or labels the package qualified. Both real-model fixture matrices, three cold-start workflow repetitions for each of the deterministic and two model configurations (nine runs total), and independent interactive review/export evidence remain release gates.
 
+## Performance measurements
+
+Release builds use ThinLTO in both Cargo roots with 16 code generation units.
+Compiler and target versions remain pinned; portable CPU defaults and panic
+unwinding are retained. Cross-crate optimization can increase build time, so
+runtime improvement must be measured rather than inferred from compiler flags.
+
+Manifest validation searches its already-validated, sorted entry prefix and
+reuses a verified parent for sibling paths. It no longer builds a temporary
+tree containing every entry. Ordering, duplicate rejection, explicit-directory
+requirements and canonical artifact identity remain checked.
+
+The existing unit module retains the previous algorithm only for differential
+tests and reproducible measurements. To measure validation locally:
+
+```sh
+cargo test --release --lib --locked --offline perf_manifest_validation -- --ignored --nocapture
+```
+
+Dispatch the qualification workflow, or include `[perf]` in a main-branch
+commit message, to compare default release LTO with ThinLTO on one CI host.
+The performance artifact records the source/compiler identities, six fixture
+sizes/shapes, alternating algorithm/profile samples, cold-target build times
+and artifact correctness checks. Routine pushes skip this extra comparison.
+These are validation microbenchmarks, not end-to-end wash speed, model
+qualification or release certification. Timing values are observations rather
+than flaky pass/fail thresholds.
+
 ## Source layout
 
 | Responsibility | Implementation |

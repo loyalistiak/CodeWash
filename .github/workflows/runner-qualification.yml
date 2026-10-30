@@ -237,7 +237,7 @@ jobs:
   backend:
     name: Rust backend checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -274,6 +274,101 @@ jobs:
           name: codewash-development-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/codewash-distribution/
           if-no-files-found: error
+          retention-days: 14
+
+      - name: Measure manifest validation and compiler profiles
+        id: performance
+        if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[perf]')
+        timeout-minutes: 25
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, platform, statistics, subprocess, time
+
+          output = pathlib.Path(os.environ['RUNNER_TEMP']) / 'codewash-performance'
+          output.mkdir()
+          builds = pathlib.Path(os.environ['RUNNER_TEMP']) / 'codewash-performance-builds'
+          report = {
+              'schema_version': '0.1.0', 'scope': 'synthetic-manifest-validation',
+              'commit': os.environ['GITHUB_SHA'], 'ci_run': os.environ['GITHUB_RUN_ID'],
+              'rustc': subprocess.check_output(['rustc', '-vV'], text=True),
+              'host': platform.platform(), 'cpus': os.cpu_count(),
+              'compiler_profiles': {}, 'observations': [], 'summary': [],
+              'limitations': [
+                  'Microbenchmark of validation only; not end-to-end wash or model latency.',
+                  'Build times are one cold-target observation per profile; dependency downloads are excluded.',
+                  'The legacy algorithm is a test-only copy from f92f5aa; both algorithms use the same fixture and compiler.',
+                  'No timing threshold is a correctness or release-qualification gate.'
+              ], 'release_qualified': False
+          }
+          binaries = {}
+          for name, lto in [('default', 'false'), ('thin', 'thin')]:
+              env = dict(os.environ, CARGO_TARGET_DIR=str(builds / name),
+                         CARGO_PROFILE_RELEASE_LTO=lto,
+                         CARGO_PROFILE_RELEASE_CODEGEN_UNITS='16', CARGO_INCREMENTAL='0')
+              start = time.monotonic()
+              result = subprocess.run(
+                  ['cargo', 'test', '--release', '--lib', '--no-run', '--locked', '--offline', '--message-format=json'],
+                  env=env, text=True, stdout=subprocess.PIPE, check=True)
+              elapsed = time.monotonic() - start
+              (output / (name + '-build.jsonl')).write_text(result.stdout)
+              rows = [json.loads(line) for line in result.stdout.splitlines()]
+              executables = [r['executable'] for r in rows if r.get('reason') == 'compiler-artifact'
+                             and r.get('target', {}).get('name') == 'codewash'
+                             and r.get('profile', {}).get('test') and r.get('executable')]
+              assert len(executables) == 1
+              binary = pathlib.Path(executables[0]).resolve(strict=True)
+              assert binary.is_relative_to((builds / name).resolve())
+              binaries[name] = binary
+              correctness = subprocess.run([str(binary), 'domain::artifact::tests::', '--test-threads=1'],
+                                           text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True)
+              (output / (name + '-correctness.log')).write_text(correctness.stdout)
+              report['compiler_profiles'][name] = {
+                  'lto': lto, 'codegen_units': 16, 'cold_build_seconds': elapsed,
+                  'test_executable_bytes': binary.stat().st_size,
+                  'test_executable_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
+                  'artifact_tests': 'PASS'
+              }
+          # Alternate profile order as well as algorithm order inside each process.
+          for round_index, order in enumerate([('default', 'thin'), ('thin', 'default'), ('default', 'thin')]):
+              for name in order:
+                  result = subprocess.run(
+                      [str(binaries[name]), '--exact', 'domain::artifact::tests::perf_manifest_validation',
+                       '--ignored', '--nocapture', '--test-threads=1'],
+                      text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True, timeout=120)
+                  (output / f'{name}-{round_index}.log').write_text(result.stdout)
+                  rows = [json.loads(line.split('CODEWASH_PERF ', 1)[1])
+                          for line in result.stdout.splitlines() if 'CODEWASH_PERF ' in line]
+                  assert {(r['shape'], r['files']) for r in rows} == {
+                      (shape, count) for shape in ('flat', 'siblings') for count in (100, 10000, 50000)}
+                  assert len(rows) == 6
+                  for row in rows:
+                      assert len(row['legacy_ns']) == len(row['optimized_ns']) == 9
+                      assert all(value > 0 for value in row['legacy_ns'] + row['optimized_ns'])
+                      report['observations'].append(dict(row, profile=name, round=round_index))
+          for shape in ('flat', 'siblings'):
+              for count in (100, 10000, 50000):
+                  fixture = [r for r in report['observations'] if r['shape'] == shape and r['files'] == count]
+                  assert len({r['fixture_digest'] for r in fixture}) == 1
+                  for name in binaries:
+                      rows = [r for r in fixture if r['profile'] == name]
+                      legacy = statistics.median([n for r in rows for n in r['legacy_ns']])
+                      optimized = statistics.median([n for r in rows for n in r['optimized_ns']])
+                      report['summary'].append({
+                          'shape': shape, 'files': count, 'profile': name,
+                          'legacy_median_ns': legacy, 'optimized_median_ns': optimized,
+                          'algorithm_speedup': legacy / optimized
+                      })
+          report['status'] = 'MEASURED'
+          (output / 'performance.json').write_text(json.dumps(report, indent=2) + '\n')
+          print(json.dumps({'compiler_profiles': report['compiler_profiles'], 'summary': report['summary']}))
+          PY
+      - name: Retain performance measurements
+        if: always() && steps.performance.outcome != 'skipped'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: codewash-performance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/codewash-performance/
+          if-no-files-found: warn
           retention-days: 14
 
   runner:
