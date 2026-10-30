@@ -50,7 +50,8 @@ jsonschema = { version = "0.59.0", default-features = false }
 name = "codewash-schema"
 path = "src/bin/codewash-schema.rs"
 
-# Optimize across crate boundaries while retaining portable target defaults.
-[profile.release]
+# Opt in after measuring: cross-crate LTO can help or regress a given workload.
+[profile.release-lto]
+inherits = "release"
 lto = "thin"
 codegen-units = 16

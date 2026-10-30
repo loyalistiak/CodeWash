@@ -5,8 +5,9 @@ edition = "2024"
 rust-version = "1.99.1"
 publish = false
 
-# This package is a separate Cargo root, so it needs its own release profile.
-[profile.release]
+# Keep the opt-in profile available at this separate Cargo root as well.
+[profile.release-lto]
+inherits = "release"
 lto = "thin"
 codegen-units = 16
 

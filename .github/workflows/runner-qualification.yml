@@ -91,7 +91,7 @@ jobs:
         continue-on-error: true
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          key: cw-native-v1-ubuntu24.04-${{ hashFiles('Cargo.lock', 'desktop/src-tauri/Cargo.lock', 'rust-toolchain.toml') }}
+          key: cw-native-v1-ubuntu24.04-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'desktop/src-tauri/Cargo.toml', 'desktop/src-tauri/Cargo.lock', 'rust-toolchain.toml') }}
           path: |
             ~/.cargo/registry
             target/release
@@ -158,7 +158,12 @@ jobs:
             target/release
             desktop/src-tauri/target
       - name: Provision the desktop workflow's pinned offline runner assets
-        run: bash packaging/runner/provision.sh assets
+        run: |
+          # Debug checks are finished; preserve the release package and supervisor.
+          cargo clean --manifest-path desktop/src-tauri/Cargo.toml --profile dev
+          df -h "$GITHUB_WORKSPACE" /var/tmp
+          trap 'df -h "$GITHUB_WORKSPACE" /var/tmp' EXIT
+          bash packaging/runner/provision.sh assets
       - name: Exercise policy, wash, review, export and verification in the packaged app
         run: |
           set -euo pipefail
@@ -301,13 +306,12 @@ jobs:
               ], 'release_qualified': False
           }
           binaries = {}
-          for name, lto in [('default', 'false'), ('thin', 'thin')]:
+          for name, profile, lto in [('default', 'release', 'false'), ('thin', 'release-lto', 'thin')]:
               env = dict(os.environ, CARGO_TARGET_DIR=str(builds / name),
-                         CARGO_PROFILE_RELEASE_LTO=lto,
-                         CARGO_PROFILE_RELEASE_CODEGEN_UNITS='16', CARGO_INCREMENTAL='0')
+                         CARGO_INCREMENTAL='0')
               start = time.monotonic()
               result = subprocess.run(
-                  ['cargo', 'test', '--release', '--lib', '--no-run', '--locked', '--offline', '--message-format=json'],
+                  ['cargo', 'test', '--profile', profile, '--lib', '--no-run', '--locked', '--offline', '--message-format=json'],
                   env=env, text=True, stdout=subprocess.PIPE, check=True)
               elapsed = time.monotonic() - start
               (output / (name + '-build.jsonl')).write_text(result.stdout)
@@ -323,7 +327,7 @@ jobs:
                                            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True)
               (output / (name + '-correctness.log')).write_text(correctness.stdout)
               report['compiler_profiles'][name] = {
-                  'lto': lto, 'codegen_units': 16, 'cold_build_seconds': elapsed,
+                  'cargo_profile': profile, 'lto': lto, 'codegen_units': 16, 'cold_build_seconds': elapsed,
                   'test_executable_bytes': binary.stat().st_size,
                   'test_executable_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
                   'artifact_tests': 'PASS'

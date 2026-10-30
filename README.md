@@ -143,10 +143,12 @@ Telemetry is reported for review; automatic telemetry removal is outside this ve
 
 ## Performance measurements
 
-Release builds use ThinLTO in both Cargo roots with 16 code generation units.
-Compiler and target versions remain pinned; portable CPU defaults and panic
-unwinding are retained. Cross-crate optimization can increase build time, so
-runtime improvement must be measured rather than inferred from compiler flags.
+Default release builds retain Cargo's portable settings. Both Cargo roots offer
+an opt-in `release-lto` profile with ThinLTO and 16 code generation units;
+use `cargo build --profile release-lto` to compare it for a target workload.
+Compiler and target versions remain pinned, and panic unwinding is retained.
+ThinLTO showed mixed validation results during the initial comparison, so it is
+not the packaging default. Measure runtime and build cost before selecting it.
 
 Manifest validation searches its already-validated, sorted entry prefix and
 reuses a verified parent for sibling paths. It no longer builds a temporary
@@ -161,7 +163,7 @@ cargo test --release --lib --locked --offline perf_manifest_validation -- --igno
 ```
 
 Dispatch the qualification workflow, or include `[perf]` in a main-branch
-commit message, to compare default release LTO with ThinLTO on one CI host.
+commit message, to compare `release` with `release-lto` on one CI host.
 The performance artifact records the source/compiler identities, six fixture
 sizes/shapes, alternating algorithm/profile samples, cold-target build times
 and artifact correctness checks. Routine pushes skip this extra comparison.
