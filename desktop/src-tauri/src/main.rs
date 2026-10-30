@@ -9,10 +9,12 @@ use std::{
     fs, io,
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::PathBuf,
+    sync::Arc,
 };
 use tauri::Manager;
 
 pub(crate) struct AppState {
+    commands: Arc<commands::CommandLane>,
     bridge: codewash::ui::UiBridge,
     owner: owner::Owner,
     preferences: preferences::PreferenceStore,
@@ -68,6 +70,7 @@ fn main() {
             let bridge =
                 codewash::ui::UiBridge::new(&state).map_err(|e| io::Error::other(e.message))?;
             app.manage(AppState {
+                commands: Arc::new(commands::CommandLane::default()),
                 bridge,
                 owner: owner::Owner::new(state.clone()),
                 preferences: preferences::PreferenceStore::new(state),
@@ -87,8 +90,12 @@ fn main() {
         .expect("CodeWash desktop host failed to initialize")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
-                app.state::<AppState>().owner.shutdown();
-                app.state::<AppState>().setup.shutdown();
+                let state = app.state::<AppState>();
+                // Finish the current host operation before reaping children,
+                // then reject queued work so it cannot spawn after shutdown.
+                state.commands.close();
+                state.owner.shutdown();
+                state.setup.shutdown();
             }
         });
 }

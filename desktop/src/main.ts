@@ -23,10 +23,16 @@ let formError: string | null = null;
 let confirmation: (() => Promise<void>) | null = null;
 let dialogOpener: HTMLElement | null = null;
 let initialScreenChosen = false;
+let renderFrame: number | null = null;
+let displayedBinding: string | null = null;
 let pendingButtonFocus: { key: 'action' | 'themeChoice' | 'confirm' | 'proposal' | 'run'; value: string } | null = null;
 const draftKeys = new Set<keyof Draft>(Object.keys(draft) as (keyof Draft)[]);
 
 function render(): void {
+  if (renderFrame !== null) {
+    cancelAnimationFrame(renderFrame);
+    renderFrame = null;
+  }
   const s = snapshot();
   const currentPlanRef = s.plan?.plan_ref.record_hash ?? null;
   if (currentPlanRef !== preservedPlanRef) {
@@ -55,6 +61,7 @@ function render(): void {
     ? focused.dataset.preserveProposal : null;
   const mainScroll = shell.querySelector('.cw-work')?.scrollTop ?? 0;
   shell.innerHTML = renderApp({ screen, state: s, draft, proposalIndex, preservedProposalIds, historyQuery, historyFilter });
+  displayedBinding = s.selected?.binding ? JSON.stringify(s.selected.binding) : null;
   if (formError) shell.querySelector('#cw-main')?.insertAdjacentHTML('afterbegin',
     `<div class="cw-callout cw-error" role="alert"><p>${escape(formError)}</p></div>`);
   if (focusId) {
@@ -90,6 +97,14 @@ function render(): void {
   if (work) work.scrollTop = mainScroll;
 }
 
+function requestRender(): void {
+  if (renderFrame !== null) return;
+  renderFrame = requestAnimationFrame(() => {
+    renderFrame = null;
+    render();
+  });
+}
+
 function go(destination: Screen): void { screen = destination; formError = null; proposalIndex = 0; render(); }
 function fail(message: string): void { formError = message; render(); }
 function lines(value: string): string[] { return value.split(/\r?\n/).map(item => item.trim()).filter(Boolean); }
@@ -109,7 +124,7 @@ function confirm(title: string, description: string, details: [string, string][]
 function bound(gate: Gate): { run: RunView; binding: Binding } | null {
   const s = snapshot();
   const run = s.selected;
-  if (!run?.binding || !canDecide(s, gate)) {
+  if (!run?.binding || JSON.stringify(run.binding) !== displayedBinding || !canDecide(s, gate)) {
     fail('The current run has no verified binding for this decision. Refresh it first.');
     return null;
   }
@@ -380,6 +395,8 @@ subscribe(s => {
     draft.setupProfile = s.readiness?.installed_runner_profile?.split('@')[0] ?? '';
     screen = landing(s);
   }
-  render();
+  // State publication must not rebuild the DOM before the action's IPC starts.
+  // A frame renders the latest snapshot; explicit navigation still renders now.
+  requestRender();
 });
 void initialize().catch(error => fail(error instanceof Error ? error.message : 'Native initialization failed'));

@@ -30,6 +30,9 @@ const current: Snapshot = {
 const subscribers = new Set<(value: Snapshot) => void>();
 let generation = 0;
 let selectedRunId: string | null = null;
+let refreshTask: Promise<void> | null = null;
+let refreshAgain = false;
+let progressPending = false;
 
 function publish(): void { for (const subscriber of subscribers) subscriber({ ...current }); }
 export function snapshot(): Snapshot { return { ...current }; }
@@ -46,15 +49,22 @@ async function optional<T>(read: () => Promise<T>): Promise<T | null> {
     throw error;
   }
 }
-export async function refresh(): Promise<void> {
-  const mine = ++generation;
-  current.loading = true; publish();
+function fulfilled<T>(result: PromiseSettledResult<T>): T {
+  if (result.status === 'rejected') throw result.reason;
+  return result.value;
+}
+async function readSnapshot(mine: number): Promise<void> {
   try {
-    const [owner, readiness, history, preferences, policies] = await Promise.all([
+    // Drain every already-issued read even on failure before starting another
+    // pass. Promise.all would leave slow requests behind after an early error.
+    const results = await Promise.allSettled([
       bridge.ownerStatus(), request({ kind: 'READ_READINESS' }),
       request({ kind: 'READ_HISTORY' }), bridge.getPreferences(), request({ kind: 'READ_POLICIES' }),
     ]);
     if (mine !== generation) return;
+    const owner = fulfilled(results[0]), readiness = fulfilled(results[1]);
+    const history = fulfilled(results[2]), preferences = fulfilled(results[3]);
+    const policies = fulfilled(results[4]);
     if (readiness.kind !== 'READINESS' || history.kind !== 'HISTORY' || policies.kind !== 'POLICIES') {
       throw Error('Unexpected native view');
     }
@@ -83,17 +93,46 @@ export async function refresh(): Promise<void> {
       selectedRunId = chosen.run_id;
     } else selectedRunId = null;
     Object.assign(current, { owner, readiness: readiness.view, policies: policies.policies, history: history.items,
-      preferences, selected, plan, candidate, loading: false, error: null,
+      preferences, selected, plan, candidate, error: null,
       reconciliationNeeded: selected?.pending_decision ?? false });
   } catch (error) {
     if (mine !== generation) return;
     current.error = message(error);
-    current.loading = false;
     current.selected = null;
     current.plan = null;
     current.candidate = null;
   }
+}
+export function refresh(): Promise<void> {
+  ++generation;
+  refreshAgain = true;
+  progressPending = false;
+  if (refreshTask) return refreshTask;
+  current.loading = true;
+  // Coalesce requests before this microtask and keep at most one trailing pass
+  // while native reads are in flight. Superseded snapshots never open a gate.
+  refreshTask = Promise.resolve().then(async () => {
+    try {
+      do {
+        refreshAgain = false;
+        await readSnapshot(generation);
+      } while (refreshAgain);
+    } finally {
+      refreshTask = null;
+      current.loading = false;
+      publish();
+    }
+  });
   publish();
+  return refreshTask;
+}
+function progress(): void {
+  if (current.busy) {
+    ++generation;
+    progressPending = true;
+    return;
+  }
+  void refresh();
 }
 export async function selectRun(runId: string): Promise<void> {
   if (!current.history.some(item => item.run_id === runId)) throw Error('Run is not in verified history');
@@ -105,6 +144,7 @@ export async function selectRun(runId: string): Promise<void> {
 }
 async function action(fn: () => Promise<void>): Promise<void> {
   if (current.busy) return;
+  ++generation;
   current.busy = true; current.error = null; current.notice = null; publish();
   try { await fn(); }
   catch (error) {
@@ -113,7 +153,11 @@ async function action(fn: () => Promise<void>): Promise<void> {
       current.reconciliationNeeded = true;
     }
   }
-  finally { current.busy = false; publish(); }
+  finally {
+    current.busy = false;
+    if (progressPending) void refresh();
+    else publish();
+  }
 }
 export async function startWash(startRequest: Parameters<typeof bridge.start>[0]): Promise<void> {
   await action(async () => {
@@ -223,6 +267,6 @@ export async function toggleSidebar(): Promise<void> {
   });
 }
 export async function initialize(): Promise<void> {
-  await listen('owner-progress', () => { void refresh(); });
+  await listen('owner-progress', progress);
   await refresh();
 }

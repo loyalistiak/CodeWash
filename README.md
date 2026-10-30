@@ -171,6 +171,35 @@ These are validation microbenchmarks, not end-to-end wash speed, model
 qualification or release certification. Timing values are observations rather
 than flaky pass/fail thresholds.
 
+Desktop progress hints share one snapshot read in flight and one pending reread.
+All outstanding metadata reads settle before a new pass starts, including when
+one fails. Superseded replies cannot reopen decision gates. Progress during an
+action is deferred until its explicit refresh or completion; it never resends
+the action. State notifications share one animation frame so the native command
+can start before the next DOM rebuild. Navigation still renders immediately.
+An authority confirmation also requires the binding actually displayed in that
+frame; a newly arrived binding first refreshes the view instead of opening a
+decision against unseen state.
+
+Blocking native commands run on Tauri's blocking worker pool through one
+serialized host lane. The Rust dispatch, binding validation and separate
+authority gates remain unchanged. Shutdown waits for the current host operation,
+closes the lane, and reaps the owner/setup children; queued work cannot launch a
+child afterward. A worker panic blocks later host commands until restart.
+
+The existing desktop suite tests burst coalescing, stale replies, partial read
+failures, action deduplication and frame scheduling without timing thresholds:
+
+```sh
+node --experimental-strip-types --test desktop/tests/screens.test.mjs
+```
+
+Set `CODEWASH_UI_BASELINE_STATE` to a previous checkout's `desktop/src/state.ts`
+when running that suite to print a before/after count for the same synthetic
+100-event burst. This measures transport demand, not engine execution time or
+real-model latency. The native suite separately checks off-thread execution,
+serialization, closure and panic handling, followed by packaged workflow tests.
+
 ## Source layout
 
 | Responsibility | Implementation |

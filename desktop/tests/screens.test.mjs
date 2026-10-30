@@ -264,3 +264,307 @@ test('offline run exposes checkpoint-bound recovery and only a terminal run can 
   assert.match(html, /data-action="start-linked"/);
   assert.doesNotMatch(html, /data-action="reconcile"/);
 });
+
+// Exercise the real state controller with an isolated native transport. Fixtures
+// never enter the product bundle; no timing threshold is used for correctness.
+async function stateHarness(sourcePath = new URL('../src/state.ts', import.meta.url)) {
+  const { readFile } = await import('node:fs/promises');
+  const { stripTypeScriptTypes } = await import('node:module');
+  const key = `codewash-state-${crypto.randomUUID()}`;
+  const dataUrl = source => `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`;
+  class BridgeError extends Error {
+    constructor(code, message) { super(message); this.code = code; }
+  }
+  const h = { calls: [], active: 0, peak: 0, overrides: {}, progress: null, BridgeError,
+    preferences: { schema_version: 'codewash.preferences/0.1.0', theme: 'dark', sidebar_collapsed: false },
+    history: [], run: fixture().state.selected, plan: fixture().state.plan };
+  const invoke = async (kind, payload) => {
+    h.calls.push(kind); h.active++; h.peak = Math.max(h.peak, h.active);
+    try {
+      await Promise.resolve();
+      if (h.overrides[kind]) return await h.overrides[kind](payload);
+      switch (kind) {
+        case 'owner_status': return { running: false, status: 'IDLE' };
+        case 'get_preferences': return h.preferences;
+        case 'set_preferences': return (h.preferences = payload);
+        case 'READ_READINESS': return { kind: 'READINESS', view: {
+          qualification: 'NOT_INSTALLED', installed_runner_profile: null, model_profiles: [], limitations: [],
+        } };
+        case 'READ_HISTORY': return { kind: 'HISTORY', items: h.history };
+        case 'READ_POLICIES': return { kind: 'POLICIES', policies: [] };
+        case 'READ_RUN': return { kind: 'RUN', view: { ...h.run, run_id: payload.run_id } };
+        case 'READ_PLAN': return { kind: 'PLAN', view: h.plan };
+        default: throw Error(`Unexpected test command: ${kind}`);
+      }
+    } finally { h.active--; }
+  };
+  h.bridge = {
+    ownerStatus: () => invoke('owner_status'), getPreferences: () => invoke('get_preferences'),
+    setPreferences: value => invoke('set_preferences', value),
+    start: value => invoke('start', value), setup: value => invoke('setup', value),
+  };
+  h.request = operation => invoke(operation.kind, operation);
+  h.listen = async (event, listener) => {
+    assert.equal(event, 'owner-progress'); h.progress = listener; return () => {};
+  };
+  globalThis[key] = h;
+  try {
+    const transport = dataUrl(`const h = globalThis[${JSON.stringify(key)}];
+      export const { bridge, request, listen, BridgeError } = h;`);
+    const source = stripTypeScriptTypes(await readFile(sourcePath, 'utf8'))
+      .replace("from '@tauri-apps/api/event'", `from '${transport}'`)
+      .replace("from './bridge'", `from '${transport}'`);
+    h.state = await import(dataUrl(source));
+  } finally { delete globalThis[key]; }
+  await h.state.initialize();
+  h.calls = []; h.peak = 0;
+  return h;
+}
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+async function settleUntil(predicate) {
+  for (let i = 0; i < 100; i++) {
+    if (predicate()) return;
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.ok(predicate(), 'controller did not settle');
+}
+async function progressBurst(h) {
+  const hold = deferred();
+  h.overrides.READ_READINESS = () => hold.promise;
+  const first = h.state.refresh();
+  await settleUntil(() => h.calls.length === 5);
+  for (let i = 0; i < 100; i++) h.progress();
+  const queued = h.calls.length;
+  hold.resolve({ kind: 'READINESS', view: { qualification: 'NOT_INSTALLED', model_profiles: [] } });
+  await first;
+  await settleUntil(() => !h.active && !h.state.snapshot().loading);
+  return { queued, total: h.calls.length, peak: h.peak };
+}
+
+test('100 progress hints share one in-flight snapshot and one fresh trailing read', async t => {
+  const h = await stateHarness();
+  let publications = 0;
+  const stop = h.state.subscribe(() => publications++);
+  publications = 0;
+  const measured = await progressBurst(h);
+  stop();
+  assert.deepEqual(measured, { queued: 5, total: 10, peak: 5 });
+  assert.equal(publications, 2);
+  assert.equal(h.state.snapshot().error, null);
+  const evidence = { scenario: '100 hints during a held metadata read', current: measured, publications };
+  if (process.env.CODEWASH_UI_BASELINE_STATE) {
+    evidence.baseline = await progressBurst(await stateHarness(process.env.CODEWASH_UI_BASELINE_STATE));
+  }
+  t.diagnostic(`CODEWASH_UI_QUEUE ${JSON.stringify(evidence)}`);
+});
+
+test('failed read drains its siblings, clears gates, and a later refresh can recover', async () => {
+  const h = await stateHarness();
+  h.history = [h.run];
+  await h.state.refresh();
+  assert.ok(h.state.snapshot().selected);
+  h.calls = [];
+  const hold = deferred();
+  h.overrides.owner_status = () => Promise.reject(Error('owner read failed'));
+  h.overrides.READ_READINESS = () => hold.promise;
+  const first = h.state.refresh();
+  await settleUntil(() => h.calls.length === 5);
+  const second = h.state.refresh();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.calls.length, 5, 'failure must not leave slow native reads behind');
+  hold.resolve({ kind: 'READINESS', view: {} });
+  await Promise.all([first, second]);
+  assert.equal(h.state.snapshot().error, 'owner read failed');
+  assert.equal(h.state.snapshot().selected, null);
+  assert.equal(h.state.snapshot().plan, null);
+  assert.equal(h.state.snapshot().loading, false);
+  delete h.overrides.owner_status;
+  delete h.overrides.READ_READINESS;
+  await h.state.refresh();
+  assert.equal(h.state.snapshot().error, null);
+  assert.equal(h.state.snapshot().selected.run_id, runId);
+});
+
+test('selection supersedes a slow old run without publishing its stale binding', async () => {
+  const h = await stateHarness();
+  const newer = '22222222-2222-4222-8222-222222222222';
+  h.history = [h.run, { ...h.run, run_id: newer }];
+  await h.state.refresh();
+  const hold = deferred();
+  let started = false;
+  h.overrides.READ_RUN = operation => {
+    if (operation.run_id === runId) { started = true; return hold.promise; }
+    return { kind: 'RUN', view: { ...h.run, run_id: newer } };
+  };
+  const seen = [];
+  const stop = h.state.subscribe(s => { if (!s.loading) seen.push(s.selected?.run_id); });
+  seen.length = 0;
+  const first = h.state.refresh();
+  await settleUntil(() => started);
+  const next = h.state.selectRun(newer);
+  hold.resolve({ kind: 'RUN', view: { ...h.run, source_label: 'superseded' } });
+  await Promise.all([first, next]);
+  stop();
+  assert.deepEqual(seen, [newer]);
+  assert.equal(h.state.snapshot().selected.run_id, newer);
+});
+
+test('progress during a decision is deferred and duplicate actions never resend it', async () => {
+  const h = await stateHarness();
+  h.history = [h.run];
+  await h.state.refresh();
+  h.calls = [];
+  const hold = deferred();
+  h.overrides.DECIDE = () => hold.promise;
+  const first = h.state.decide(runId, h.run.binding, { kind: 'APPROVE_CHANGE' });
+  for (let i = 0; i < 100; i++) h.progress();
+  await h.state.decide(runId, h.run.binding, { kind: 'APPROVE_CHANGE' });
+  assert.deepEqual(h.calls, ['DECIDE']);
+  assert.equal(canDecide(h.state.snapshot(), 'CHANGE'), false);
+  hold.resolve({ kind: 'DECISION', status: 'COMMITTED', view: h.run });
+  await first;
+  assert.equal(h.calls.filter(kind => kind === 'DECIDE').length, 1);
+  assert.equal(h.calls.filter(kind => kind === 'READ_HISTORY').length, 1);
+  assert.equal(h.state.snapshot().busy, false);
+});
+
+test('progress after an action refresh gets a final read before reopening gates', async () => {
+  const h = await stateHarness();
+  h.history = [h.run];
+  await h.state.refresh();
+  h.overrides.DECIDE = () => ({ kind: 'DECISION', status: 'COMMITTED', view: h.run });
+  const hold = deferred();
+  let reads = 0;
+  h.overrides.READ_RUN = () => {
+    reads++;
+    return reads === 1 ? hold.promise : { kind: 'RUN', view: { ...h.run, pending_decision: true } };
+  };
+  const action = h.state.decide(runId, h.run.binding, { kind: 'APPROVE_CHANGE' });
+  await settleUntil(() => reads === 1);
+  h.progress();
+  hold.resolve({ kind: 'RUN', view: h.run });
+  await action;
+  assert.equal(canDecide(h.state.snapshot(), 'CHANGE'), false);
+  await settleUntil(() => !h.state.snapshot().loading);
+  assert.equal(reads, 2);
+  assert.equal(h.state.snapshot().reconciliationNeeded, true);
+});
+
+test('state notifications coalesce into one frame and IPC starts before a DOM rebuild', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { stripTypeScriptTypes } = await import('node:module');
+  const { escape } = await import('../src/screens.ts');
+  const key = `codewash-render-${crypto.randomUUID()}`;
+  const dataUrl = source => `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`;
+  const saved = new Map();
+  const install = (name, value) => {
+    saved.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+    Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+  };
+  const frames = new Map(), events = new Map(), order = [];
+  let nextFrame = 0, subscriber;
+  const { state } = fixture();
+  state.history = [];
+  let renders = 0;
+  class Element {
+    dataset = {};
+    addEventListener(name, handler) { events.set(name, handler); }
+    querySelector() { return null; }
+    querySelectorAll() { return []; }
+    contains() { return true; }
+    focus() {}
+  }
+  class Button extends Element {
+    disabled = false;
+    closest() { return this; }
+  }
+  const root = new Element(), shell = new Element(), dialog = new Element();
+  dialog.open = false;
+  dialog.showModal = () => { dialog.open = true; };
+  root.querySelector = selector => selector === '#cw-shell' ? shell : dialog;
+  const h = {
+    blankDraft, canDecide, escape, landing,
+    renderApp: context => { renders++; order.push('render'); return renderApp(context); },
+    snapshot: () => ({ ...state }),
+    subscribe: listener => { subscriber = listener; listener(state); return () => {}; },
+    initialize: async () => {},
+    setTheme: async theme => {
+      state.busy = true; subscriber(state);
+      order.push('ipc');
+      state.preferences = { ...state.preferences, theme };
+      state.busy = false; subscriber(state);
+    },
+  };
+  for (const name of ['createPolicy', 'decide', 'reconcile', 'recoverRun', 'refresh',
+    'runSetup', 'selectRun', 'startWash', 'toggleSidebar', 'verifyBundle']) {
+    h[name] = async () => { throw Error(`Unexpected controller effect: ${name}`); };
+  }
+  const transport = dataUrl(`const h = globalThis[${JSON.stringify(key)}];
+    export const { ${Object.keys(h).join(', ')} } = h;`);
+  try {
+    install('document', { querySelector: () => root, activeElement: null });
+    install('HTMLElement', Element); install('HTMLButtonElement', Button);
+    for (const name of ['HTMLInputElement', 'HTMLTextAreaElement', 'HTMLSelectElement']) install(name, class {});
+    install('matchMedia', () => ({ matches: true, addEventListener() {} }));
+    install('requestAnimationFrame', callback => { frames.set(++nextFrame, callback); return nextFrame; });
+    install('cancelAnimationFrame', id => frames.delete(id));
+    globalThis[key] = h;
+    const source = stripTypeScriptTypes(await readFile(new URL('../src/main.ts', import.meta.url), 'utf8'))
+      .replace("import './styles.css';", '')
+      .replace("from './screens'", `from '${transport}'`)
+      .replace("from './state'", `from '${transport}'`);
+    await import(dataUrl(source));
+    for (let i = 0; i < 100; i++) subscriber(state);
+    assert.equal(renders, 0);
+    assert.equal(frames.size, 1);
+    const button = new Button(); button.dataset.themeChoice = 'light';
+    events.get('click')({ target: button });
+    assert.deepEqual(order, ['ipc']);
+    assert.equal(frames.size, 1);
+    const [id, callback] = [...frames][0]; frames.delete(id); callback();
+    assert.equal(renders, 1);
+    assert.equal(root.dataset.theme, 'light');
+    // Navigation renders immediately and cancels a scheduled stale frame.
+    subscriber(state);
+    button.dataset = { action: 'settings' };
+    events.get('click')({ target: button });
+    assert.equal(renders, 2);
+    assert.equal(frames.size, 0);
+    assert.match(shell.innerHTML, /Preferences/);
+    // A just-published binding may precede its scheduled frame. A click on
+    // the old DOM must refresh the view, not open authority for unseen state.
+    state.selected = { ...state.selected, binding: { ...state.selected.binding,
+      checkpoint: { sequence: '2', event_hash: digest('f') } },
+      checkpoint: { sequence: '2', event_hash: digest('f') } };
+    subscriber(state);
+    button.dataset = { action: 'approve-plan' };
+    events.get('click')({ target: button });
+    assert.equal(dialog.open, false);
+    assert.equal(renders, 3);
+    assert.equal(frames.size, 0);
+  } finally {
+    delete globalThis[key];
+    for (const [name, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else delete globalThis[name];
+    }
+  }
+});
+
+test('uncertain native decisions require reconciliation and are never replayed automatically', async () => {
+  const h = await stateHarness();
+  h.history = [h.run];
+  await h.state.refresh();
+  h.calls = [];
+  h.overrides.DECIDE = () => { throw new h.BridgeError('EFFECT_UNCERTAIN', 'Inspect retained state'); };
+  await h.state.decide(runId, h.run.binding, { kind: 'APPROVE_CHANGE' });
+  assert.deepEqual(h.calls, ['DECIDE']);
+  assert.equal(h.state.snapshot().reconciliationNeeded, true);
+  assert.equal(canDecide(h.state.snapshot(), 'CHANGE'), false);
+  assert.equal(h.state.snapshot().error, 'Inspect retained state');
+});
